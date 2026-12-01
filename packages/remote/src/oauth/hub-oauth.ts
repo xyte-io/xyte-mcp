@@ -46,7 +46,10 @@ export function createHubOAuth(options: {
     `${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`
   ).toString('base64')}`;
 
-  /** One POST, no retry. Network failure and timeout surface as XyteErrors. */
+  /**
+   * One POST, no retry. Network failure and timeout surface as XyteErrors; a
+   * failure before the request was sent is a HubUnreachableError.
+   */
   async function post(path: string, form: Record<string, string>): Promise<Response> {
     try {
       return await fetchImpl(`${hubUrl}${path}`, {
@@ -60,6 +63,8 @@ export function createHubOAuth(options: {
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (error) {
+      const unsentCode = notSentCodeOf(error);
+      if (unsentCode) throw new HubUnreachableError(path, unsentCode);
       const timedOut = error instanceof Error && error.name === 'TimeoutError';
       throw new XyteError(
         timedOut ? 'timeout' : 'network',
@@ -128,7 +133,8 @@ export function createHubOAuth(options: {
     /**
      * `invalid_grant` is the one answer that means the chain is dead (or was
      * already rotated by someone else); everything else throws. A 4xx throws as
-     * 'auth' (nothing rotated); a timeout, network error or 5xx leaves it
+     * 'auth' (nothing rotated), and a HubUnreachableError means the token never
+     * left this server; any other timeout or network error, or a 5xx, leaves it
      * unknown whether hub rotated — the caller must not send the token again.
      */
     async refresh(refreshToken: string): Promise<HubTokens | 'invalid_grant'> {
@@ -164,6 +170,57 @@ export function createHubOAuth(options: {
 /** Hub answered the code exchange 403 `application_paused`: the user can sign in again later. */
 export class HubPausedError extends Error {
   override name = 'HubPausedError';
+}
+
+/**
+ * The request failed before it was sent (DNS or connect error): hub never saw
+ * it, so a refresh token in it is still unused and may be sent again.
+ */
+export class HubUnreachableError extends XyteError {
+  constructor(
+    path: string,
+    /** The system error code, e.g. ECONNREFUSED. */
+    readonly code: string
+  ) {
+    super('network', `hub ${path} unreachable (${code})`, [
+      'The Xyte service could not be reached. You are still signed in, so there is no need to reconnect. Try again in a minute.'
+    ]);
+    this.name = 'HubUnreachableError';
+  }
+}
+
+/** Codes undici's fetch fails with only before a request is sent: DNS and connect. */
+const NOT_SENT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH'
+]);
+
+/**
+ * The cause's code when `error` is a fetch that failed before its request was
+ * sent, else undefined. Node tries each address of a dual-stack host and fails
+ * with an AggregateError of every connect attempt; ETIMEDOUT counts only there,
+ * where it is a connect timeout — elsewhere it may come after the request was sent.
+ */
+function notSentCodeOf(error: unknown): string | undefined {
+  const cause = error instanceof Error ? error.cause : undefined;
+  if (cause instanceof AggregateError) {
+    const codes = cause.errors.map(codeOf);
+    const connectOnly =
+      codes.length > 0 &&
+      codes.every((code) => code !== undefined && (NOT_SENT_CODES.has(code) || code === 'ETIMEDOUT'));
+    return connectOnly ? (codeOf(cause) ?? codes[0]) : undefined;
+  }
+  const code = codeOf(cause);
+  return code !== undefined && NOT_SENT_CODES.has(code) ? code : undefined;
+}
+
+function codeOf(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' ? code : undefined;
 }
 
 /** Hub answered a refresh with an error status; 5xx leaves it unknown whether hub rotated. */

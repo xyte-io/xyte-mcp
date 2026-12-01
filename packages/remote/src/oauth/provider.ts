@@ -24,6 +24,7 @@ import { errorCodeOf, logEvent } from '../log-event.js';
 import {
   HubPausedError,
   HubRefreshError,
+  HubUnreachableError,
   nowSeconds,
   type HubOAuth,
   type HubSignIn,
@@ -459,6 +460,13 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         try {
           next = await this.hub.refresh(hub.refreshToken);
         } catch (error) {
+          // DNS or connect error: the token never left this server, so the grant
+          // is kept and the next call sends it again. Nothing was written under
+          // the lock, so its rollback loses nothing.
+          if (error instanceof HubUnreachableError) {
+            logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unreachable', error_code: error.code });
+            throw error;
+          }
           const hubStatus = error instanceof HubRefreshError ? error.status : undefined;
           // A plain 4xx rejection ('auth') never rotated anything: keep the grant.
           if (error instanceof XyteError && error.kind === 'auth') {
@@ -470,10 +478,11 @@ export class XyteOAuthProvider implements OAuthServerProvider {
             throw error;
           }
           logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unknown', hub_status: hubStatus });
-          // Timeout, network, 5xx or an unreadable 200: hub may have rotated and
-          // burned the token. A replay inside hub's 60 s window only gets invalid_grant
-          // (no pair), and one after it ends the user's sign-in — so it is never
-          // sent again: the grant ends here and the client reconnects.
+          // Timeout, a network error once connected, 5xx or an unreadable 200:
+          // hub may have rotated and burned the token. A replay inside hub's 60 s
+          // window only gets invalid_grant (no pair), and one after it ends the
+          // user's sign-in — so it is never sent again: the grant ends here and
+          // the client reconnects.
           // Only our own messages: a JSON parse error would quote the response body.
           logError(
             `grant ${grantId}: hub refresh outcome unknown ` +

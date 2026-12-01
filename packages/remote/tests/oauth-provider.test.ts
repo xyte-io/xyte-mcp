@@ -6,7 +6,7 @@ import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/share
 import type { HttpClient, HttpRequest, HttpResponse } from '@xyteai/mcp/http/client.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '@xyteai/mcp/http/errors.js';
 import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { createHubOAuth } from '../src/oauth/hub-oauth.js';
+import { createHubOAuth, HubUnreachableError } from '../src/oauth/hub-oauth.js';
 import { hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
@@ -89,6 +89,11 @@ async function captureStderr(fn: () => Promise<unknown>): Promise<string> {
   } finally {
     stderr.mockRestore();
   }
+}
+
+/** undici's failed request: TypeError('fetch failed') caused by a system error with `code`. */
+function fetchFailed(code: string): TypeError {
+  return new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
 }
 
 function json(status: number, body: unknown): Response {
@@ -1608,6 +1613,7 @@ describe('XyteOAuthProvider: hub token lifecycle', () => {
   it.each([
     ['a timeout', () => Promise.reject(new DOMException('slow', 'TimeoutError'))],
     ['a network error', () => Promise.reject(new TypeError('fetch failed'))],
+    ['a socket error after connect', () => Promise.reject(fetchFailed('UND_ERR_SOCKET'))],
     ['a 5xx', () => json(503, { error: 'temporarily_unavailable' })],
     ['an unreadable 200', () => new Response('<html>', { status: 200 })]
   ])('%s on refresh ends the grant and never re-sends the refresh token', async (_name, answer) => {
@@ -1705,6 +1711,55 @@ describe('XyteOAuthProvider: hub token lifecycle', () => {
     expect(stderr).toContain(`grant ${grantId}: grant lock transaction failed for a hub refresh (55P03)`);
     expect(hub.refreshes()).toHaveLength(0);
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+  });
+});
+
+describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached hub (%s)', (_name, makeStores) => {
+  let pair: Awaited<ReturnType<typeof makeStores>>;
+  beforeEach(async () => {
+    pair = await makeStores();
+  });
+  afterEach(async () => {
+    await pair.drop();
+  });
+
+  it('keeps the grant, fails the call retryably, and the next call sends the same refresh token', async () => {
+    const { provider, store, hub } = makeProvider(pair.stores[0]);
+    hub.expiresIn = 30;
+    const client = await registeredClient(provider);
+    const { grantId, tokens } = await connected(provider, client);
+    hub.expiresIn = 3600;
+    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED'));
+    const get = () =>
+      provider
+        .hubHttp(grantId, stubHttp(() => ({ data: {} })))
+        .request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' });
+
+    const stderr = await captureStderr(async () => {
+      const error: unknown = await get().then(
+        () => undefined,
+        (rejection: unknown) => rejection
+      );
+      expect(error).toBeInstanceOf(HubUnreachableError);
+      expect(error).toMatchObject({ kind: 'network', code: 'ECONNREFUSED' });
+    });
+    expect(eventsIn(stderr)).toEqual([
+      {
+        event: 'hub_refresh',
+        connection: grantId,
+        organization: 'org-1',
+        user: 'user-1',
+        outcome: 'unreachable',
+        error_code: 'ECONNREFUSED'
+      }
+    ]);
+    await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+    expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_1');
+
+    hub.onRefresh = undefined;
+    await expect(get()).resolves.toBeTruthy();
+    expect(hub.refreshes().map((call) => call.form.get('refresh_token'))).toEqual(['xort_1', 'xort_1']);
+    expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_2');
   });
 });
 

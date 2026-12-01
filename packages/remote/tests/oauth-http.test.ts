@@ -739,6 +739,26 @@ describe('oauth over http, in order', () => {
     ]);
   });
 
+  it('answers a repeated callback from the browser that finished the sign-in with a neutral page', async () => {
+    const { hubUrl, cookie } = await approve();
+    const url = `${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`;
+    const signIns = events('sign_in').length;
+    const first = await fetch(url, { redirect: 'manual', headers: { Cookie: cookie } });
+    expect(first.status).toBe(302);
+    expect(first.headers.get('location')).toContain('code=xmcp_ac_');
+    const hubCalls = hub.requests.length;
+    await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 1));
+
+    const repeat = await fetch(url, { redirect: 'manual', headers: { Cookie: cookieOf(first) } });
+    expect(repeat.status).toBe(200);
+    expect(await repeat.text()).toContain('This sign-in is already complete. You can close this tab.');
+    expect(repeat.headers.get('location')).toBeNull();
+    expect(hub.requests.length).toBe(hubCalls);
+    // Its stderr may trail the response: give a stray event the time to show up.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(events('sign_in')).toHaveLength(signIns + 1);
+  });
+
   it.skipIf(!PG_URL)('deletes expired tokens, pending sign-ins and old unused clients at boot, logging the counts', async () => {
     const grant = await admin!.query<{ id: string }>(
       `SELECT id FROM ${PG_SCHEMA}.oauth_grants WHERE revoked_at IS NULL LIMIT 1`

@@ -169,7 +169,9 @@ function fakeRes() {
     html: '',
     location: '',
     headers: {} as Record<string, string>,
-    cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>
+    cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>,
+    /** Every Set-Cookie name in order: `cookies` keeps only the last one per name. */
+    setCookieNames: [] as string[]
   };
   const res = {
     headersSent: false,
@@ -178,7 +180,7 @@ function fakeRes() {
     send: (body: string) => ((out.html = body), res),
     setHeader: (name: string, value: string) => ((out.headers[name] = value), res),
     cookie: (name: string, value: string, options: Record<string, unknown>) => (
-      (out.cookies[name] = { value, options }), res
+      out.setCookieNames.push(name), (out.cookies[name] = { value, options }), res
     ),
     redirect: (code: number, url: string) => {
       out.status = code;
@@ -531,6 +533,99 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(new URL(out.location).searchParams.get('code')).toMatch(/^xmcp_ac_/);
     // ...once: the replay is refused.
     expect((await callback(provider, { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
+  });
+
+  it('a successful callback sets the flow cookie once, to done, for the same 10 minutes', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+
+    const out = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    expect(out.status).toBe(302);
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]).toEqual({
+      value: 'done',
+      options: { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 10 * 60 * 1000 }
+    });
+  });
+
+  // A reload, the back button or a client that opens the callback twice.
+  it('a repeat of a finished callback from its browser gets a neutral page: no code, grant, hub call or event', async () => {
+    const { provider, store, hub } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    const first = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    expect(first.location).toContain('code=xmcp_ac_');
+    const rows = store as unknown as { tokens: Map<string, unknown>; grants: Map<string, unknown> };
+    const before = { tokens: rows.tokens.size, grants: rows.grants.size, hubCalls: hub.calls.length };
+
+    let repeat!: Awaited<ReturnType<typeof callback>>;
+    const stderr = await captureStderr(async () => {
+      repeat = await callback(provider, { state: pending, code: 'hub-code' }, `${name}=${first.cookies[name]!.value}`);
+    });
+    expect(repeat.status).toBe(200);
+    expect(repeat.location).toBe('');
+    expect(repeat.html).toContain('This sign-in is already complete. You can close this tab.');
+    expect(repeat.html).not.toContain('Cannot continue');
+    expect(repeat.headers['X-Frame-Options']).toBe('DENY');
+    expect(repeat.setCookieNames).toEqual([]);
+    expect({ tokens: rows.tokens.size, grants: rows.grants.size, hubCalls: hub.calls.length }).toEqual(before);
+    expect(eventsIn(stderr)).toEqual([]);
+  });
+
+  it('a callback for an unknown state without a cookie, or with a cookie other than done, ends on the expired page', async () => {
+    const { provider } = makeProvider();
+
+    const cookieless = await callback(provider, { state: 'no-such-state', code: 'c' });
+    expect(cookieless.status).toBe(400);
+    expect(cookieless.html).toContain('Authorization expired or invalid');
+
+    const other = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=donex');
+    expect(other.status).toBe(400);
+    expect(other.html).toContain('Authorization expired or invalid');
+    expect(other.cookies['__Host-xmcp_no-such-state']?.options.maxAge).toBe(0);
+  });
+
+  it('a repeat of a callback whose hub exchange failed ends on the expired page', async () => {
+    const { provider, hub } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    hub.onCode = () => json(502, {});
+
+    let first!: Awaited<ReturnType<typeof callback>>;
+    await captureStderr(async () => {
+      first = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    });
+    expect(first.location).toContain('error=server_error');
+    expect(first.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(first.cookies[name]).toMatchObject({ value: '', options: { maxAge: 0 } });
+
+    // The browser dropped the cleared cookie, so the repeat comes without one.
+    const repeat = await callback(provider, { state: pending, code: 'hub-code' });
+    expect(repeat.status).toBe(400);
+    expect(repeat.html).toContain('Authorization expired or invalid');
+  });
+
+  it('a later /authorize in the same browser keeps a done cookie and still expires a dead flow cookie', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    const finished = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    const done = `${name}=${finished.cookies[name]!.value}`;
+
+    const { out, res } = fakeRes();
+    (res as unknown as { req: Request }).req = fakeReq({ cookie: `${done}; __Host-xmcp_gone=v` });
+    await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+    expect(out.status).toBe(200);
+    expect(out.cookies[name]).toBeUndefined();
+    expect(out.cookies['__Host-xmcp_gone']?.options.maxAge).toBe(0);
+
+    // ...so a reload of the first tab still gets the neutral page.
+    expect((await callback(provider, { state: pending, code: 'hub-code' }, done)).status).toBe(200);
   });
 
   it('refuses a callback for a consent that was never approved, even with its cookie', async () => {

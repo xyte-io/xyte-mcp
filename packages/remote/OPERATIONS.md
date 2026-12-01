@@ -122,7 +122,9 @@ argument. A field without a value is left out.
   instance, and a sign-in whose hub PKCE verifier this instance cannot decrypt, logged as
   `[xyte-mcp] error: pending sign-in unreadable: <reason> (key id …)` (`XYTE_MCP_TOKEN_KEY`
   changed mid-sign-in without the old key as `XYTE_MCP_TOKEN_KEY_PREVIOUS`; the user starts
-  the sign-in again). The user sees "Authorization expired".
+  the sign-in again). The user sees "Authorization expired". A repeat of a callback that
+  succeeded, from the same browser within 10 minutes (a reload, the back button), is not a
+  failure: it gets a "This sign-in is already complete" page and writes no `sign_in` event.
 - `csrf`, `cookie`: the consent form or the hub callback did not come from the browser that
   opened the consent page. One-off: a user switched browsers. Many: someone is forging them.
 - `not_approved`: the hub callback came for a sign-in nobody approved on our consent page.

@@ -63,6 +63,11 @@ const MAX_PENDING = 10_000;
 const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
 const EXPIRED = 'Authorization expired or invalid. Restart the connection.';
+/**
+ * The flow cookie's value once its callback succeeded: a repeat of that
+ * callback from the same browser (reload, back button) gets a neutral page.
+ */
+const SIGN_IN_DONE = 'done';
 
 export class XyteOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
@@ -166,7 +171,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
           return undefined;
         });
       for (const name of flowCookies) {
-        if (live && !live.has(name.slice(COOKIE_PREFIX.length))) clearBrowserCookie(res, name);
+        // A done cookie outlives its row on purpose, until its own maxAge.
+        if (!live || live.has(name.slice(COOKIE_PREFIX.length))) continue;
+        if (readCookie(res.req, name) !== SIGN_IN_DONE) clearBrowserCookie(res, name);
       }
     }
 
@@ -254,6 +261,14 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // Without the cookie the entry is left alone, as in consent(): the state is
     // in hub's URL, and knowing it must not be enough to cancel the login.
     if (!entry) {
+      // This browser's callback already went through: a reload, not a failure.
+      if (cookie === SIGN_IN_DONE) {
+        frameDeny(res)
+          .status(200)
+          .type('html')
+          .send(messagePage('Sign-in complete', 'This sign-in is already complete. You can close this tab.'));
+        return;
+      }
       if (cookie !== undefined) clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       endOnExpiredPage(res, 'expired');
       return;
@@ -265,18 +280,21 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // Single-use from here: of a replayed or a concurrent second callback, on
     // any instance, only the one whose delete took the row goes on. Approved
     // is read from the taken row, so an Approve landing meanwhile counts.
+    // The flow cookie is cleared on every exit but success, which marks it done.
     const taken = await this.store.takePendingSignIn(pendingId, nowSeconds());
-    clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
     if (!taken) {
+      clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       endOnExpiredPage(res, 'expired', entry.clientId);
       return;
     }
     if (!taken.approved) {
+      clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       endOnExpiredPage(res, 'not_approved', taken.clientId);
       return;
     }
 
     if (typeof query.error === 'string') {
+      clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       logEvent(
         'sign_in',
         query.error === 'access_denied'
@@ -316,8 +334,10 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         organization: signIn.tenantId,
         user: signIn.sub
       });
+      setBrowserCookie(res, pendingId, SIGN_IN_DONE);
       res.redirect(302, clientRedirect(taken, { code }));
     } catch (error) {
+      clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       // A JSON parse error quotes its input — the id_token or the response body.
       const detail =
         error instanceof SyntaxError
@@ -1036,10 +1056,14 @@ function consentPage(options: {
 }
 
 function errorPage(message: string): string {
+  return messagePage('Cannot continue', message);
+}
+
+function messagePage(heading: string, message: string): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Xyte MCP</title></head>
 <body style="font-family: system-ui, sans-serif; padding: 3rem">
-  <h1 style="font-size: 1.1rem">Cannot continue</h1>
+  <h1 style="font-size: 1.1rem">${escapeHtml(heading)}</h1>
   <p>${escapeHtml(message)}</p>
 </body></html>`;
 }

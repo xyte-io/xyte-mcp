@@ -180,7 +180,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
 
     // Ahead of the SDK's client authentication there, which then compares
     // hashes. The SDK mounts these paths the same way (prefix, any method); its
-    // own body parser finds the body already parsed.
+    // own body parser finds the body already parsed. Accepted: a body this parser
+    // refuses (over 100 kB, an unsupported charset) now gets Express's error, before the SDK's CORS headers.
     app.use(['/token', '/revoke'], express.urlencoded({ extended: false }), hashPresentedClientSecret);
     app.use(
       mcpAuthRouter({

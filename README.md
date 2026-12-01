@@ -669,7 +669,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
 - **Rate limits.** Per IP (behind Heroku's router, `trust proxy` 1): `/register` 1000/hour,
   `/token` 2000 and `/revoke` 500 per 15 minutes, `/authorize` the SDK's 100 per 15 minutes.
   The first three are raised from the SDK defaults because claude.ai and ChatGPT call them
-  from shared backend IPs. `/mcp` allows 60 calls a minute per connection (OAuth grant) and
+  from shared backend IPs. Once 1,000 sign-ins are in progress across all instances,
+  `/authorize` also refuses a 21st one in progress from one IP (an IPv6 /56) with 429. `/mcp` allows 60 calls a minute per connection (OAuth grant) and
   300 a minute per IP for requests without a valid token; over that it answers 429 with
   `Retry-After` and draft-8 `RateLimit` / `RateLimit-Policy` headers (sent on every `/mcp`
   answer), so a flooded IP sees 429 instead of 401 for up to a minute. The per-connection

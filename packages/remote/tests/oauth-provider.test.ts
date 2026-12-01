@@ -575,6 +575,22 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(eventsIn(stderr)).toEqual([]);
   });
 
+  it('an Approve re-posted after a successful callback ends on the expired page and keeps the done cookie', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const approved = await submitApprove(provider, consent);
+    const name = approved.cookie.split('=')[0]!;
+    const finished = await callback(provider, { state: consent.pending, code: 'hub-code' }, approved.cookie);
+    expect(finished.cookies[name]?.value).toBe('done');
+
+    const again = await submitApprove(provider, { ...consent, cookie: `${name}=done` });
+    expect(again.out.status).toBe(400);
+    expect(again.out.html).toContain('Authorization expired or invalid');
+    expect(again.out.location).toBe('');
+    expect(again.out.setCookieNames.filter((set) => set === name)).toEqual([]);
+  });
+
   it('a callback for an unknown state without a cookie, or with a cookie other than done, ends on the expired page', async () => {
     const { provider } = makeProvider();
 
@@ -585,7 +601,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     const other = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=donex');
     expect(other.status).toBe(400);
     expect(other.html).toContain('Authorization expired or invalid');
-    expect(other.cookies['__Host-xmcp_no-such-state']?.options.maxAge).toBe(0);
+    expect(other.setCookieNames).toEqual([]);
   });
 
   it('a repeat of a callback whose hub exchange failed ends on the expired page', async () => {
@@ -637,6 +653,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(out.status).toBe(400);
     expect(out.location).toBe('');
     expect(hub.calls).toHaveLength(0);
+    const name = cookie.split('=')[0]!;
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]?.options.maxAge).toBe(0);
   });
 
   it.each([
@@ -733,6 +752,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(url.searchParams.get('error_description')).toBe('org_not_approved: Ask your administrator');
     expect(url.searchParams.get('state')).toBe('st4te');
     expect(url.searchParams.get('code')).toBeNull();
+    const name = cookie.split('=')[0]!;
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]?.options.maxAge).toBe(0);
     // The error ended the login: a later code on the same state mints nothing.
     expect((await callback(provider, { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
     expect(hub.calls).toHaveLength(0);
@@ -759,7 +781,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
 
     const unknown = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=v');
     expect(unknown.status).toBe(400);
-    expect(unknown.cookies['__Host-xmcp_no-such-state']?.options.maxAge).toBe(0);
+    expect(unknown.setCookieNames).toEqual([]);
 
     const { pending, cookie } = await approve(provider, client);
     vi.useFakeTimers({ now: Date.now() + 11 * 60 * 1000 });
@@ -887,6 +909,9 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     );
     expect(outs.map((out) => out.status).sort()).toEqual([302, 400]);
     expect(outs.filter((out) => out.location.includes('code=xmcp_ac_'))).toHaveLength(1);
+    // The browser applies the last response: the loser must not undo the winner's done cookie.
+    const name = cookie.split('=')[0]!;
+    expect(outs.find((out) => out.status === 400)!.setCookieNames.filter((set) => set === name)).toEqual([]);
     expect((await callback(instances[1], { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
     expect(hub.calls.filter((call) => call.form.get('grant_type') === 'authorization_code')).toHaveLength(1);
   });
@@ -957,7 +982,7 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     const out = await callback(instances[1], { state: pending, code: 'hub-code' }, cookie);
     expect(out.status).toBe(400);
     expect(out.html).toContain('Authorization expired or invalid');
-    expect(out.cookies[cookie.split('=')[0]!]?.options.maxAge).toBe(0);
+    expect(out.setCookieNames).toEqual([]);
     expect(out.location).toBe('');
     expect(hub.calls).toHaveLength(0);
   });

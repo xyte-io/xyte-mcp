@@ -202,7 +202,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // A mismatch leaves the entry alone: the pending id travels in URLs, so
     // dropping it here would let anyone who saw one cancel that login.
     if (!entry) {
-      if (cookie !== undefined) clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
+      // A done cookie stays: a re-posted Approve must not undo a finished sign-in.
+      if (cookie !== undefined && cookie !== SIGN_IN_DONE) clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       endOnExpiredPage(res, 'expired');
       return;
     }
@@ -262,6 +263,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // in hub's URL, and knowing it must not be enough to cancel the login.
     if (!entry) {
       // This browser's callback already went through: a reload, not a failure.
+      // The answer depends only on the client's own cookie, never on whether the state existed.
       if (cookie === SIGN_IN_DONE) {
         frameDeny(res)
           .status(200)
@@ -269,7 +271,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
           .send(messagePage('Sign-in complete', 'This sign-in is already complete. You can close this tab.'));
         return;
       }
-      if (cookie !== undefined) clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
+      // Never cleared on a missing row: a concurrent callback that read after the
+      // winner's take would undo the winner's done cookie, as the browser applies
+      // the last response. Dead cookies go to /authorize housekeeping or maxAge.
       endOnExpiredPage(res, 'expired');
       return;
     }
@@ -280,10 +284,11 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // Single-use from here: of a replayed or a concurrent second callback, on
     // any instance, only the one whose delete took the row goes on. Approved
     // is read from the taken row, so an Approve landing meanwhile counts.
-    // The flow cookie is cleared on every exit but success, which marks it done.
+    // The flow cookie is cleared on every exit but success, which marks it done,
+    // and a lost take: the browser applies the last response, so clearing there
+    // could undo the winner's done cookie. /authorize expires it if it is dead.
     const taken = await this.store.takePendingSignIn(pendingId, nowSeconds());
     if (!taken) {
-      clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
       endOnExpiredPage(res, 'expired', entry.clientId);
       return;
     }

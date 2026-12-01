@@ -39,6 +39,9 @@ function signIn(overrides: Partial<HubSignIn> = {}): HubSignIn {
   };
 }
 
+/** Caps no test reaches, for the tests that are not about them. */
+const NO_CAPS = { max: 10_000, maxPerIp: 10_000, perIpLimitStartsAt: 10_000 };
+
 function pendingSignIn(overrides: Partial<PendingSignIn> = {}): PendingSignIn {
   return {
     clientId: 'c1',
@@ -51,6 +54,7 @@ function pendingSignIn(overrides: Partial<PendingSignIn> = {}): PendingSignIn {
     approved: false,
     hubVerifier: 'v'.repeat(43),
     expiresAt: NOW() + 600,
+    requesterIpKey: '203.0.113.1',
     ...overrides
   };
 }
@@ -225,16 +229,14 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
   });
 
   describe('pending sign-ins', () => {
-    const MAX = 10_000;
-
     it('round-trips a pending sign-in, with and without its optional fields, until it expires', async () => {
       const now = NOW();
       const full = pendingSignIn({ expiresAt: now + 600 });
       const bare = pendingSignIn({ expiresAt: now + 600 });
       delete bare.state;
       delete bare.resource;
-      expect(await store().createPendingSignIn('p1', full, MAX, now)).toBe(true);
-      expect(await store().createPendingSignIn('p2', bare, MAX, now)).toBe(true);
+      expect((await store().createPendingSignIn('p1', full, NO_CAPS, now)).outcome).toBe('created');
+      expect((await store().createPendingSignIn('p2', bare, NO_CAPS, now)).outcome).toBe('created');
 
       expect(await store().getPendingSignIn('p1', now)).toEqual(full);
       expect(await store().getPendingSignIn('p2', now)).toEqual(bare);
@@ -245,7 +247,7 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
     it('approves only a live one, and a second approve (a double click) still succeeds', async () => {
       const now = NOW();
       // Starts unapproved whatever the caller passed: only Approve sets it.
-      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600, approved: true }), MAX, now);
+      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600, approved: true }), NO_CAPS, now);
       expect((await store().getPendingSignIn('p1', now))?.approved).toBe(false);
 
       expect(await store().approvePendingSignIn('p1', now)).toBe(true);
@@ -257,7 +259,7 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
     it('lets exactly one of two concurrent takes have it, approved flag included', async () => {
       const now = NOW();
-      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), MAX, now);
+      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), NO_CAPS, now);
       await store().approvePendingSignIn('p1', now);
 
       const taken = await Promise.all([
@@ -270,27 +272,107 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
     it('takes no expired one', async () => {
       const now = NOW();
-      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), MAX, now);
+      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), NO_CAPS, now);
       expect(await store().takePendingSignIn('p1', now + 600)).toBeUndefined();
     });
 
     it('refuses a new one at the cap, counting only live ones, and deletes expired ones on insert', async () => {
       const now = NOW();
-      await store().createPendingSignIn('old', pendingSignIn({ expiresAt: now + 10 }), 2, now);
-      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), 2, now);
-      expect(await store().createPendingSignIn('p2', pendingSignIn({ expiresAt: now + 600 }), 2, now)).toBe(false);
+      const limits = { max: 2, maxPerIp: 10, perIpLimitStartsAt: 10 };
+      await store().createPendingSignIn('old', pendingSignIn({ expiresAt: now + 10 }), limits, now);
+      await store().createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 600 }), limits, now);
+      expect(await store().createPendingSignIn('p2', pendingSignIn({ expiresAt: now + 600 }), limits, now)).toEqual({
+        outcome: 'full',
+        live: 2
+      });
 
       // `old` has expired by now + 10: it no longer counts, and goes with the insert.
-      expect(await store().createPendingSignIn('p2', pendingSignIn({ expiresAt: now + 610 }), 2, now + 10)).toBe(true);
+      expect(await store().createPendingSignIn('p2', pendingSignIn({ expiresAt: now + 610 }), limits, now + 10)).toEqual({
+        outcome: 'created',
+        live: 1
+      });
       expect(await store().getPendingSignIn('old', now)).toBeUndefined();
       expect(await store().getPendingSignIn('p1', now)).toBeDefined();
-      expect(await store().createPendingSignIn('p3', pendingSignIn({ expiresAt: now + 610 }), 2, now + 10)).toBe(false);
+      expect((await store().createPendingSignIn('p3', pendingSignIn({ expiresAt: now + 610 }), limits, now + 10)).outcome).toBe('full');
+    });
+
+    it('lets one IP key past maxPerIp while fewer live ones than the threshold are parked', async () => {
+      const now = NOW();
+      const limits = { max: 100, maxPerIp: 2, perIpLimitStartsAt: 5 };
+      for (let i = 0; i < 5; i += 1) {
+        expect((await store().createPendingSignIn(`a${i}`, pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).outcome).toBe('created');
+      }
+    });
+
+    it('from the threshold on, refuses a key at maxPerIp while another key still gets in', async () => {
+      const now = NOW();
+      const limits = { max: 100, maxPerIp: 2, perIpLimitStartsAt: 3 };
+      for (let i = 0; i < 3; i += 1) {
+        await store().createPendingSignIn(`a${i}`, pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      }
+      expect(await store().createPendingSignIn('a3', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).toEqual({
+        outcome: 'ip_full',
+        live: 3
+      });
+      expect(await store().getPendingSignIn('a3', now)).toBeUndefined();
+      expect(await store().createPendingSignIn('b0', pendingSignIn({ requesterIpKey: 'ip-b' }), limits, now)).toEqual({
+        outcome: 'created',
+        live: 3
+      });
+    });
+
+    it('answers full when both caps are reached at once', async () => {
+      const now = NOW();
+      const limits = { max: 2, maxPerIp: 2, perIpLimitStartsAt: 0 };
+      await store().createPendingSignIn('a0', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      await store().createPendingSignIn('a1', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      expect(await store().createPendingSignIn('a2', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).toEqual({
+        outcome: 'full',
+        live: 2
+      });
+    });
+
+    it('answers ip_full when the key is at maxPerIp below the global cap', async () => {
+      const now = NOW();
+      const limits = { max: 3, maxPerIp: 2, perIpLimitStartsAt: 0 };
+      await store().createPendingSignIn('a0', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      await store().createPendingSignIn('a1', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      expect(await store().createPendingSignIn('a2', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).toEqual({
+        outcome: 'ip_full',
+        live: 2
+      });
+    });
+
+    it('counts no expired one toward the threshold', async () => {
+      const now = NOW();
+      const limits = { max: 100, maxPerIp: 1, perIpLimitStartsAt: 2 };
+      await store().createPendingSignIn('old', pendingSignIn({ requesterIpKey: 'ip-b', expiresAt: now + 10 }), limits, now);
+      await store().createPendingSignIn('p1', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      expect((await store().createPendingSignIn('p2', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).outcome).toBe('ip_full');
+
+      // `old` has expired: one live sign-in, below the threshold again.
+      expect((await store().createPendingSignIn('p2', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now + 10)).outcome).toBe('created');
+    });
+
+    it('frees an IP key\'s slots once its sign-ins expire', async () => {
+      const now = NOW();
+      const limits = { max: 10_000, maxPerIp: 2, perIpLimitStartsAt: 0 };
+      const fromA = (expiresAt: number) => pendingSignIn({ requesterIpKey: 'ip-a', expiresAt });
+      await store().createPendingSignIn('old', fromA(now + 10), limits, now);
+      expect(await store().createPendingSignIn('p1', fromA(now + 600), limits, now)).toEqual({
+        outcome: 'created',
+        live: 1
+      });
+      expect((await store().createPendingSignIn('p2', fromA(now + 600), limits, now)).outcome).toBe('ip_full');
+
+      expect((await store().createPendingSignIn('p2', fromA(now + 610), limits, now + 10)).outcome).toBe('created');
+      expect((await store().createPendingSignIn('p3', fromA(now + 610), limits, now + 10)).outcome).toBe('ip_full');
     });
 
     it('names which of the given ids are still live', async () => {
       const now = NOW();
-      await store().createPendingSignIn('live', pendingSignIn({ expiresAt: now + 600 }), MAX, now);
-      await store().createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), MAX, now);
+      await store().createPendingSignIn('live', pendingSignIn({ expiresAt: now + 600 }), NO_CAPS, now);
+      await store().createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), NO_CAPS, now);
 
       expect(await store().livePendingSignInIds(['live', 'expired', 'unknown'], now + 5)).toEqual(
         new Set(['live'])
@@ -300,8 +382,8 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
     it('the cleanup deletes expired ones and counts them', async () => {
       const now = NOW();
-      await store().createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), MAX, now);
-      await store().createPendingSignIn('live', pendingSignIn({ expiresAt: now + 600 }), MAX, now);
+      await store().createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), NO_CAPS, now);
+      await store().createPendingSignIn('live', pendingSignIn({ expiresAt: now + 600 }), NO_CAPS, now);
 
       expect(await store().sweepExpiredOAuthRows(now + 5)).toEqual({
         tokens: 0,
@@ -654,17 +736,44 @@ describe.skipIf(!PG_URL)('PgOAuthStore: cleanup runs and shutdown', () => {
   it('starts a pending sign-in without waiting on an expired row another deleter holds', async () => {
     const store = await PgOAuthStore.connect(PG_URL!, new TokenCipher(KEY_A), 15_000);
     const now = NOW();
-    await store.createPendingSignIn('old', pendingSignIn({ expiresAt: now + 5 }), 10_000, now);
+    await store.createPendingSignIn('old', pendingSignIn({ expiresAt: now + 5 }), NO_CAPS, now);
     const holder = await admin.connect();
     try {
       await holder.query('BEGIN');
       await holder.query('SELECT 1 FROM oauth_pending_sign_ins WHERE id_hash = $1 FOR UPDATE', [hashToken('old')]);
       const started = Date.now();
-      expect(await store.createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 610 }), 10_000, now + 10)).toBe(true);
+      expect((await store.createPendingSignIn('p1', pendingSignIn({ expiresAt: now + 610 }), NO_CAPS, now + 10)).outcome).toBe('created');
       expect(Date.now() - started).toBeLessThan(5_000);
     } finally {
       await holder.query('ROLLBACK');
       holder.release();
+      await store.close();
+    }
+  });
+
+  // An older build inserts no requester_ip_key: its rows count toward the
+  // global cap and the threshold, not toward any key.
+  it('counts a sign-in without an IP key globally and toward the threshold, not per key', async () => {
+    const store = await PgOAuthStore.connect(PG_URL!, new TokenCipher(KEY_A), 15_000);
+    try {
+      const now = NOW();
+      const create = (id: string, key: string, limits: { max: number; maxPerIp: number; perIpLimitStartsAt: number }) =>
+        store.createPendingSignIn(id, pendingSignIn({ requesterIpKey: key }), limits, now);
+      await create('older-build', 'ip-a', NO_CAPS);
+      await admin.query('UPDATE oauth_pending_sign_ins SET requester_ip_key = NULL');
+      expect((await store.getPendingSignIn('older-build', now))?.requesterIpKey).toBe('');
+
+      // Threshold 2: only the NULL row brings the live count to it.
+      const perIpFromTwo = { max: 10, maxPerIp: 1, perIpLimitStartsAt: 2 };
+      expect((await create('p1', 'ip-a', perIpFromTwo)).outcome).toBe('created');
+      expect(await create('p2', 'ip-a', perIpFromTwo)).toEqual({ outcome: 'ip_full', live: 2 });
+
+      // Per key, ip-a holds one (p1), not two: the NULL row is nobody's.
+      const tight = { max: 3, maxPerIp: 2, perIpLimitStartsAt: 0 };
+      expect((await create('p2', 'ip-a', tight)).outcome).toBe('created');
+      // Globally the NULL row counts: three live, the cap.
+      expect(await create('p3', 'ip-b', tight)).toEqual({ outcome: 'full', live: 3 });
+    } finally {
       await store.close();
     }
   });
@@ -679,7 +788,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: cleanup runs and shutdown', () => {
         const id = await a.createGrant(`c${i}`, signIn());
         await a.saveToken({ token: `t${i}`, kind: 'access', grantId: id, expiresAt: NOW() + 600 });
         await a.revokeGrant(id);
-        await a.createPendingSignIn(`p${i}`, pendingSignIn(), 10_000, NOW());
+        await a.createPendingSignIn(`p${i}`, pendingSignIn(), NO_CAPS, NOW());
       }
       const later = NOW() + 365 * 24 * 60 * 60;
       const [fromA, fromB] = await Promise.all([a.sweepExpiredOAuthRows(later), b.sweepExpiredOAuthRows(later)]);
@@ -805,7 +914,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
   it('the cleanup logs the rateLimitCounters step and its code only when that step fails, and still returns the counts', async () => {
     await admin.query('TRUNCATE oauth_pending_sign_ins');
     const now = NOW();
-    await a.createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), 10_000, now);
+    await a.createPendingSignIn('expired', pendingSignIn({ expiresAt: now + 5 }), NO_CAPS, now);
     await admin.query('ALTER TABLE mcp_rate_limit_counters RENAME TO mcp_rate_limit_counters_away');
     const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
@@ -862,7 +971,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: hub tokens at rest', () => {
 
   it('stores a pending sign-in with its id, csrf and browser key hashed and its hub verifier encrypted', async () => {
     const store = await open(KEY_A);
-    await store.createPendingSignIn('pending-id', pendingSignIn(), 10_000, NOW());
+    await store.createPendingSignIn('pending-id', pendingSignIn(), NO_CAPS, NOW());
 
     const { rows } = await admin.query('SELECT * FROM oauth_pending_sign_ins');
     expect(rows).toHaveLength(1);
@@ -881,7 +990,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: hub tokens at rest', () => {
   it('reads a pending sign-in whose verifier it cannot decrypt as gone, logging the reason', async () => {
     const writer = await open(KEY_A);
     const reader = await open(KEY_B);
-    await writer.createPendingSignIn('p1', pendingSignIn(), 10_000, NOW());
+    await writer.createPendingSignIn('p1', pendingSignIn(), NO_CAPS, NOW());
 
     const logText = captureLog();
     expect(await reader.getPendingSignIn('p1', NOW())).toBeUndefined();

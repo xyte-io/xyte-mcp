@@ -209,6 +209,17 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
                 END
    WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';
 `
+  },
+  // Until when a grant sends hub no refresh, after hub rejected this server's
+  // OAuth client (401 invalid_client). Nullable: an older build never sets nor
+  // reads it, and simply refreshes as before.
+  {
+    version: 7,
+    name: 'grants_hub_refresh_blocked_until',
+    breaksRollback: false,
+    sql: `
+  ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS hub_refresh_blocked_until timestamptz;
+`
   }
 ];
 
@@ -553,6 +564,8 @@ interface GrantRow {
   hub_tenant: string;
   hub_email: string | null;
   revoked_at: Date | null;
+  /** NULL unless hub rejected this server's OAuth client on one of its refreshes. */
+  hub_refresh_blocked_until: Date | null;
 }
 
 /** The pool, or one checked-out connection (inside a transaction). */
@@ -724,7 +737,10 @@ export class PgOAuthStore implements OAuthStore {
             }
           }
         : {}),
-      revoked: row.revoked_at !== null
+      revoked: row.revoked_at !== null,
+      ...(row.hub_refresh_blocked_until
+        ? { hubRefreshBlockedUntil: Math.floor(row.hub_refresh_blocked_until.getTime() / 1000) }
+        : {})
     };
   }
 
@@ -844,6 +860,13 @@ export class PgOAuthStore implements OAuthStore {
           },
           revoke: async () => {
             await revokeGrantOn(client, grantId);
+          },
+          // The app's clock, not now(): it decides when the pause ends.
+          blockRefresh: async (untilSeconds) => {
+            await client.query('UPDATE oauth_grants SET hub_refresh_blocked_until = to_timestamp($2) WHERE id = $1', [
+              grantId,
+              untilSeconds
+            ]);
           }
         });
         await client.query('COMMIT');

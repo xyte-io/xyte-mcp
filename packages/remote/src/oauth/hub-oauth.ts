@@ -257,7 +257,8 @@ function codeOf(error: unknown): string | undefined {
 export class HubRefreshError extends XyteError {
   constructor(
     readonly status: number,
-    error: string
+    /** The RFC 6749 5.2 `error` code, '' when hub sent none. */
+    readonly error: string
   ) {
     super(
       status >= 500 ? 'network' : 'auth',

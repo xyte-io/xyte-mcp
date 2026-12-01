@@ -131,9 +131,15 @@ argument. A field without a value is left out.
   hub sign-in failed` line has the detail).
 - `store`: `/authorize` could not save the new sign-in (the database is down or slow); the
   client gets a `server_error` redirect. An `[xyte-mcp] error: authorize:` line has the
-  error code. Not to be confused with the cap: 10,000 sign-ins in progress, counted across
-  all instances, answer `/authorize` with `503` "Too many sign-ins in progress" and write no
-  `sign_in` event.
+  error code. Not to be confused with the global cap: 10,000 sign-ins in progress, counted
+  across all instances, answer `/authorize` with `503` "Too many sign-ins in progress" and
+  write no `sign_in` event.
+- `ip_limit`: the per-IP cap. 20 sign-ins in progress from one IP (an IPv6 address counts by
+  its /56), counted across all instances, answer the next `/authorize` from it with `429` "Too
+  many sign-ins in progress"; a slot frees when one of them finishes or expires (10 minutes).
+  The event names the client, never the IP. The IP is the last `X-Forwarded-For` hop (Express
+  `trust proxy` is 1, the platform router): if a CDN or another proxy is ever put in front of
+  the hostname, raise the trust-proxy hops, or every user shares one key.
 - `error`: an unexpected failure (a stack trace is on the line above).
 
 When the hub rejects a tool call's token and the token refresh that follows fails, the

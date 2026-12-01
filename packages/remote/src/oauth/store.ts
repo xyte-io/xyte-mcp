@@ -112,7 +112,15 @@ export interface PendingSignIn {
   hubVerifier: string;
   /** Seconds since epoch. */
   expiresAt: number;
+  /**
+   * ipKeyGenerator of the /authorize request's IP: an IPv4 address as is, an
+   * IPv6 one masked to its /56. Only counted against the per-IP cap.
+   */
+  requesterIpKey: string;
 }
+
+/** What createPendingSignIn did: parked it, or refused it at the global or the per-IP cap. */
+export type PendingSignInCreation = 'created' | 'full' | 'ip_full';
 
 export interface OAuthStore {
   getClient(clientId: string): Promise<OAuthClientInformationFull | undefined>;
@@ -160,11 +168,17 @@ export interface OAuthStore {
   deleteToken(token: string, kind: TokenKind): Promise<boolean>;
 
   /**
-   * Parks a sign-in unless `max` live ones are parked already (false then).
-   * Deletes the expired ones on the way. The cap is soft across instances: two
-   * concurrent inserts at max - 1 can both pass.
+   * Parks a sign-in unless `max` live ones are parked already ('full'), or
+   * `maxPerIp` live ones with its requesterIpKey ('ip_full'). Deletes the
+   * expired ones on the way. Both caps are soft across instances: two
+   * concurrent inserts one below a cap can both pass.
    */
-  createPendingSignIn(id: string, entry: PendingSignIn, max: number, now: number): Promise<boolean>;
+  createPendingSignIn(
+    id: string,
+    entry: PendingSignIn,
+    limits: { max: number; maxPerIp: number },
+    now: number
+  ): Promise<PendingSignInCreation>;
   /** Live only (expiresAt > now). One the store cannot read back counts as gone. */
   getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined>;
   /** True while it is live, also when it was approved already (a double-clicked Approve). */
@@ -317,14 +331,19 @@ export class MemoryOAuthStore implements OAuthStore {
   async createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    max: number,
+    limits: { max: number; maxPerIp: number },
     now: number
-  ): Promise<boolean> {
+  ): Promise<PendingSignInCreation> {
     this.deleteExpiredPendingSignIns(now);
-    if (this.pendingSignIns.size >= max) return false;
+    if (this.pendingSignIns.size >= limits.max) return 'full';
+    let fromSameIp = 0;
+    for (const parked of this.pendingSignIns.values()) {
+      if (parked.requesterIpKey === entry.requesterIpKey) fromSameIp += 1;
+    }
+    if (fromSameIp >= limits.maxPerIp) return 'ip_full';
     // Like the Postgres column's default: only Approve sets it.
     this.pendingSignIns.set(id, { ...entry, approved: false });
-    return true;
+    return 'created';
   }
 
   async getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined> {

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
 import {
   InvalidClientError,
   InvalidGrantError,
@@ -29,7 +30,13 @@ import {
   type HubSignIn,
   type HubTokens
 } from './hub-oauth.js';
-import { hashToken, type OAuthStore, type PendingSignIn, type TokenRecord } from './store.js';
+import {
+  hashToken,
+  type OAuthStore,
+  type PendingSignIn,
+  type PendingSignInCreation,
+  type TokenRecord
+} from './store.js';
 
 /**
  * The OAuth 2.1 authorization server, backed by hub's own OAuth server.
@@ -56,9 +63,11 @@ const HUB_REFRESH_SKEW_SECONDS = 60;
 const HUB_SAVE_ATTEMPTS = 3;
 
 const PENDING_TTL_SECONDS = 10 * 60;
-// ponytail: a fixed ceiling on parked logins (DCR is open, so /authorize is
-// reachable from any number of IPs); per-client caps if this is ever hit.
+// DCR is open, so /authorize is reachable from any number of IPs: a fixed
+// ceiling on parked logins, and a per-IP one so a few sources cannot fill it
+// for everyone (a per-client cap would not help: client ids are free to mint).
 const MAX_PENDING = 10_000;
+const MAX_PENDING_PER_IP = 20;
 /** Clients send a short random value; this bounds what an unauthenticated /authorize parks for 10 minutes. */
 const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
@@ -134,19 +143,31 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       approved: false,
       // RFC 7636 4.1 (and hub) require 43-128 chars: 32 bytes is 43 in base64url.
       hubVerifier: randomBytes(32).toString('base64url'),
-      expiresAt: now + PENDING_TTL_SECONDS
+      expiresAt: now + PENDING_TTL_SECONDS,
+      requesterIpKey: ipKeyGenerator(res.req.ip ?? '')
     };
     // The SDK turns a throw here into a server_error redirect without a log
     // line, so on-call would not see the sign-ins failing.
-    let created: boolean;
+    let created: PendingSignInCreation;
     try {
-      created = await this.store.createPendingSignIn(pendingId, entry, MAX_PENDING, now);
+      created = await this.store.createPendingSignIn(
+        pendingId,
+        entry,
+        { max: MAX_PENDING, maxPerIp: MAX_PENDING_PER_IP },
+        now
+      );
     } catch (error) {
       logError(`authorize: saving the pending sign-in failed (${errorCodeOf(error)})`);
       logEvent('sign_in', { outcome: 'failed', reason: 'store', client: client.client_id });
       throw error;
     }
-    if (!created) {
+    if (created === 'ip_full') {
+      // Never the IP or its key: the event names the client only.
+      logEvent('sign_in', { outcome: 'failed', reason: 'ip_limit', client: client.client_id });
+      res.status(429).type('html').send(errorPage('Too many sign-ins in progress. Try again shortly.'));
+      return;
+    }
+    if (created === 'full') {
       res.status(503).type('html').send(errorPage('Too many sign-ins in progress. Try again shortly.'));
       return;
     }

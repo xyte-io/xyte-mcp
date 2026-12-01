@@ -958,6 +958,10 @@ export class PgOAuthStore implements OAuthStore {
    * clock so every instance agrees; the window restarts at the first hit after
    * it ends, or once it ends more than one window ahead (the database clock
    * stepped back), so a grant is never locked out longer than one window.
+   * The restart decision reads the database clock once, after the row lock is
+   * held (clock_timestamp(), not now(), which is fixed when the statement
+   * starts), so a call that waited on the lock does not restart a window
+   * another call just started.
    * resetTime is the time left added to this process's clock, the clock the
    * Retry-After header and the 'retry in N s' text are computed against.
    * The express-rate-limit store of the per-grant /mcp limit.
@@ -967,16 +971,15 @@ export class PgOAuthStore implements OAuthStore {
    */
   async countRateLimitHit(key: string, windowMs: number): Promise<{ totalHits: number; resetTime: Date }> {
     const result = await this.pool.query<{ hits: number; remaining_ms: number }>(
-      `INSERT INTO mcp_rate_limit_counters (key, hits, reset_at)
-       VALUES ($1, 1, now() + $2 * interval '1 millisecond')
-       ON CONFLICT (key) DO UPDATE SET
-         hits = CASE WHEN mcp_rate_limit_counters.reset_at <= now()
-                       OR mcp_rate_limit_counters.reset_at > EXCLUDED.reset_at THEN 1
-                     ELSE mcp_rate_limit_counters.hits + 1 END,
-         reset_at = CASE WHEN mcp_rate_limit_counters.reset_at <= now()
-                           OR mcp_rate_limit_counters.reset_at > EXCLUDED.reset_at THEN EXCLUDED.reset_at
-                         ELSE mcp_rate_limit_counters.reset_at END
-       RETURNING hits, (extract(epoch FROM reset_at - now()) * 1000)::float8 AS remaining_ms`,
+      `INSERT INTO mcp_rate_limit_counters AS counter (key, hits, reset_at)
+       VALUES ($1, 1, clock_timestamp() + $2 * interval '1 millisecond')
+       ON CONFLICT (key) DO UPDATE SET (hits, reset_at) = (
+         SELECT CASE WHEN restart THEN 1 ELSE counter.hits + 1 END,
+                CASE WHEN restart THEN clock.at + $2 * interval '1 millisecond' ELSE counter.reset_at END
+           FROM (SELECT clock_timestamp() AS at) AS clock,
+                LATERAL (SELECT counter.reset_at <= clock.at
+                             OR counter.reset_at > clock.at + $2 * interval '1 millisecond' AS restart) AS decision)
+       RETURNING hits, (extract(epoch FROM reset_at - clock_timestamp()) * 1000)::float8 AS remaining_ms`,
       [key, windowMs]
     );
     const row = result.rows[0]!;

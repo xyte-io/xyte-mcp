@@ -63,6 +63,12 @@ const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
 const HUB_REFRESH_SKEW_SECONDS = 60;
 /** Attempts at saving a rotated hub pair. Only the DB write repeats — never the hub POST. */
 const HUB_SAVE_ATTEMPTS = 3;
+/**
+ * How long a grant sends hub no refresh after hub rejected this server's OAuth
+ * client (401 invalid_client): its OAuth app is disabled or our client secret is
+ * wrong, so every refresh would fail the same way until an operator fixes it.
+ */
+const HUB_CLIENT_REJECTED_PAUSE_SECONDS = 300;
 
 const PENDING_TTL_SECONDS = 10 * 60;
 // DCR is open, so /authorize is reachable from any number of IPs: a fixed
@@ -539,8 +545,12 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     const answered: { hub?: HubSignIn; stored?: string; next?: HubTokens } = {};
     /** Set when this refresh ended the grant; logged once the revoke has committed. */
     const ended: { hub?: HubSignIn; stored?: string; reason?: string; detail?: string } = {};
-    /** Set when the POST failed before it was sent: thrown after the lock's commit, which wrote nothing. */
-    let unreachable: HubUnreachableError | undefined;
+    /**
+     * Thrown after the lock's commit: the POST failed before it was sent (the
+     * commit wrote nothing), or hub rejected our OAuth client (the commit saves
+     * the refresh pause), or that pause is still on.
+     */
+    let failAfterCommit: XyteError | undefined;
     let accessToken: string | undefined;
     try {
       // Every signed-out outcome returns undefined rather than throwing: a throw
@@ -562,6 +572,12 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         if (this.draining) {
           throw new XyteError('network', 'The server is restarting.', ['Retry in a few seconds.']);
         }
+        // Hub rejected our OAuth client on a recent refresh: it would again. No
+        // log line, so an outage logs one alert per grant per pause.
+        if ((locked.grant.hubRefreshBlockedUntil ?? 0) > nowSeconds()) {
+          failAfterCommit = hubClientRejected();
+          return undefined;
+        }
         // Sent once, never retried: once hub answers, it is burned.
         this.posting.add(grantId);
         let next: HubTokens | 'invalid_grant';
@@ -574,7 +590,26 @@ export class XyteOAuthProvider implements OAuthServerProvider {
           // of an outage, and nothing was written, so the commit is harmless.
           if (error instanceof HubUnreachableError) {
             logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unreachable', error_code: error.code });
-            unreachable = error;
+            failAfterCommit = error;
+            return undefined;
+          }
+          // Hub's OAuth app is disabled or our client secret is wrong: nothing
+          // rotated, and every grant's refresh gets the same answer until an
+          // operator fixes it. The grant is kept (a wrong secret must not end every
+          // sign-in), and its refreshes pause, so calls do not each send one.
+          if (error instanceof HubRefreshError && error.status === 401 && error.error === 'invalid_client') {
+            try {
+              await locked.blockRefresh(nowSeconds() + HUB_CLIENT_REJECTED_PAUSE_SECONDS);
+            } catch (blockError) {
+              logError(`grant ${grantId}: could not save the refresh pause (${errorCodeOf(blockError)})`);
+            }
+            logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'client_rejected', hub_status: 401 });
+            logError(
+              `ERROR grant ${grantId}: hub rejected this server's OAuth client (401 invalid_client) on refresh; ` +
+                `refreshes for this connection paused for ${HUB_CLIENT_REJECTED_PAUSE_SECONDS} s. ` +
+                "Check that the hub OAuth application is enabled and that the server's hub client secret is current."
+            );
+            failAfterCommit = hubClientRejected();
             return undefined;
           }
           const hubStatus = error instanceof HubRefreshError ? error.status : undefined;
@@ -662,8 +697,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         }
         throw signInGone();
       }
-      // The commit failed after an unreachable POST: still nothing was sent.
-      if (unreachable) throw unreachable;
+      // The commit failed after an unreachable POST (still nothing was sent) or
+      // a rejected client (the pause is lost; the next call asks hub again).
+      if (failAfterCommit) throw failAfterCommit;
       // A XyteError is ours (signed out, hub rejected, restarting); after the
       // POST, anything else is not a lock failure.
       if (this.posting.has(grantId) || error instanceof XyteError) throw error;
@@ -672,7 +708,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       logError(`grant ${grantId}: grant lock transaction failed for a hub refresh (${errorCodeOf(error)})`);
       throw signInBusy();
     }
-    if (unreachable) throw unreachable;
+    if (failAfterCommit) throw failAfterCommit;
     if (accessToken === undefined) {
       this.unsaved.delete(grantId);
       if (ended.detail) logError(`grant ${grantId}: ${ended.detail}; revoked the grant`);
@@ -1019,6 +1055,13 @@ function signInBusy(): XyteError {
     'This Xyte sign-in is busy: another request is refreshing it, or the server is busy.',
     ['Retry in a few seconds.']
   );
+}
+
+/** Hub rejects this server's OAuth client: an operator must fix it; the user's sign-in is intact. */
+function hubClientRejected(): XyteError {
+  return new XyteError('auth', 'The Xyte connection is not available right now.', [
+    'Contact your Xyte administrator. You are still signed in, so there is no need to reconnect.'
+  ]);
 }
 
 function signInGone(): XyteError {

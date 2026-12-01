@@ -30,6 +30,11 @@ export interface GrantRecord {
   /** Absent once revoked: revocation drops the hub tokens. */
   hub?: HubSignIn;
   revoked: boolean;
+  /**
+   * Seconds since epoch: no hub refresh is sent for this grant before then
+   * (hub rejected this server's OAuth client). A past value means not paused.
+   */
+  hubRefreshBlockedUntil?: number;
 }
 
 export interface TokenRecord {
@@ -86,6 +91,8 @@ export interface LockedGrant {
   rotate(previousRefreshToken: string, next: HubTokens): Promise<boolean>;
   /** revokeGrant, inside the lock. */
   revoke(): Promise<void>;
+  /** Sets hubRefreshBlockedUntil, inside the lock. */
+  blockRefresh(untilSeconds: number): Promise<void>;
 }
 
 /** Rows one cleanup run deleted, per table. */
@@ -331,6 +338,10 @@ export class MemoryOAuthStore implements OAuthStore {
         rotate: (previous, next) => this.rotateHubTokens(grantId, previous, next),
         revoke: async () => {
           await this.revokeGrant(grantId);
+        },
+        blockRefresh: async (untilSeconds) => {
+          const grant = this.grants.get(grantId);
+          if (grant) grant.hubRefreshBlockedUntil = untilSeconds;
         }
       })
     );

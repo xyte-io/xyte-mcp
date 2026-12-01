@@ -594,7 +594,10 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   lookup or connect failed (a connect timeout included, when `XYTE_MCP_TIMEOUT_MS` is above
   about 11 s; see OPERATIONS.md), before the request was sent, keeps
   the grant: the call fails with a retryable error and the next one sends the same, still
-  unused, refresh token. The chain ends 90 days after the first sign-in (hub's refresh tokens
+  unused, refresh token. Hub `401` `invalid_client` on a refresh (the hub OAuth application is
+  disabled, or this server's client secret is wrong) also keeps the grant: the call fails with
+  "The Xyte connection is not available right now", and that connection sends no refresh for
+  5 minutes, then tries again with the same refresh token (see OPERATIONS.md). The chain ends 90 days after the first sign-in (hub's refresh tokens
   inherit the first one's expiry): then the client's next request gets a `401` and the user
   signs in again. Hub's token response carries no chain expiry,
   so this cannot be announced ahead.
@@ -631,7 +634,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   it, and it lives in config, not in the database), which is why rotating it works: after that
   upgrade, have the hub re-issue this server's OAuth client secret and set it as
   `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` right away — hub refreshes fail from the moment the hub
-  re-issues the secret until the new value is set. Treat those copies as sensitive until then. The schema is versioned: the
+  re-issues the secret until the new value is set, and affected connections recover by
+  themselves up to 5 minutes after that, with no new sign-in. Treat those copies as sensitive until then. The schema is versioned: the
   Procfile's release phase applies the migrations not yet recorded in `oauth_schema_migrations`,
   in order and once each, under a lock so two runs take turns; each boot runs the same check
   again, which then applies nothing. All of them run in one transaction, so a failed migration

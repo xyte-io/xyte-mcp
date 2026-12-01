@@ -6,6 +6,7 @@
 - `XYTE_MCP_ALLOW_WRITES`: the hosted server is read-only unless it is set to `1`. Over stdio, writes stay permitted by default and `XYTE_MCP_READ_ONLY=1` still wins.
 - Catalog: "Signed-in user access" notes on endpoints whose results depend on the signed-in user.
 - Hosted server: registered OAuth clients' secrets are stored as SHA-256 hashes; schema migration 6 hashes the existing ones (one-way). Older builds (during the release window or after a rollback past schema 6) skip the client-secret check, and plain secrets an older build writes stay at rest; see "Schema version 6" in `packages/remote/OPERATIONS.md`.
+- Hosted server: a hub `401 invalid_client` on a token refresh (hub OAuth application disabled, or a wrong client secret) keeps the connection and pauses its refreshes for 5 minutes instead of sending one on every call; the user gets a clear error and needs no new sign-in once it is fixed. Schema migration 7 adds the nullable `oauth_grants.hub_refresh_blocked_until` (rollback-safe).
 - The repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub). It is not part of the npm package.
 
 ## 0.5.3

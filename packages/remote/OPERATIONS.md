@@ -111,7 +111,7 @@ argument. A field without a value is left out.
 | --- | --- | --- |
 | `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `duration_ms` |
 | `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
-| `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, or a `3xx`: token requests never follow a redirect; the connection is kept), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
+| `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, or a `3xx`: token requests never follow a redirect; the connection is kept), `client_rejected` (hub `401` `invalid_client`: the hub refuses this server's own OAuth client; the connection is kept and its refreshes pause for 5 minutes, see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client)), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
 
 `sign_in` `failed` reasons:
@@ -198,6 +198,34 @@ lock; at boot it first holds 1 for the schema check, closed before the other 8 o
 phase holds 1 while it runs. So the peak is dynos × 8 + 1 during the release (the old dynos hold
 theirs), and about 2 × dynos × 8 during a preboot or rolling deploy, while old and new dynos
 overlap. Check both against the Postgres plan's connection limit before scaling.
+
+### Hub refuses this server's OAuth client
+
+When the hub answers a refresh with `401` `invalid_client`, its OAuth application for this
+server is disabled or `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` is wrong (for example during a
+client-secret rotation). The hub sends the same answer to every connection, and a wrong
+secret must not end every sign-in, so the connection is kept and its stored refresh token is
+unchanged. That connection then sends the hub no refresh for 5 minutes (stored per connection
+in the database, so every instance honours it). The tool call, and every call of that
+connection during the pause, fails with "The Xyte connection is not available right now" and
+a hint that the user is still signed in. Each first refusal writes one `hub_refresh` event with
+`outcome` `client_rejected` and one line, per connection per pause:
+
+```
+[xyte-mcp] error: ERROR grant <id>: hub rejected this server's OAuth client (401 invalid_client) on refresh; refreshes for this connection paused for 300 s. Check that the hub OAuth application is enabled and that the server's hub client secret is current.
+```
+
+Calls during the pause log nothing more. The fix is at the hub or in the config: enable the
+hub OAuth application again, or set `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` to the hub's current
+secret. Connections then recover by themselves within 5 minutes, with no new sign-in: after
+the pause, the next call refreshes with the same refresh token. If the hub still refuses, a
+new 5-minute pause and a new line follow. If saving the pause fails, a
+`grant <id>: could not save the refresh pause (<code>)` line follows, and that connection's
+next call asks the hub again. To count the connections paused right now:
+
+```sql
+SELECT count(*) FROM oauth_grants WHERE hub_refresh_blocked_until > now() AND revoked_at IS NULL;
+```
 
 ### Cleanup of old rows
 
@@ -364,6 +392,7 @@ it from production data**.
 | Server down | Uptime check on `GET /healthz` | Fails 2 checks in a row. Timeout about 25 s: with a hung database the check can take up to 20 s (connect + query timeout, 10 s each) before it answers `503`. Probes share one database check and reuse its answer for 2 s. |
 | 5xx rate | Router lines with `status>=500` (this includes our own `500` and `503` answers) | More than 5% of requests over 5 minutes, with at least 20 requests |
 | Hub refresh failures | `hub_refresh` with `outcome` other than `ok` | More than 5 in 15 minutes. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). `unreachable` repeats on every call of a connection while the hub cannot be reached, so count distinct `connection` values, or alert on `unreachable` separately. |
+| Hub refuses the server's OAuth client | `hub_refresh` with `outcome=client_rejected` (one per connection per 5-minute pause) | Any. See [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client). |
 | Revoke spike | `revoke` events, counted by `reason` | More than 10 with a reason other than `client` in 1 hour. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). |
 | Cleanup failures | `OAuth store cleanup: the <step> step failed` or `OAuth store cleanup failed` | The same failure in 3 consecutive hourly runs on a dyno. The `deleted` line after a partial run still looks normal. |
 | Rate-limit hits | Router lines with `status=429` (the limits on `/register`, `/token`, `/revoke`, `/authorize`), plus `hub_refresh` with `outcome=rate_limited`, plus `tool_call` with `status=429` | More than 10 in 15 minutes |
@@ -396,8 +425,11 @@ it from production data**.
   `5xx` at once means the hub or the network to it; check the hub's health first, and for
   `unreachable` (a failed DNS lookup or connect) the hub URL and DNS (`error_code`
   `ENOTFOUND` or `EAI_AGAIN`) or the network path to the hub (`ECONNREFUSED`, or a connect
-  timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect). Many `rejected` with `hub_status` `401` or `400` at once
-  means the hub refuses this server itself: check its hub OAuth client id and secret (`XYTE_MCP_HUB_OAUTH_CLIENT_ID`, `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET`).
+  timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect). `client_rejected`
+  means the hub refuses this server itself: check that the hub OAuth application is enabled,
+  and the server's hub OAuth client id and secret (`XYTE_MCP_HUB_OAUTH_CLIENT_ID`,
+  `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET`); see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client).
+  Many `rejected` with `hub_status` `401` or `400` at once points the same way.
   A hub OAuth client-secret rotation in progress (the step after the token-encryption upgrade)
   causes such a burst until `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` holds the new secret.
   `invalid_grant` on connections signed in about 90 days ago is [the 90-day end](#the-90-day-end).

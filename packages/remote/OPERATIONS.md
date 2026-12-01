@@ -111,7 +111,7 @@ argument. A field without a value is left out.
 | --- | --- | --- |
 | `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `duration_ms` |
 | `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
-| `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, the connection is kept), `invalid_grant` (the hub chain is dead), `unknown` (timeout, network error, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
+| `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, or a `3xx`: token requests never follow a redirect; the connection is kept), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
 
 `sign_in` `failed` reasons:
@@ -149,10 +149,13 @@ argument. A field without a value is left out.
   trust-proxy hops, or every user shares one key.
 - `error`: an unexpected failure (a stack trace is on the line above).
 
-When the hub rejects a tool call's token and the token refresh that follows fails, the
-`tool_call` line has `outcome` `error` and no `status`. The reason is on the `hub_refresh` line
-of the same `connection` just before it; if there is none, look for that grant's
-`grant lock transaction failed for a hub refresh` line (below).
+When a tool call's hub token refresh fails (because the token was due, or the hub rejected
+it), the `tool_call` line has `outcome` `error` and no `status`. The reason is on the
+`hub_refresh` line of the same `connection` just before it; concurrent calls of one connection
+share one refresh, so they share that one `hub_refresh` line (`unreachable` there means the DNS lookup or
+connect failed, so the request was never sent; the connection is kept and the next call
+retries); if there is none, look for that grant's `grant lock transaction failed for a hub
+refresh` line (below).
 
 One connection's hub refresh runs once at a time across all server processes (a Postgres row
 lock); a revoke of the connection waits for it too. A call that waits longer than the hub
@@ -166,6 +169,14 @@ code literally as `Error`. A disconnect that cannot get the lock in that time an
 with an `[xyte-mcp] error: grant <id>: grant lock transaction failed for a revoke (<code>)`
 line; the connection is not revoked, and the client may retry. During shutdown a disconnect
 answers `400` `temporarily_unavailable`, with no log line.
+
+While the hub drops connection attempts (no answer at all, rather than a refusal), every call
+of a connection due for a refresh holds one of the 3 lock connections for about 10 s (the
+connect timeout) and ends `unreachable`. Other calls may then get "This Xyte sign-in is busy",
+and a disconnect may answer `500` as above, until the hub answers again. Keeping the connection
+on a connect timeout needs `XYTE_MCP_TIMEOUT_MS` above about 11 s (undici's connect timeout is
+10 s); with a lower value the request timeout fires first, the outcome is `unknown`, and a
+silent hub ends connections as before.
 
 Saving the new tokens after a hub refresh is retried while the lock is held, and if every try
 fails the connection is revoked under the same lock (`hub_save_failed`). Only when the lock's
@@ -316,11 +327,14 @@ release (see [A failed release](#a-failed-release)). The hub does not trim its v
 `MCP_RATE_BUCKET_SECRET` on the hub with no surrounding whitespace, or it never matches.
 
 While the secret is set, the server does not follow hub redirects, so `XYTE_HUB_URL` must be
-the final hub address. A redirect fails the call and shows up as:
+the final hub address. Hub token and revoke requests never follow a redirect, set or not: a
+`XYTE_HUB_URL` that redirects (for example `http://` to `https://`) breaks sign-in and every refresh.
+A redirect fails the call and shows up as:
 
-- `tool_call` with `status=302`;
+- `tool_call` with `status=302` (only while the rate-bucket secret is set);
 - `hub_refresh` with `outcome=rejected` and `hub_status=302`;
-- `hub code exchange failed: 302` on a sign-in;
+- `tool_call` with `outcome=error` and no `status`, right after that `hub_refresh` line;
+- `hub code exchange failed: 302` on a sign-in, with `sign_in` `outcome=failed` `reason=exchange`;
 - `hub revoke failed: 302` on a disconnect.
 
 The fix is `XYTE_HUB_URL` pointing at the final address (the redirect's target).
@@ -349,7 +363,7 @@ it from production data**.
 | --- | --- | --- |
 | Server down | Uptime check on `GET /healthz` | Fails 2 checks in a row. Timeout about 25 s: with a hung database the check can take up to 20 s (connect + query timeout, 10 s each) before it answers `503`. Probes share one database check and reuse its answer for 2 s. |
 | 5xx rate | Router lines with `status>=500` (this includes our own `500` and `503` answers) | More than 5% of requests over 5 minutes, with at least 20 requests |
-| Hub refresh failures | `hub_refresh` with `outcome` other than `ok` | More than 5 in 15 minutes. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). |
+| Hub refresh failures | `hub_refresh` with `outcome` other than `ok` | More than 5 in 15 minutes. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). `unreachable` repeats on every call of a connection while the hub cannot be reached, so count distinct `connection` values, or alert on `unreachable` separately. |
 | Revoke spike | `revoke` events, counted by `reason` | More than 10 with a reason other than `client` in 1 hour. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). |
 | Cleanup failures | `OAuth store cleanup: the <step> step failed` or `OAuth store cleanup failed` | The same failure in 3 consecutive hourly runs on a dyno. The `deleted` line after a partial run still looks normal. |
 | Rate-limit hits | Router lines with `status=429` (the limits on `/register`, `/token`, `/revoke`, `/authorize`), plus `hub_refresh` with `outcome=rate_limited`, plus `tool_call` with `status=429` | More than 10 in 15 minutes |
@@ -378,10 +392,12 @@ it from production data**.
   counter could not be written); a plain `Error` code there is a pg pool or query timeout.
   A `503` on `/authorize` with a `sign_in` `failed` `pool_full` event is the cap of 10,000
   sign-ins in progress, not an outage: many sign-ins started and not finished.
-- **Hub refresh failures:** the `outcome` and `hub_status`. Many `unknown` or `5xx` at once
-  means the hub or the network to it; check the hub's health first. Many `rejected` with
-  `hub_status` `401` or `400` at once means the hub refuses this server itself: check its hub
-  OAuth client id and secret (`XYTE_MCP_HUB_OAUTH_CLIENT_ID`, `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET`).
+- **Hub refresh failures:** the `outcome` and `hub_status`. Many `unknown`, `unreachable` or
+  `5xx` at once means the hub or the network to it; check the hub's health first, and for
+  `unreachable` (a failed DNS lookup or connect) the hub URL and DNS (`error_code`
+  `ENOTFOUND` or `EAI_AGAIN`) or the network path to the hub (`ECONNREFUSED`, or a connect
+  timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect). Many `rejected` with `hub_status` `401` or `400` at once
+  means the hub refuses this server itself: check its hub OAuth client id and secret (`XYTE_MCP_HUB_OAUTH_CLIENT_ID`, `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET`).
   A hub OAuth client-secret rotation in progress (the step after the token-encryption upgrade)
   causes such a burst until `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` holds the new secret.
   `invalid_grant` on connections signed in about 90 days ago is [the 90-day end](#the-90-day-end).

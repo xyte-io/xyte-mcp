@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** `@xyteai/mcp` resolves only `.` and the subpaths listed in its `package.json` `exports`; deep imports into `dist/` no longer resolve.
+- `XYTE_MCP_ALLOW_WRITES`: the hosted server is read-only unless it is set to `1`. Over stdio, writes stay permitted by default and `XYTE_MCP_READ_ONLY=1` still wins.
+- Catalog: "Signed-in user access" notes on endpoints whose results depend on the signed-in user.
+- The repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub). It is not part of the npm package.
+
 ## 0.5.3
 
 - Catalog regenerated from the hub release of 2026-11-26 (DEV-8305, DEV-7341, DEV-8208):

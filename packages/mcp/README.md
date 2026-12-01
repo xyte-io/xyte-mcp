@@ -208,8 +208,10 @@ git diff packages/mcp/src/catalog/endpoints.generated.json    # review, then com
 
 CI cannot regenerate this (it has no hub checkout), so refreshing it is a maintainer step
 in the release checklist. Never hand-merge a conflict in the generated file: take either
-side, regenerate from hub master and commit that. `--check` verifies a committed file matches
-a fresh generation:
+side, regenerate from hub master and commit that. One exception for now: on
+`feature/remote-mcp` the file is a per-endpoint merge of `main`'s catalog and the branch's hub
+changes, because no single hub ref holds both yet; regenerate it once the hub branch is in hub
+master. `--check` verifies a committed file matches a fresh generation:
 
 ```bash
 node packages/mcp/scripts/generate-catalog.mjs --hub-path ../hub --check

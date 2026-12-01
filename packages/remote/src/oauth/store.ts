@@ -113,14 +113,32 @@ export interface PendingSignIn {
   /** Seconds since epoch. */
   expiresAt: number;
   /**
-   * ipKeyGenerator of the /authorize request's IP: an IPv4 address as is, an
-   * IPv6 one masked to its /56. Only counted against the per-IP cap.
+   * SHA-256 (hashToken) of the ipKeyGenerator key of the /authorize request's
+   * IP: an IPv4 address as is, an IPv6 one masked to its /56. Only counted
+   * against the per-IP cap. Not anonymous (an IPv4 hash can be brute-forced),
+   * but kept no longer than the sign-in (10 minutes).
    */
   requesterIpKey: string;
 }
 
-/** What createPendingSignIn did: parked it, or refused it at the global or the per-IP cap. */
-export type PendingSignInCreation = 'created' | 'full' | 'ip_full';
+/**
+ * The global cap on live pending sign-ins, and the per-IP-key one, which
+ * applies only once `perIpLimitStartsAt` live ones are parked.
+ */
+export interface PendingSignInLimits {
+  max: number;
+  maxPerIp: number;
+  perIpLimitStartsAt: number;
+}
+
+/**
+ * What createPendingSignIn did: parked it, or refused it at the global or the
+ * per-IP cap; `live` is how many live ones were parked before it.
+ */
+export interface PendingSignInCreation {
+  outcome: 'created' | 'full' | 'ip_full';
+  live: number;
+}
 
 export interface OAuthStore {
   getClient(clientId: string): Promise<OAuthClientInformationFull | undefined>;
@@ -169,14 +187,15 @@ export interface OAuthStore {
 
   /**
    * Parks a sign-in unless `max` live ones are parked already ('full'), or
-   * `maxPerIp` live ones with its requesterIpKey ('ip_full'). Deletes the
-   * expired ones on the way. Both caps are soft across instances: two
-   * concurrent inserts one below a cap can both pass.
+   * at least `perIpLimitStartsAt` live ones are and `maxPerIp` of them carry
+   * its requesterIpKey ('ip_full'). Deletes the expired ones on the way. Both
+   * caps are soft across instances: two concurrent inserts one below a cap
+   * can both pass.
    */
   createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    limits: { max: number; maxPerIp: number },
+    limits: PendingSignInLimits,
     now: number
   ): Promise<PendingSignInCreation>;
   /** Live only (expiresAt > now). One the store cannot read back counts as gone. */
@@ -331,19 +350,22 @@ export class MemoryOAuthStore implements OAuthStore {
   async createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    limits: { max: number; maxPerIp: number },
+    limits: PendingSignInLimits,
     now: number
   ): Promise<PendingSignInCreation> {
     this.deleteExpiredPendingSignIns(now);
-    if (this.pendingSignIns.size >= limits.max) return 'full';
-    let fromSameIp = 0;
-    for (const parked of this.pendingSignIns.values()) {
-      if (parked.requesterIpKey === entry.requesterIpKey) fromSameIp += 1;
+    const live = this.pendingSignIns.size;
+    if (live >= limits.max) return { outcome: 'full', live };
+    if (live >= limits.perIpLimitStartsAt) {
+      let fromSameIp = 0;
+      for (const parked of this.pendingSignIns.values()) {
+        if (parked.requesterIpKey === entry.requesterIpKey) fromSameIp += 1;
+      }
+      if (fromSameIp >= limits.maxPerIp) return { outcome: 'ip_full', live };
     }
-    if (fromSameIp >= limits.maxPerIp) return 'ip_full';
     // Like the Postgres column's default: only Approve sets it.
     this.pendingSignIns.set(id, { ...entry, approved: false });
-    return 'created';
+    return { outcome: 'created', live };
   }
 
   async getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined> {

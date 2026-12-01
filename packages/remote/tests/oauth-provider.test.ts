@@ -9,7 +9,7 @@ import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/au
 import { createHubOAuth } from '../src/oauth/hub-oauth.js';
 import { hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
-import { MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
+import { hashToken, MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
 import { TokenCipher } from '../src/oauth/token-cipher.js';
 import { stubHttp } from '../../mcp/tests/support/context.js';
 import { hubAcceptsPkce } from './support/pkce.js';
@@ -136,6 +136,17 @@ function makeProvider(store: OAuthStore = new MemoryOAuthStore(), hub = fakeHub(
     ISSUER
   );
   return { provider, store, hub };
+}
+
+/**
+ * The per-IP cap applies from the first sign-in, not only above the
+ * production threshold; returns the spy, whose calls carry what was stored.
+ */
+function perIpLimitFromTheStart(store: OAuthStore) {
+  const create = store.createPendingSignIn.bind(store);
+  return vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, limits, now) =>
+    create(id, entry, { ...limits, perIpLimitStartsAt: 0 }, now)
+  );
 }
 
 /** Every pending sign-in row in the store, live or not. */
@@ -461,7 +472,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     ]);
   });
 
-  it('answers 503 instead of parking more than 10 000 pending sign-ins', async () => {
+  it('answers 503 instead of parking more than 10 000 pending sign-ins, logging pool_full', async () => {
     const { provider, store } = makeProvider();
     const client = await registeredClient(provider);
     // One IP each, or the per-IP cap answers first.
@@ -475,15 +486,18 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     const stderr = await captureStderr(async () => {
       const out = await start(10_000);
       expect(out.status).toBe(503);
-      expect(out.html).toContain('Too many sign-ins in progress');
+      expect(out.html).toContain('Too many sign-ins in progress. Try again shortly.');
     });
-    expect(eventsIn(stderr)).toEqual([]);
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'pool_full', client: 'client-1' }
+    ]);
     expect(await pendingRowCount(store)).toBe(10_000);
   });
 
-  // DCR is open, so one source must not fill the global cap for everyone.
-  it('answers 429 to a 21st sign-in in progress from one IP, logging no IP, and still serves another IP', async () => {
+  // DCR is open, so under pressure one source must not fill the global cap for everyone.
+  it('answers 429 to a 21st sign-in in progress from one IP above the threshold, logging no IP, and still serves another IP', async () => {
     const { provider, store } = makeProvider();
+    const create = perIpLimitFromTheStart(store);
     const client = await registeredClient(provider);
     const start = async (ip: string) => {
       const { out, res } = fakeRes(ip);
@@ -497,15 +511,41 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       refused = await start('198.51.100.7');
     });
     expect(refused.status).toBe(429);
-    expect(refused.html).toContain('Too many sign-ins in progress');
+    expect(refused.html).toContain('Too many sign-ins in progress from your network. Try again in a few minutes.');
     expect(refused.cookies).toEqual({});
     expect(eventsIn(stderr)).toEqual([
-      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1' }
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
     ]);
+    // The stored key is a hash of the IP, and neither reaches the log.
+    const storedKey = create.mock.calls[0]![1].requesterIpKey;
+    expect(storedKey).toBe(hashToken('198.51.100.7'));
     expect(stderr).not.toContain('198.51.100.7');
+    expect(stderr).not.toContain(storedKey);
     expect(await pendingRowCount(store)).toBe(20);
 
     expect((await start('198.51.100.8')).status).toBe(200);
+  });
+
+  it('counts IPv6 addresses by their /56', async () => {
+    const { provider, store } = makeProvider();
+    perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    // 2001:db8:0:100::/56 spans 2001:db8:0:100:: to 2001:db8:0:1ff:ffff:...
+    for (let i = 0; i < 20; i += 1) {
+      expect((await start(`2001:db8:0:1${(i % 16).toString(16)}0::${i + 1}`)).status).toBe(200);
+    }
+    let refused!: Awaited<ReturnType<typeof start>>;
+    const stderr = await captureStderr(async () => {
+      refused = await start('2001:db8:0:1ff::99');
+    });
+    expect(refused.status).toBe(429);
+    expect(stderr).not.toContain('2001:db8');
+    expect((await start('2001:db8:0:200::1')).status).toBe(200);
   });
 
   it('callback mints a code bound to the client challenge and stores the hub sign-in', async () => {

@@ -17,6 +17,7 @@ import {
   type OAuthStore,
   type PendingSignIn,
   type PendingSignInCreation,
+  type PendingSignInLimits,
   type TokenKind,
   type TokenRecord
 } from './store.js';
@@ -170,9 +171,11 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
   );
 `
   },
-  // The key the per-IP cap on sign-ins in progress counts by. Nullable: an
-  // older build inserts NULL, which the per-IP count ignores. No index: the
-  // insert already scans the live rows on the expires_at index.
+  // The key the per-IP cap on sign-ins in progress counts by: a SHA-256 of the
+  // requester's IP key. Not anonymous (an IPv4 hash can be brute-forced), but a
+  // row lives 10 minutes. Nullable: an older build inserts NULL, which the
+  // per-IP count ignores. No index: the insert already scans the live rows on
+  // the expires_at index.
   {
     version: 5,
     name: 'pending_sign_ins_requester_ip',
@@ -886,20 +889,21 @@ export class PgOAuthStore implements OAuthStore {
 
   /**
    * One statement: the expired rows go, and the insert happens only while
-   * fewer than `max` live rows remain and fewer than `maxPerIp` of them carry
-   * this requester's IP key (one pass over ≤ 10 000 live rows, found on the
-   * expires_at index). All parts read the same snapshot, so the counts skip
-   * the expired rows rather than waiting for their delete. SKIP LOCKED: an
+   * fewer than `max` live rows remain and, from `perIpLimitStartsAt` live rows
+   * on, fewer than `maxPerIp` of them carry this requester's IP key (one pass
+   * over ≤ 10 000 live rows, found on the expires_at index). All parts read
+   * the same snapshot, so the counts skip the expired rows rather than
+   * waiting for their delete. SKIP LOCKED: an
    * expired row another deleter (a concurrent /authorize, the cleanup) holds
    * is left to it, not waited on up to the pool's lock_timeout.
    */
   async createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    limits: { max: number; maxPerIp: number },
+    limits: PendingSignInLimits,
     now: number
   ): Promise<PendingSignInCreation> {
-    const result = await this.pool.query<{ outcome: PendingSignInCreation }>(
+    const result = await this.pool.query<PendingSignInCreation>(
       `WITH expired AS (
          DELETE FROM oauth_pending_sign_ins WHERE id_hash IN (
            SELECT id_hash FROM oauth_pending_sign_ins
@@ -916,12 +920,13 @@ export class PgOAuthStore implements OAuthStore {
            (id_hash, client_id, redirect_uri, code_challenge, client_state, resource,
             csrf_hash, browser_key_hash, hub_pkce_verifier, expires_at, requester_ip_key)
          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10), $13
-           FROM live WHERE total < $12 AND from_same_ip < $14
+           FROM live WHERE total < $12 AND (total < $15 OR from_same_ip < $14)
          RETURNING 1
        )
        SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN 'created'
                    WHEN (SELECT total FROM live) >= $12 THEN 'full'
-                   ELSE 'ip_full' END AS outcome`,
+                   ELSE 'ip_full' END AS outcome,
+              (SELECT total FROM live)::int AS live`,
       [
         hashToken(id),
         entry.clientId,
@@ -936,10 +941,11 @@ export class PgOAuthStore implements OAuthStore {
         now,
         limits.max,
         entry.requesterIpKey,
-        limits.maxPerIp
+        limits.maxPerIp,
+        limits.perIpLimitStartsAt
       ]
     );
-    return result.rows[0]!.outcome;
+    return result.rows[0]!;
   }
 
   async getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined> {

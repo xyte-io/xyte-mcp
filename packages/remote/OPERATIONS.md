@@ -131,15 +131,20 @@ argument. A field without a value is left out.
   hub sign-in failed` line has the detail).
 - `store`: `/authorize` could not save the new sign-in (the database is down or slow); the
   client gets a `server_error` redirect. An `[xyte-mcp] error: authorize:` line has the
-  error code. Not to be confused with the global cap: 10,000 sign-ins in progress, counted
-  across all instances, answer `/authorize` with `503` "Too many sign-ins in progress" and
-  write no `sign_in` event.
-- `ip_limit`: the per-IP cap. 20 sign-ins in progress from one IP (an IPv6 address counts by
-  its /56), counted across all instances, answer the next `/authorize` from it with `429` "Too
-  many sign-ins in progress"; a slot frees when one of them finishes or expires (10 minutes).
-  The event names the client, never the IP. The IP is the last `X-Forwarded-For` hop (Express
-  `trust proxy` is 1, the platform router): if a CDN or another proxy is ever put in front of
-  the hostname, raise the trust-proxy hops, or every user shares one key.
+  error code. Not to be confused with `pool_full`.
+- `pool_full`: the global cap. 10,000 sign-ins in progress, counted across all instances,
+  answer `/authorize` with `503` "Too many sign-ins in progress"; a slot frees when one of
+  them finishes or expires (10 minutes).
+- `ip_limit`: the per-IP cap, which applies only while 1,000 or more sign-ins are in progress
+  across all instances (normal traffic stays below that, so a shared network or repeated
+  reloads lock nobody out). Then 20 sign-ins in progress from one IP (an IPv6 address counts
+  by its /56) answer the next `/authorize` from it with `429` "Too many sign-ins in progress
+  from your network"; a slot frees when one of them finishes or expires (10 minutes). The
+  event carries `live_sign_ins`, the number in progress at the time. The database stores a
+  SHA-256 of the IP key, not the IP; the event names the client, never the IP or its hash.
+  The IP is the last `X-Forwarded-For` hop (Express `trust proxy` is 1, the platform
+  router): if a CDN or another proxy is ever put in front of the hostname, raise the
+  trust-proxy hops, or every user shares one key.
 - `error`: an unexpected failure (a stack trace is on the line above).
 
 When the hub rejects a tool call's token and the token refresh that follows fails, the
@@ -348,6 +353,8 @@ it from production data**.
   the `[xyte-mcp] error:` lines at the same time. `token check failed` means the database.
   So does `rate limit check failed: <code>` (a `503` on `/mcp`: the per-connection rate
   counter could not be written); a plain `Error` code there is a pg pool or query timeout.
+  A `503` on `/authorize` with a `sign_in` `failed` `pool_full` event is the cap of 10,000
+  sign-ins in progress, not an outage: many sign-ins started and not finished.
 - **Hub refresh failures:** the `outcome` and `hub_status`. Many `unknown` or `5xx` at once
   means the hub or the network to it; check the hub's health first. Many `rejected` with
   `hub_status` `401` or `400` at once means the hub refuses this server itself: check its hub
@@ -364,6 +371,9 @@ it from production data**.
   usually a client's backend. A hub `429` is shared by every organization on the server, not
   one tenant; count the `organization` values before chasing one
   ([Hub rate limit](#hub-rate-limit)):
+  - Router `429` on `/authorize`: with a `sign_in` `failed` `ip_limit` event at the same time,
+    the per-IP cap on sign-ins in progress; otherwise the SDK's `/authorize` limiter (100 per
+    15 minutes per IP).
   - `tool_call` `status=429`: the shared bucket when the secret is set, otherwise the per-IP
     limit for this server's address. The boot line `hub rate bucket secret: set` or `not set`
     says which.

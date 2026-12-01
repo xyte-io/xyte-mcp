@@ -189,15 +189,20 @@ describe.skipIf(!PG_URL)('two server processes on one database', () => {
   it('lets exactly 60 of 70 parallel calls on one connection through over both processes', async () => {
     const { accessToken } = await signIn(proxy.base);
     const from = proxy.routed.length;
-    const statuses = await Promise.all(
+    const answers = await Promise.all(
       Array.from({ length: 70 }, async () => {
         const answer = await listDevices(proxy.base, accessToken);
-        await answer.arrayBuffer();
-        return answer.status;
+        return { status: answer.status, body: await answer.text() };
       })
     );
-    expect(statuses.filter((status) => status === 200)).toHaveLength(60);
-    expect(statuses.filter((status) => status === 429)).toHaveLength(10);
+    expect(answers.filter((answer) => answer.status === 200)).toHaveLength(60);
+    const limited = answers.filter((answer) => answer.status === 429);
+    expect(limited).toHaveLength(10);
+    for (const answer of limited) {
+      expect(JSON.parse(answer.body)).toMatchObject({
+        error: { code: -32000, message: expect.stringMatching(/^rate limit exceeded, retry in ([1-9]|[1-5]\d|60) s$/) }
+      });
+    }
     expect(new Set(proxy.routed.slice(from).map((request) => request.backend)).size).toBe(2);
   });
 

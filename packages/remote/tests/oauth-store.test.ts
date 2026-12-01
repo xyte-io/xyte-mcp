@@ -793,20 +793,16 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
   });
 
   // The lock holder stands in for a call that started later but took the row
-  // lock first and (re)started the window; the waiting call counts into it.
-  it.each([
-    ['a live window', false],
-    ['an ended window', true]
-  ])('a hit that waited on the row lock counts into the window the holder set (%s)', async (_, ended) => {
-    await a.countRateLimitHit('grant:1', 60_000);
-    if (ended) await backdate('grant:1');
+  // lock first; the waiting call then decides on the row the holder committed.
+  const afterHolderCommits = async (holderStatements: string[]) => {
     const holder = new pg.Client({ connectionString: PG_URL });
     await holder.connect();
+    let waiting: Promise<{ totalHits: number; resetTime: Date }> | undefined;
     try {
       await holder.query('BEGIN');
       await holder.query(`SELECT 1 FROM mcp_rate_limit_counters WHERE key = 'grant:1' FOR UPDATE`);
       const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
-      const waiting = a.countRateLimitHit('grant:1', 60_000);
+      waiting = a.countRateLimitHit('grant:1', 60_000);
       await vi.waitFor(
         async () => {
           const { rows } = await admin.query<{ n: number }>(
@@ -817,18 +813,53 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
         },
         { timeout: 5_000 }
       );
-      await holder.query(
-        `UPDATE mcp_rate_limit_counters SET hits = 5, reset_at = clock_timestamp() + interval '60 seconds'
-          WHERE key = 'grant:1'`
-      );
+      let holderResetAt: string | undefined;
+      for (const statement of holderStatements) {
+        const { rows } = await holder.query<{ reset_at?: string }>(statement);
+        holderResetAt = rows[0]?.reset_at ?? holderResetAt;
+      }
       await holder.query('COMMIT');
       const hit = await waiting;
-      expect(hit.totalHits).toBe(6);
-      expect(hit.resetTime.getTime()).toBeGreaterThan(Date.now() + 55_000);
-      expect(hit.resetTime.getTime()).toBeLessThan(Date.now() + 65_000);
+      const stored = (
+        await admin.query<{ hits: number; reset_at: string }>(
+          `SELECT hits, reset_at::text AS reset_at FROM mcp_rate_limit_counters WHERE key = 'grant:1'`
+        )
+      ).rows[0]!;
+      return { hit, stored, holderResetAt: holderResetAt! };
     } finally {
       await holder.end();
+      await waiting?.catch(() => {});
     }
+  };
+
+  it.each([
+    ['a live window the holder counted into', false, 5, 6],
+    ['an ended window the holder restarted', true, 1, 2]
+  ])('a hit that waited on the row lock counts into the window the holder set (%s)', async (_, ended, holderHits, expectedHits) => {
+    await a.countRateLimitHit('grant:1', 60_000);
+    if (ended) await backdate('grant:1');
+    const { hit, stored, holderResetAt } = await afterHolderCommits([
+      `UPDATE mcp_rate_limit_counters SET hits = ${holderHits}, reset_at = clock_timestamp() + interval '60 seconds'
+        WHERE key = 'grant:1' RETURNING reset_at::text AS reset_at`
+    ]);
+    expect(hit.totalHits).toBe(expectedHits);
+    expect(hit.resetTime.getTime()).toBeGreaterThan(Date.now() + 55_000);
+    expect(hit.resetTime.getTime()).toBeLessThan(Date.now() + 65_000);
+    expect(stored).toEqual({ hits: expectedHits, reset_at: holderResetAt });
+  });
+
+  it('a hit whose row-lock wait ran past the end of the holder\'s window starts a new window', async () => {
+    await a.countRateLimitHit('grant:1', 60_000);
+    const { hit, stored, holderResetAt } = await afterHolderCommits([
+      `UPDATE mcp_rate_limit_counters SET hits = 5, reset_at = clock_timestamp() + interval '300 milliseconds'
+        WHERE key = 'grant:1' RETURNING reset_at::text AS reset_at`,
+      'SELECT pg_sleep(0.6)'
+    ]);
+    expect(hit.totalHits).toBe(1);
+    expect(hit.resetTime.getTime()).toBeGreaterThan(Date.now() + 55_000);
+    expect(hit.resetTime.getTime()).toBeLessThan(Date.now() + 65_000);
+    expect(stored.hits).toBe(1);
+    expect(stored.reset_at).not.toBe(holderResetAt);
   });
 
   it.each([
@@ -845,6 +876,9 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
     expect(hits.map((hit) => hit.totalHits).sort((x, y) => x - y)).toEqual(
       Array.from({ length: 200 }, (_, i) => i + 1)
     );
+    // One window: every resetTime is the same window end, rebuilt on the process clock per call.
+    const resetTimes = hits.map((hit) => hit.resetTime.getTime());
+    expect(Math.max(...resetTimes) - Math.min(...resetTimes)).toBeLessThan(1_000);
   });
 
   it('the cleanup deletes a counter whose window has ended and keeps a live one, reporting no count', async () => {

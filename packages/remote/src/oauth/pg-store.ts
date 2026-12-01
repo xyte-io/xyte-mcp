@@ -961,7 +961,9 @@ export class PgOAuthStore implements OAuthStore {
    * The restart decision reads the database clock once, after the row lock is
    * held (clock_timestamp(), not now(), which is fixed when the statement
    * starts), so a call that waited on the lock does not restart a window
-   * another call just started.
+   * another call just started. This relies on READ COMMITTED, where the waiter
+   * re-reads the row the holder committed. A backward step of the database
+   * clock can still restart a live window (accepted).
    * resetTime is the time left added to this process's clock, the clock the
    * Retry-After header and the 'retry in N s' text are computed against.
    * The express-rate-limit store of the per-grant /mcp limit.
@@ -979,7 +981,7 @@ export class PgOAuthStore implements OAuthStore {
            FROM (SELECT clock_timestamp() AS at) AS clock,
                 LATERAL (SELECT counter.reset_at <= clock.at
                              OR counter.reset_at > clock.at + $2 * interval '1 millisecond' AS restart) AS decision)
-       RETURNING hits, (extract(epoch FROM reset_at - clock_timestamp()) * 1000)::float8 AS remaining_ms`,
+       RETURNING hits, (GREATEST(0, extract(epoch FROM reset_at - clock_timestamp())) * 1000)::float8 AS remaining_ms`,
       [key, windowMs]
     );
     const row = result.rows[0]!;

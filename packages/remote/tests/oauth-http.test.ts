@@ -631,6 +631,28 @@ describe('oauth over http, in order', () => {
     expect(stderr.join('')).toContain('no DATABASE_URL');
   });
 
+  // The key is the last X-Forwarded-For hop (trust proxy 1), as behind the platform router.
+  it('answers 429 to a 21st sign-in in progress from one IP, and still serves another IP', async () => {
+    const from = (ip: string) => fetch(authorizeUrl(), { redirect: 'manual', headers: { 'X-Forwarded-For': ip } });
+    for (let i = 0; i < 20; i += 1) {
+      const page = await from('203.0.113.10');
+      expect(page.status).toBe(200);
+      await page.text();
+    }
+    const refused = await from('203.0.113.10');
+    expect(refused.status).toBe(429);
+    expect(await refused.text()).toContain('Too many sign-ins in progress');
+    expect(refused.headers.getSetCookie()).toEqual([]);
+
+    const other = await from('203.0.113.11');
+    expect(other.status).toBe(200);
+    expect(await other.text()).toContain('name="pending"');
+    expect(events('sign_in')).toContainEqual(
+      expect.objectContaining({ outcome: 'failed', reason: 'ip_limit', client: clientId })
+    );
+    expect(stderr.join('')).not.toContain('203.0.113.10');
+  });
+
   // claude.ai and ChatGPT register from shared egress IPs; the SDK default is 20/h per IP.
   it('lets one IP register more clients than the SDK default allows', async () => {
     for (let i = 0; i < 25; i += 1) {

@@ -163,7 +163,7 @@ async function registeredClient(
 }
 
 /** Just enough of express's Response to record what the provider did. */
-function fakeRes() {
+function fakeRes(ip = '198.51.100.1') {
   const out = {
     status: 200,
     html: '',
@@ -172,6 +172,7 @@ function fakeRes() {
     cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>
   };
   const res = {
+    req: fakeReq({ ip }),
     headersSent: false,
     status: (code: number) => ((out.status = code), res),
     type: () => res,
@@ -188,8 +189,9 @@ function fakeRes() {
   return { out, res: res as unknown as ExpressResponse };
 }
 
-function fakeReq(fields: { body?: unknown; query?: unknown; cookie?: string }): Request {
+function fakeReq(fields: { body?: unknown; query?: unknown; cookie?: string; ip?: string }): Request {
   return {
+    ip: fields.ip,
     body: fields.body,
     query: fields.query ?? {},
     headers: fields.cookie ? { cookie: fields.cookie } : {}
@@ -462,17 +464,48 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
   it('answers 503 instead of parking more than 10 000 pending sign-ins', async () => {
     const { provider, store } = makeProvider();
     const client = await registeredClient(provider);
-    const start = async () => {
-      const { out, res } = fakeRes();
+    // One IP each, or the per-IP cap answers first.
+    const start = async (i: number) => {
+      const { out, res } = fakeRes(`10.0.${i >> 8}.${i & 255}`);
       await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
       return out;
     };
-    for (let i = 0; i < 10_000; i += 1) await start();
+    for (let i = 0; i < 10_000; i += 1) await start(i);
 
-    const out = await start();
-    expect(out.status).toBe(503);
-    expect(out.html).toContain('Too many sign-ins in progress');
+    const stderr = await captureStderr(async () => {
+      const out = await start(10_000);
+      expect(out.status).toBe(503);
+      expect(out.html).toContain('Too many sign-ins in progress');
+    });
+    expect(eventsIn(stderr)).toEqual([]);
     expect(await pendingRowCount(store)).toBe(10_000);
+  });
+
+  // DCR is open, so one source must not fill the global cap for everyone.
+  it('answers 429 to a 21st sign-in in progress from one IP, logging no IP, and still serves another IP', async () => {
+    const { provider, store } = makeProvider();
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start('198.51.100.7')).status).toBe(200);
+
+    let refused!: Awaited<ReturnType<typeof start>>;
+    const stderr = await captureStderr(async () => {
+      refused = await start('198.51.100.7');
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.html).toContain('Too many sign-ins in progress');
+    expect(refused.cookies).toEqual({});
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1' }
+    ]);
+    expect(stderr).not.toContain('198.51.100.7');
+    expect(await pendingRowCount(store)).toBe(20);
+
+    expect((await start('198.51.100.8')).status).toBe(200);
   });
 
   it('callback mints a code bound to the client challenge and stores the hub sign-in', async () => {
@@ -892,7 +925,9 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     const client = await registeredClient(instances[0]);
     for (const store of new Set(pair.stores)) {
       const create = store.createPendingSignIn.bind(store);
-      vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, _max, now) => create(id, entry, 2, now));
+      vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, limits, now) =>
+        create(id, entry, { ...limits, max: 2 }, now)
+      );
     }
     await openConsent(instances[0], client);
     await openConsent(instances[1], client);

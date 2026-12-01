@@ -1,15 +1,17 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ipKeyGenerator } from 'express-rate-limit';
 import type { Request, Response as ExpressResponse } from 'express';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { HttpClient, HttpRequest, HttpResponse } from '@xyteai/mcp/http/client.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '@xyteai/mcp/http/errors.js';
 import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { authenticateClient } from '@modelcontextprotocol/sdk/server/auth/middleware/clientAuth.js';
 import { createHubOAuth, HubUnreachableError } from '../src/oauth/hub-oauth.js';
-import { hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
+import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
-import { MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
+import { hashToken, MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
 import { TokenCipher } from '../src/oauth/token-cipher.js';
 import { stubHttp } from '../../mcp/tests/support/context.js';
 import { hubAcceptsPkce } from './support/pkce.js';
@@ -143,6 +145,17 @@ function makeProvider(store: OAuthStore = new MemoryOAuthStore(), hub = fakeHub(
   return { provider, store, hub };
 }
 
+/**
+ * The per-IP cap applies from the first sign-in, not only above the
+ * production threshold; returns the spy, whose calls carry what was stored.
+ */
+function perIpLimitFromTheStart(store: OAuthStore) {
+  const create = store.createPendingSignIn.bind(store);
+  return vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, limits, now) =>
+    create(id, entry, { ...limits, perIpLimitStartsAt: 0 }, now)
+  );
+}
+
 /** Every pending sign-in row in the store, live or not. */
 async function pendingRowCount(store: OAuthStore): Promise<number> {
   if (store instanceof MemoryOAuthStore) {
@@ -168,18 +181,20 @@ async function registeredClient(
 }
 
 /** Just enough of express's Response to record what the provider did. */
-function fakeRes() {
+function fakeRes(ip = '198.51.100.1') {
   const out = {
     status: 200,
+    type: '',
     html: '',
     location: '',
     headers: {} as Record<string, string>,
     cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>
   };
   const res = {
+    req: fakeReq({ ip }),
     headersSent: false,
     status: (code: number) => ((out.status = code), res),
-    type: () => res,
+    type: (type: string) => ((out.type = type), res),
     send: (body: string) => ((out.html = body), res),
     setHeader: (name: string, value: string) => ((out.headers[name] = value), res),
     cookie: (name: string, value: string, options: Record<string, unknown>) => (
@@ -193,8 +208,9 @@ function fakeRes() {
   return { out, res: res as unknown as ExpressResponse };
 }
 
-function fakeReq(fields: { body?: unknown; query?: unknown; cookie?: string }): Request {
+function fakeReq(fields: { body?: unknown; query?: unknown; cookie?: string; ip?: string }): Request {
   return {
+    ip: fields.ip,
     body: fields.body,
     query: fields.query ?? {},
     headers: fields.cookie ? { cookie: fields.cookie } : {}
@@ -464,20 +480,110 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     ]);
   });
 
-  it('answers 503 instead of parking more than 10 000 pending sign-ins', async () => {
+  it('answers 503 instead of parking more than 10 000 pending sign-ins, logging pool_full', async () => {
     const { provider, store } = makeProvider();
     const client = await registeredClient(provider);
-    const start = async () => {
-      const { out, res } = fakeRes();
+    // One IP each, or the per-IP cap answers first.
+    const start = async (i: number) => {
+      const { out, res } = fakeRes(`10.0.${i >> 8}.${i & 255}`);
       await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
       return out;
     };
-    for (let i = 0; i < 10_000; i += 1) await start();
+    for (let i = 0; i < 10_000; i += 1) await start(i);
 
-    const out = await start();
-    expect(out.status).toBe(503);
-    expect(out.html).toContain('Too many sign-ins in progress');
+    const stderr = await captureStderr(async () => {
+      const out = await start(10_000);
+      expect(out.status).toBe(503);
+      expect(out.html).toContain('Too many sign-ins in progress. Try again shortly.');
+    });
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'pool_full', client: 'client-1', live_sign_ins: 10_000 }
+    ]);
     expect(await pendingRowCount(store)).toBe(10_000);
+  });
+
+  // DCR is open, so under pressure one source must not fill the global cap for everyone.
+  it('answers 429 to a 21st sign-in in progress from one IP above the threshold, logging no IP, and still serves another IP', async () => {
+    const { provider, store } = makeProvider();
+    const create = perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start('198.51.100.7')).status).toBe(200);
+
+    let refused!: Awaited<ReturnType<typeof start>>;
+    const stderr = await captureStderr(async () => {
+      refused = await start('198.51.100.7');
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.type).toBe('html');
+    expect(refused.headers['Retry-After']).toBe('600');
+    expect(refused.html).toContain('Too many sign-ins in progress from your network. Try again in a few minutes.');
+    expect(refused.cookies).toEqual({});
+    // The production limits; the spy above lowers only the threshold.
+    expect(create.mock.calls[0]![2]).toEqual({ max: 10_000, maxPerIp: 20, perIpLimitStartsAt: 1_000 });
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
+    ]);
+    // The stored key is a hash of the IP, and neither reaches the log.
+    const storedKey = create.mock.calls[0]![1].requesterIpKey;
+    expect(storedKey).toBe(hashToken('198.51.100.7'));
+    expect(stderr).not.toContain('198.51.100.7');
+    expect(stderr).not.toContain(storedKey);
+    expect(await pendingRowCount(store)).toBe(20);
+
+    expect((await start('198.51.100.8')).status).toBe(200);
+  });
+
+  it('counts IPv6 addresses by their /56', async () => {
+    const { provider, store } = makeProvider();
+    const create = perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    // 2001:db8:0:100::/56 spans 2001:db8:0:100:: to 2001:db8:0:1ff:ffff:...
+    for (let i = 0; i < 20; i += 1) {
+      expect((await start(`2001:db8:0:1${(i % 16).toString(16)}0::${i + 1}`)).status).toBe(200);
+    }
+    let refused!: Awaited<ReturnType<typeof start>>;
+    const stderr = await captureStderr(async () => {
+      refused = await start('2001:db8:0:1ff::99');
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.html).toContain('Too many sign-ins in progress from your network. Try again in a few minutes.');
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
+    ]);
+    expect(create.mock.calls[0]![1].requesterIpKey).toBe(hashToken(ipKeyGenerator('2001:db8:0:100::1')));
+    expect(stderr).not.toContain('2001:db8');
+    expect((await start('2001:db8:0:200::1')).status).toBe(200);
+  });
+
+  // Behind the router req.ip is always set; without it every such request shares one
+  // key, which matters only above the threshold.
+  it('keys sign-ins without an IP on one shared key', async () => {
+    const { provider, store } = makeProvider();
+    const create = perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async () => {
+      const { out, res } = fakeRes();
+      (res as unknown as { req: Request }).req = fakeReq({});
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start()).status).toBe(200);
+    expect(create.mock.calls[0]![1].requesterIpKey).toBe(hashToken(''));
+
+    const stderr = await captureStderr(async () => expect((await start()).status).toBe(429));
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
+    ]);
   });
 
   it('callback mints a code bound to the client challenge and stores the hub sign-in', async () => {
@@ -775,6 +881,155 @@ if (PG_URL) {
   ]);
 }
 
+/** The SDK's client authentication on `body`: 'authenticated', or the OAuth error it answers. */
+function sdkClientAuth(provider: XyteOAuthProvider, body: Record<string, string>): Promise<string> {
+  return new Promise((resolve) => {
+    const res = { status: () => res, json: (answer: { error: string }) => resolve(answer.error) };
+    void authenticateClient({ clientsStore: provider.clientsStore })(
+      { body } as unknown as Request,
+      res as unknown as ExpressResponse,
+      () => resolve('authenticated')
+    );
+  });
+}
+
+describe('hashPresentedClientSecret', () => {
+  const passOn = (body: unknown) => {
+    const request = { body } as unknown as Request;
+    const next = vi.fn();
+    hashPresentedClientSecret(request, {} as ExpressResponse, next);
+    expect(next).toHaveBeenCalledOnce();
+    return request.body as unknown;
+  };
+  const presented = (body: Record<string, unknown>) => (passOn(body) as Record<string, unknown>).client_secret;
+
+  it('hashes a presented secret, and leaves an empty one for the SDK to answer', () => {
+    expect(presented({ client_secret: 'plain-secret' })).toBe(hashToken('plain-secret'));
+    expect(presented({ client_secret: '' })).toBe('');
+  });
+
+  it('passes on, unchanged, a body that holds no single string secret', () => {
+    expect(passOn(undefined)).toBeUndefined();
+    expect(passOn('client_secret=plain-secret')).toBe('client_secret=plain-secret');
+    expect(presented({ client_secret: ['a', 'a'] })).toEqual(['a', 'a']);
+    expect(presented({ client_secret: 1 })).toBe(1);
+  });
+});
+
+describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, makeStores) => {
+  let pair: Awaited<ReturnType<typeof makeStores>>;
+  let store: OAuthStore;
+  let provider: XyteOAuthProvider;
+  beforeEach(async () => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    pair = await makeStores();
+    store = pair.stores[0];
+    provider = makeProvider(store).provider;
+  });
+  afterEach(async () => {
+    await pair.drop();
+    vi.restoreAllMocks();
+  });
+
+  const client = (fields: Partial<OAuthClientInformationFull>) =>
+    ({
+      client_id: 'client-1',
+      client_id_issued_at: 1,
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: 'client_secret_post',
+      ...fields
+    }) as OAuthClientInformationFull;
+
+  it('stores only the SHA-256 of a secret, answers the secret once, and hands the SDK the hash', async () => {
+    const registered = await provider.clientsStore.registerClient!(
+      client({ client_secret: 'plain-secret', client_secret_expires_at: 0 })
+    );
+    expect(registered.client_secret).toBe('plain-secret');
+    expect(registered).not.toHaveProperty('client_secret_hash');
+
+    const stored = await store.getClient('client-1');
+    expect(stored).not.toHaveProperty('client_secret');
+    expect(stored).toMatchObject({ client_secret_hash: hashToken('plain-secret'), client_secret_expires_at: 0 });
+
+    // The SDK compares the hash of the presented secret (hashPresentedClientSecret) to this.
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk?.client_secret).toBe(hashToken('plain-secret'));
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+    // Reading it back changed nothing the registration answer holds (the memory store keeps references).
+    expect(registered.client_secret).toBe('plain-secret');
+    expect(registered).not.toHaveProperty('client_secret_hash');
+  });
+
+  it('stores a public client without a secret or a hash', async () => {
+    await provider.clientsStore.registerClient!(client({ token_endpoint_auth_method: 'none' }));
+
+    const stored = await store.getClient('client-1');
+    expect(stored).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
+    expect(stored).not.toHaveProperty('client_secret_hash');
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
+    expect(forSdk).not.toHaveProperty('client_secret');
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+
+  // The SDK's registration schema strips unknown keys today; this does not rely on it.
+  it('never stores a client_secret_hash the registration carried', async () => {
+    await provider.clientsStore.registerClient!({
+      ...client({ token_endpoint_auth_method: 'none' }),
+      client_secret_hash: hashToken('caller-chosen')
+    } as OAuthClientInformationFull);
+
+    const stored = await store.getClient('client-1');
+    expect(stored).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
+    expect(stored).not.toHaveProperty('client_secret_hash');
+    expect(await provider.clientsStore.getClient('client-1')).not.toHaveProperty('client_secret');
+  });
+
+  // A row an older build wrote during the release window.
+  it('hands the SDK the hash of a secret stored in plain text', async () => {
+    await store.saveClient(client({ client_secret: 'plain-secret' }));
+
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk?.client_secret).toBe(hashToken('plain-secret'));
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+
+  it('treats an empty plain secret as no secret, as migration 6 does', async () => {
+    await store.saveClient(client({ client_secret: '' }));
+
+    expect(await sdkClientAuth(provider, { client_id: 'client-1' })).toBe('authenticated');
+  });
+
+  // The rollout claim in OPERATIONS.md "Schema version 6": a build before it hands the SDK the
+  // stored row as is, so a migrated row (no client_secret) is a public client to it.
+  it('an older build, which reads the row as is, treats a migrated client as public and checks no secret', async () => {
+    await provider.clientsStore.registerClient!(client({ client_secret: 'plain-secret' }));
+    const olderBuild = {
+      clientsStore: { getClient: (clientId: string) => store.getClient(clientId) }
+    } as unknown as XyteOAuthProvider;
+
+    expect(await sdkClientAuth(olderBuild, { client_id: 'client-1' })).toBe('authenticated');
+  });
+
+  it('prefers the stored hash to a plain secret on the same row', async () => {
+    await store.saveClient({ ...client({ client_secret: 'plain' }), client_secret_hash: hashToken('other') });
+
+    expect((await provider.clientsStore.getClient('client-1'))?.client_secret).toBe(hashToken('other'));
+  });
+
+  // Fail-closed: a path that skips hashPresentedClientSecret compares the plain secret to the hash.
+  it("refuses the right secret in the SDK's client authentication when it is not hashed first", async () => {
+    await provider.clientsStore.registerClient!(client({ client_secret: 'plain-secret' }));
+
+    expect(await sdkClientAuth(provider, { client_id: 'client-1', client_secret: 'plain-secret' })).toBe(
+      'invalid_client'
+    );
+    expect(
+      await sdkClientAuth(provider, { client_id: 'client-1', client_secret: hashToken('plain-secret') })
+    ).toBe('authenticated');
+  });
+});
+
 describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', (_name, makeStores) => {
   let pair: Awaited<ReturnType<typeof makeStores>>;
   let instances: [XyteOAuthProvider, XyteOAuthProvider];
@@ -919,7 +1174,9 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     const client = await registeredClient(instances[0]);
     for (const store of new Set(pair.stores)) {
       const create = store.createPendingSignIn.bind(store);
-      vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, _max, now) => create(id, entry, 2, now));
+      vi.spyOn(store, 'createPendingSignIn').mockImplementation((id, entry, limits, now) =>
+        create(id, entry, { ...limits, max: 2 }, now)
+      );
     }
     await openConsent(instances[0], client);
     await openConsent(instances[1], client);
@@ -942,6 +1199,21 @@ describe.skipIf(!PG_URL)('XyteOAuthProvider: pending sign-ins on Postgres', () =
   afterEach(async () => {
     await db.drop();
     vi.restoreAllMocks();
+  });
+
+  it('answers 429 to a 21st sign-in in progress from one IP above the threshold', async () => {
+    const { provider, store } = makeProvider(await db.connect(KEY_A));
+    perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start('198.51.100.7')).status).toBe(200);
+    expect((await start('198.51.100.7')).status).toBe(429);
+    expect(await pendingRowCount(store)).toBe(20);
+    expect((await start('198.51.100.8')).status).toBe(200);
   });
 
   // An instance without the key the sign-in was started under (a rotation

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
 import {
   InvalidClientError,
   InvalidGrantError,
@@ -30,7 +31,14 @@ import {
   type HubSignIn,
   type HubTokens
 } from './hub-oauth.js';
-import { hashToken, type OAuthStore, type PendingSignIn, type TokenRecord } from './store.js';
+import {
+  hashToken,
+  type OAuthStore,
+  type PendingSignIn,
+  type PendingSignInCreation,
+  type StoredOAuthClient,
+  type TokenRecord
+} from './store.js';
 
 /**
  * The OAuth 2.1 authorization server, backed by hub's own OAuth server.
@@ -57,13 +65,69 @@ const HUB_REFRESH_SKEW_SECONDS = 60;
 const HUB_SAVE_ATTEMPTS = 3;
 
 const PENDING_TTL_SECONDS = 10 * 60;
-// ponytail: a fixed ceiling on parked logins (DCR is open, so /authorize is
-// reachable from any number of IPs); per-client caps if this is ever hit.
+// DCR is open, so /authorize is reachable from any number of IPs: a fixed
+// ceiling on parked logins. Under pressure a per-IP cap keeps a few sources
+// from filling it for everyone (a per-client cap would not help: client ids are
+// free to mint). It applies only above 1,000 live sign-ins: normal traffic
+// never gets there, so a shared NAT, reloads or a cross-site page firing GETs
+// at /authorize lock nobody out in normal operation. Under pressure one IP
+// holds at most about 1,000 of the 10,000 (~10%: what it parked below the
+// threshold), and filling the other 9,000 takes ~450 IP keys at 20 each.
 const MAX_PENDING = 10_000;
+const MAX_PENDING_PER_IP = 20;
+const MAX_PENDING_BEFORE_PER_IP_LIMIT = 1_000;
 /** Clients send a short random value; this bounds what an unauthenticated /authorize parks for 10 minutes. */
 const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
 const EXPIRED = 'Authorization expired or invalid. Restart the connection.';
+
+/**
+ * A new object, so the one the SDK sends back (memory store: shared) keeps its plain secret.
+ * Drops any client_secret_hash the registration carried: only one computed here is stored.
+ */
+function clientToStore(client: StoredOAuthClient): StoredOAuthClient {
+  const { client_secret: secret, ...rest } = client;
+  delete rest.client_secret_hash;
+  return secret ? { ...rest, client_secret_hash: hashToken(secret) } : rest;
+}
+
+/**
+ * The client as the SDK's client authentication sees it: its `client_secret`
+ * is the stored hash, which hashPresentedClientSecret makes the presented
+ * secret comparable to. A falsy one means a public client.
+ */
+function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
+  const { client_secret_hash: hash, ...client } = stored;
+  if (hash) return { ...client, client_secret: hash };
+  // A plain secret on a row an older build wrote during the release window.
+  // To remove once a later migration has re-hashed such rows (not scheduled yet).
+  if (typeof client.client_secret === 'string' && client.client_secret !== '') {
+    return { ...client, client_secret: hashToken(client.client_secret) };
+  }
+  return client;
+}
+
+/**
+ * Mounted in front of the SDK's /token and /revoke (http.ts): replaces a
+ * presented client_secret with its SHA-256, so the SDK's client authentication
+ * compares it to the stored hash (clientForSdk). Its comparison is not
+ * constant-time, but timing can reveal only a prefix of a hash, never the
+ * secret, so this meets the constant-time requirement without patching the
+ * SDK. Fail-closed: a path that skipped this would compare a plain secret to a
+ * hash and refuse the client. Anything but a single non-empty string (absent,
+ * empty, a repeated parameter) is left as is, for the SDK to answer as it
+ * always has.
+ */
+export function hashPresentedClientSecret(req: Request, _res: Response, next: NextFunction): void {
+  const body: unknown = req.body;
+  if (body && typeof body === 'object') {
+    const form = body as Record<string, unknown>;
+    if (typeof form.client_secret === 'string' && form.client_secret !== '') {
+      form.client_secret = hashToken(form.client_secret);
+    }
+  }
+  next();
+}
 
 export class XyteOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
@@ -88,11 +152,15 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     private readonly issuerUrl: string
   ) {
     this.clientsStore = {
-      getClient: (clientId) => this.store.getClient(clientId),
+      getClient: async (clientId) => {
+        const stored = await this.store.getClient(clientId);
+        return stored && clientForSdk(stored);
+      },
       registerClient: async (client) => {
-        // The SDK's registration handler has already minted client_id/secret.
+        // The SDK's registration handler has already minted client_id/secret,
+        // and answers with what this returns: the secret, this once.
         const full = client as OAuthClientInformationFull;
-        await this.store.saveClient(full);
+        await this.store.saveClient(clientToStore(full));
         return full;
       }
     };
@@ -135,19 +203,53 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       approved: false,
       // RFC 7636 4.1 (and hub) require 43-128 chars: 32 bytes is 43 in base64url.
       hubVerifier: randomBytes(32).toString('base64url'),
-      expiresAt: now + PENDING_TTL_SECONDS
+      expiresAt: now + PENDING_TTL_SECONDS,
+      // Hashed: the store never holds the IP itself. Behind the router req.ip
+      // is always set; without it the requests share the key of ''.
+      requesterIpKey: hashToken(ipKeyGenerator(res.req.ip ?? ''))
     };
     // The SDK turns a throw here into a server_error redirect without a log
     // line, so on-call would not see the sign-ins failing.
-    let created: boolean;
+    let created: PendingSignInCreation;
     try {
-      created = await this.store.createPendingSignIn(pendingId, entry, MAX_PENDING, now);
+      created = await this.store.createPendingSignIn(
+        pendingId,
+        entry,
+        {
+          max: MAX_PENDING,
+          maxPerIp: MAX_PENDING_PER_IP,
+          perIpLimitStartsAt: MAX_PENDING_BEFORE_PER_IP_LIMIT
+        },
+        now
+      );
     } catch (error) {
       logError(`authorize: saving the pending sign-in failed (${errorCodeOf(error)})`);
       logEvent('sign_in', { outcome: 'failed', reason: 'store', client: client.client_id });
       throw error;
     }
-    if (!created) {
+    // Never the IP or its key: the events name the client only.
+    if (created.outcome === 'ip_full') {
+      logEvent('sign_in', {
+        outcome: 'failed',
+        reason: 'ip_limit',
+        client: client.client_id,
+        live_sign_ins: created.live
+      });
+      // A slot frees within the 10-minute life of a pending sign-in.
+      res.setHeader('Retry-After', String(PENDING_TTL_SECONDS));
+      res
+        .status(429)
+        .type('html')
+        .send(errorPage('Too many sign-ins in progress from your network. Try again in a few minutes.'));
+      return;
+    }
+    if (created.outcome === 'full') {
+      logEvent('sign_in', {
+        outcome: 'failed',
+        reason: 'pool_full',
+        client: client.client_id,
+        live_sign_ins: created.live
+      });
       res.status(503).type('html').send(errorPage('Too many sign-ins in progress. Try again shortly.'));
       return;
     }

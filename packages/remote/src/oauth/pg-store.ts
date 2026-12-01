@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import pg from 'pg';
-import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { XyteError } from '@xyteai/mcp/http/errors.js';
 import { log, logError } from '@xyteai/mcp/log.js';
 import { errorCodeOf, logEvent } from '../log-event.js';
@@ -16,6 +15,9 @@ import {
   type NewToken,
   type OAuthStore,
   type PendingSignIn,
+  type PendingSignInCreation,
+  type PendingSignInLimits,
+  type StoredOAuthClient,
   type TokenKind,
   type TokenRecord
 } from './store.js';
@@ -27,8 +29,8 @@ import { TokenDecryptError, type TokenCipher } from './token-cipher.js';
  * This service owns its whole schema: the tables built by the ordered
  * MIGRATIONS below (in the release phase, see migrateOAuthSchema), plus the
  * oauth_schema_migrations ledger that migrateOAuthSchema keeps. Client metadata is one jsonb blob because the
- * server never queries inside it — it goes back to the SDK exactly as
- * registered. The hub tokens are encrypted (TokenCipher); the refresh token's
+ * server never queries inside it — it goes back to the SDK as registered,
+ * except that the client secret is stored as its hash. The hub tokens are encrypted (TokenCipher); the refresh token's
  * hash sits next to them, so a rotation compares without decrypting.
  */
 
@@ -50,10 +52,12 @@ export interface Migration {
  * reorder a shipped entry.
  *
  * Each entry says whether it is rollback-safe, i.e. whether an older build
- * still boots against the schema it leaves: adding a table, a nullable column
- * or an index is safe (`breaksRollback: false`); dropping, renaming or
- * tightening anything an older build reads is not (`true`), and an older build
- * then refuses to boot instead of running against a schema it does not know.
+ * still boots and serves against the schema it leaves: adding a table, a
+ * nullable column or an index is safe (`breaksRollback: false`); dropping,
+ * renaming or tightening anything an older build reads usually is not
+ * (`true`), and an older build then refuses to boot instead of running against
+ * a schema it does not know. Safe does not mean unchanged: after version 6 an
+ * older build serves with weaker checks (it does not check client secrets).
  *
  * The flag guards a later release or boot of an older build, not the rollout
  * itself: during a deploy the old dyno keeps serving against the new schema until it
@@ -167,6 +171,43 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     hits     integer NOT NULL,
     reset_at timestamptz NOT NULL
   );
+`
+  },
+  // The key the per-IP cap on sign-ins in progress counts by: a SHA-256 of the
+  // requester's IP key. Not anonymous (an IPv4 hash can be brute-forced), but a
+  // row lives 10 minutes. Nullable: an older build inserts NULL, which the
+  // per-IP count ignores. No index: the insert already scans the live rows on
+  // the expires_at index.
+  {
+    version: 5,
+    name: 'pending_sign_ins_requester_ip',
+    breaksRollback: false,
+    sql: `
+  ALTER TABLE oauth_pending_sign_ins ADD COLUMN IF NOT EXISTS requester_ip_key text;
+`
+  },
+  // Registered clients' secrets become their SHA-256 (hashToken), as this build
+  // writes them. One-way: the plain secrets are gone. A deliberate pre-launch
+  // exception to "only rewrite what the previous release stopped reading", like
+  // version 2: during the release window an older dyno reads a migrated client
+  // as public and checks no secret (PKCE, the code and the refresh token are
+  // still required), so no client is locked out. A rollback past it leaves
+  // confidential clients unchecked by secret until a roll-forward; the older
+  // build still serves, so it does not break rollback.
+  {
+    version: 6,
+    name: 'hash_client_secrets',
+    breaksRollback: false,
+    sql: `
+  UPDATE oauth_clients
+     SET data = CASE
+                  -- The stored hash wins, as in clientForSdk: only the plain secret goes.
+                  WHEN data ? 'client_secret_hash' THEN data - 'client_secret'
+                  ELSE (data - 'client_secret')
+                       || jsonb_build_object('client_secret_hash',
+                                             encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
+                END
+   WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';
 `
   }
 ];
@@ -498,6 +539,8 @@ interface PendingSignInRow {
   approved: boolean;
   hub_pkce_verifier: string;
   expires_at: Date;
+  /** NULL when an older build inserted it. */
+  requester_ip_key: string | null;
 }
 
 interface GrantRow {
@@ -599,15 +642,15 @@ export class PgOAuthStore implements OAuthStore {
     return new PgOAuthStore(pool, lockPool, cipher, hubWaitMs);
   }
 
-  async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-    const result = await this.pool.query<{ data: OAuthClientInformationFull }>(
+  async getClient(clientId: string): Promise<StoredOAuthClient | undefined> {
+    const result = await this.pool.query<{ data: StoredOAuthClient }>(
       'SELECT data FROM oauth_clients WHERE client_id = $1',
       [clientId]
     );
     return result.rows[0]?.data;
   }
 
-  async saveClient(client: OAuthClientInformationFull): Promise<void> {
+  async saveClient(client: StoredOAuthClient): Promise<void> {
     await this.pool.query(
       `INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)
        ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data`,
@@ -872,30 +915,44 @@ export class PgOAuthStore implements OAuthStore {
 
   /**
    * One statement: the expired rows go, and the insert happens only while
-   * fewer than `max` live rows remain (≤ 10 000 rows, counted on the
-   * expires_at index). Both parts read the same snapshot, so the count skips
-   * the expired rows rather than waiting for their delete. SKIP LOCKED: an
+   * fewer than `max` live rows remain and, from `perIpLimitStartsAt` live rows
+   * on, fewer than `maxPerIp` of them carry this requester's IP key (one pass
+   * over ≤ 10 000 live rows, found on the expires_at index). All parts read
+   * the same snapshot, so the counts skip the expired rows rather than
+   * waiting for their delete. SKIP LOCKED: an
    * expired row another deleter (a concurrent /authorize, the cleanup) holds
    * is left to it, not waited on up to the pool's lock_timeout.
    */
   async createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    max: number,
+    limits: PendingSignInLimits,
     now: number
-  ): Promise<boolean> {
-    const result = await this.pool.query(
+  ): Promise<PendingSignInCreation> {
+    const result = await this.pool.query<PendingSignInCreation>(
       `WITH expired AS (
          DELETE FROM oauth_pending_sign_ins WHERE id_hash IN (
            SELECT id_hash FROM oauth_pending_sign_ins
             WHERE expires_at <= to_timestamp($11) FOR UPDATE SKIP LOCKED
          )
+       ),
+       live AS (
+         SELECT count(*) AS total,
+                count(*) FILTER (WHERE requester_ip_key = $13) AS from_same_ip
+           FROM oauth_pending_sign_ins WHERE expires_at > to_timestamp($11)
+       ),
+       inserted AS (
+         INSERT INTO oauth_pending_sign_ins
+           (id_hash, client_id, redirect_uri, code_challenge, client_state, resource,
+            csrf_hash, browser_key_hash, hub_pkce_verifier, expires_at, requester_ip_key)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10), $13
+           FROM live WHERE total < $12 AND (total < $15 OR from_same_ip < $14)
+         RETURNING 1
        )
-       INSERT INTO oauth_pending_sign_ins
-         (id_hash, client_id, redirect_uri, code_challenge, client_state, resource,
-          csrf_hash, browser_key_hash, hub_pkce_verifier, expires_at)
-       SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, to_timestamp($10)
-        WHERE (SELECT count(*) FROM oauth_pending_sign_ins WHERE expires_at > to_timestamp($11)) < $12`,
+       SELECT CASE WHEN EXISTS (SELECT 1 FROM inserted) THEN 'created'
+                   WHEN (SELECT total FROM live) >= $12 THEN 'full'
+                   ELSE 'ip_full' END AS outcome,
+              (SELECT total FROM live)::int AS live`,
       [
         hashToken(id),
         entry.clientId,
@@ -908,10 +965,13 @@ export class PgOAuthStore implements OAuthStore {
         this.cipher.encrypt(entry.hubVerifier, 'hub_pkce_verifier'),
         entry.expiresAt,
         now,
-        max
+        limits.max,
+        entry.requesterIpKey,
+        limits.maxPerIp,
+        limits.perIpLimitStartsAt
       ]
     );
-    return result.rowCount === 1;
+    return result.rows[0]!;
   }
 
   async getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined> {
@@ -1008,7 +1068,8 @@ export class PgOAuthStore implements OAuthStore {
       browserKeyHash: row.browser_key_hash,
       approved: row.approved,
       hubVerifier,
-      expiresAt: Math.floor(row.expires_at.getTime() / 1000)
+      expiresAt: Math.floor(row.expires_at.getTime() / 1000),
+      requesterIpKey: row.requester_ip_key ?? ''
     };
   }
 

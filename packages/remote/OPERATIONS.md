@@ -110,7 +110,7 @@ argument. A field without a value is left out.
 | Event | When | Fields |
 | --- | --- | --- |
 | `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `duration_ms` |
-| `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it |
+| `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
 | `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, or a `3xx`: token requests never follow a redirect; the connection is kept), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
 
@@ -131,9 +131,22 @@ argument. A field without a value is left out.
   hub sign-in failed` line has the detail).
 - `store`: `/authorize` could not save the new sign-in (the database is down or slow); the
   client gets a `server_error` redirect. An `[xyte-mcp] error: authorize:` line has the
-  error code. Not to be confused with the cap: 10,000 sign-ins in progress, counted across
-  all instances, answer `/authorize` with `503` "Too many sign-ins in progress" and write no
-  `sign_in` event.
+  error code. Not to be confused with `pool_full`.
+- `pool_full`: the global cap. 10,000 sign-ins in progress, counted across all instances,
+  answer `/authorize` with `503` "Too many sign-ins in progress"; a slot frees when one of
+  them finishes or expires (10 minutes). The event carries `live_sign_ins`, the number in
+  progress at the time.
+- `ip_limit`: the per-IP cap, which applies only while 1,000 or more sign-ins are in progress
+  across all instances (normal traffic stays below that, so a shared network or repeated
+  reloads lock nobody out). Then 20 sign-ins in progress from one IP (an IPv6 address counts
+  by its /56) answer the next `/authorize` from it with `429` "Too many sign-ins in progress
+  from your network" and `Retry-After: 600`; a slot frees when one of them finishes or
+  expires (10 minutes). The event carries `live_sign_ins`, the number in progress at the
+  time. The database stores a SHA-256 of the IP key, not the IP; the event names the
+  client, never the IP or its hash.
+  The IP is the last `X-Forwarded-For` hop (Express `trust proxy` is 1, the platform
+  router): if a CDN or another proxy is ever put in front of the hostname, raise the
+  trust-proxy hops, or every user shares one key.
 - `error`: an unexpected failure (a stack trace is on the line above).
 
 When a tool call's hub token refresh fails (because the token was due, or the hub rejected
@@ -216,7 +229,9 @@ from `/token` and `/revoke` too (a client usually first retries its stored refre
 The server logs nothing for it: the router's lines are the only trace. The fix is to remove
 the connector in the client and add it again.
 
-Client secrets do not expire. A confidential client (one registered with a secret) stored by
+Client secrets are stored as their SHA-256 hash (`client_secret_hash` in `oauth_clients.data`),
+so a database copy holds no usable secret, except on rows an older build wrote (see
+[Schema version 6](#schema-version-6-client-secrets-hashed)). Client secrets do not expire. A confidential client (one registered with a secret) stored by
 an older pre-release build still carries that build's 30-day secret expiry: from then on
 `/token` and `/revoke` answer `400` `invalid_client` ("Client secret has expired") while
 `/authorize` still accepts it. The fix is the same: remove the connector and add it again.
@@ -275,6 +290,25 @@ failed:`; a connect or TLS failure has the outer prefix only.
   migration line mean the migration needs fixing, in a new build.
 - A stack trace with no `[xyte-mcp]` line: a bug in the build. Roll forward with a fixed
   build; do not roll back past a breaking migration.
+
+### Schema version 6: client secrets hashed
+
+Migration 6 (`hash_client_secrets`) replaces each stored client secret with its SHA-256 hash.
+It is one-way: the plain secrets are gone and cannot be restored.
+
+- During the release window, old dynos still serving read a migrated client as public: they
+  accept a confidential client at `/token` and `/revoke` without checking its secret (PKCE,
+  the code and the refresh token are still required), so no client is locked out.
+- A rollback past this release leaves confidential clients unchecked by secret the same way
+  until a roll-forward. The older build still serves, so the migration is marked rollback-safe.
+  For as long as the rollback lasts, the older build also stores the secrets of the clients
+  it registers in plain text, and the roll-forward does not hash them (migration 6 has run).
+- After the release, and after any roll-forward that follows a rollback past this release,
+  check for clients an older build registered with a plain secret:
+  `SELECT count(*) FROM oauth_clients WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';`.
+  A non-zero count needs no immediate action: those clients keep working (their secret is
+  hashed on read), but their plain secret stays in the database until a later migration
+  re-hashes it (not scheduled yet).
 
 ## Hub rate limit
 
@@ -356,6 +390,8 @@ it from production data**.
   the `[xyte-mcp] error:` lines at the same time. `token check failed` means the database.
   So does `rate limit check failed: <code>` (a `503` on `/mcp`: the per-connection rate
   counter could not be written); a plain `Error` code there is a pg pool or query timeout.
+  A `503` on `/authorize` with a `sign_in` `failed` `pool_full` event is the cap of 10,000
+  sign-ins in progress, not an outage: many sign-ins started and not finished.
 - **Hub refresh failures:** the `outcome` and `hub_status`. Many `unknown`, `unreachable` or
   `5xx` at once means the hub or the network to it; check the hub's health first, and for
   `unreachable` (a failed DNS lookup or connect) the hub URL and DNS (`error_code`
@@ -374,6 +410,10 @@ it from production data**.
   usually a client's backend. A hub `429` is shared by every organization on the server, not
   one tenant; count the `organization` values before chasing one
   ([Hub rate limit](#hub-rate-limit)):
+  - Router `429` on `/authorize`: with a `sign_in` `failed` `ip_limit` event at the same time,
+    the per-IP cap on sign-ins in progress (an HTML page); otherwise the SDK's `/authorize`
+    limiter (100 per 15 minutes per IP per instance: its store is in memory), whose `429` is
+    a JSON `too_many_requests` body.
   - `tool_call` `status=429`: the shared bucket when the secret is set, otherwise the per-IP
     limit for this server's address. The boot line `hub rate bucket secret: set` or `not set`
     says which.

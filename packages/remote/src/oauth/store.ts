@@ -7,8 +7,8 @@ import type { HubSignIn, HubTokens } from './hub-oauth.js';
  * successful hub sign-in, holding the hub tokens every later call runs under),
  * and the tokens hanging off each grant.
  *
- * Our tokens are stored as SHA-256 hashes — a leaked database row must not be
- * a usable credential. The hub tokens inside a grant are the exception: they
+ * Our tokens and registered clients' secrets are stored as SHA-256 hashes — a
+ * leaked database row must not be a usable credential. The hub tokens inside a grant are the exception: they
  * have to be sent to the hub verbatim, so the Postgres store encrypts them
  * (token-cipher.ts) rather than hashing them. Revocation is
  * grant-level on purpose: revoking any one token kills the login it came from,
@@ -16,6 +16,13 @@ import type { HubSignIn, HubTokens } from './hub-oauth.js';
  */
 
 export type TokenKind = 'code' | 'access' | 'refresh';
+
+/**
+ * A registered client as stored: XyteOAuthProvider saves `client_secret_hash`
+ * (hashToken) in place of `client_secret`. A plain `client_secret` is only on
+ * rows an older build wrote.
+ */
+export type StoredOAuthClient = OAuthClientInformationFull & { client_secret_hash?: string };
 
 export interface GrantRecord {
   id: string;
@@ -112,11 +119,37 @@ export interface PendingSignIn {
   hubVerifier: string;
   /** Seconds since epoch. */
   expiresAt: number;
+  /**
+   * SHA-256 (hashToken) of the ipKeyGenerator key of the /authorize request's
+   * IP: an IPv4 address as is, an IPv6 one masked to its /56. Only counted
+   * against the per-IP cap. Not anonymous (an IPv4 hash can be brute-forced),
+   * but kept no longer than the sign-in (10 minutes).
+   */
+  requesterIpKey: string;
+}
+
+/**
+ * The global cap on live pending sign-ins, and the per-IP-key one, which
+ * applies only once `perIpLimitStartsAt` live ones are parked.
+ */
+export interface PendingSignInLimits {
+  max: number;
+  maxPerIp: number;
+  perIpLimitStartsAt: number;
+}
+
+/**
+ * What createPendingSignIn did: parked it, or refused it at the global or the
+ * per-IP cap; `live` is how many live ones were parked before it.
+ */
+export interface PendingSignInCreation {
+  outcome: 'created' | 'full' | 'ip_full';
+  live: number;
 }
 
 export interface OAuthStore {
-  getClient(clientId: string): Promise<OAuthClientInformationFull | undefined>;
-  saveClient(client: OAuthClientInformationFull): Promise<void>;
+  getClient(clientId: string): Promise<StoredOAuthClient | undefined>;
+  saveClient(client: StoredOAuthClient): Promise<void>;
 
   createGrant(clientId: string, hub: HubSignIn): Promise<string>;
   getGrant(grantId: string): Promise<GrantRecord | undefined>;
@@ -160,11 +193,18 @@ export interface OAuthStore {
   deleteToken(token: string, kind: TokenKind): Promise<boolean>;
 
   /**
-   * Parks a sign-in unless `max` live ones are parked already (false then).
-   * Deletes the expired ones on the way. The cap is soft across instances: two
-   * concurrent inserts at max - 1 can both pass.
+   * Parks a sign-in unless `max` live ones are parked already ('full'), or
+   * at least `perIpLimitStartsAt` live ones are and `maxPerIp` of them carry
+   * its requesterIpKey ('ip_full'). Deletes the expired ones on the way. Both
+   * caps are soft across instances: two concurrent inserts one below a cap
+   * can both pass.
    */
-  createPendingSignIn(id: string, entry: PendingSignIn, max: number, now: number): Promise<boolean>;
+  createPendingSignIn(
+    id: string,
+    entry: PendingSignIn,
+    limits: PendingSignInLimits,
+    now: number
+  ): Promise<PendingSignInCreation>;
   /** Live only (expiresAt > now). One the store cannot read back counts as gone. */
   getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined>;
   /** True while it is live, also when it was approved already (a double-clicked Approve). */
@@ -207,7 +247,7 @@ export function hashToken(token: string): string {
  * forgets everything on restart, which the transport warns about at boot.
  */
 export class MemoryOAuthStore implements OAuthStore {
-  private readonly clients = new Map<string, OAuthClientInformationFull>();
+  private readonly clients = new Map<string, StoredOAuthClient>();
   /** Seconds since epoch of each client's first save; kept out of the client record. */
   private readonly clientCreatedAt = new Map<string, number>();
   private readonly grants = new Map<string, GrantRecord>();
@@ -221,11 +261,11 @@ export class MemoryOAuthStore implements OAuthStore {
   private readonly grantLocks = new Map<string, Promise<unknown>>();
   private nextGrantId = 1;
 
-  async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
+  async getClient(clientId: string): Promise<StoredOAuthClient | undefined> {
     return this.clients.get(clientId);
   }
 
-  async saveClient(client: OAuthClientInformationFull): Promise<void> {
+  async saveClient(client: StoredOAuthClient): Promise<void> {
     if (!this.clients.has(client.client_id)) {
       this.clientCreatedAt.set(client.client_id, Math.floor(Date.now() / 1000));
     }
@@ -317,14 +357,22 @@ export class MemoryOAuthStore implements OAuthStore {
   async createPendingSignIn(
     id: string,
     entry: PendingSignIn,
-    max: number,
+    limits: PendingSignInLimits,
     now: number
-  ): Promise<boolean> {
+  ): Promise<PendingSignInCreation> {
     this.deleteExpiredPendingSignIns(now);
-    if (this.pendingSignIns.size >= max) return false;
+    const live = this.pendingSignIns.size;
+    if (live >= limits.max) return { outcome: 'full', live };
+    if (live >= limits.perIpLimitStartsAt) {
+      let fromSameIp = 0;
+      for (const parked of this.pendingSignIns.values()) {
+        if (parked.requesterIpKey === entry.requesterIpKey) fromSameIp += 1;
+      }
+      if (fromSameIp >= limits.maxPerIp) return { outcome: 'ip_full', live };
+    }
     // Like the Postgres column's default: only Approve sets it.
     this.pendingSignIns.set(id, { ...entry, approved: false });
-    return true;
+    return { outcome: 'created', live };
   }
 
   async getPendingSignIn(id: string, now: number): Promise<PendingSignIn | undefined> {

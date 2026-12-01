@@ -631,9 +631,9 @@ describe('oauth over http, in order', () => {
     expect(stderr.join('')).toContain('no DATABASE_URL');
   });
 
-  // The key is the last X-Forwarded-For hop (trust proxy 1), as behind the platform
-  // router. The per-IP cap applies only above 1,000 live sign-ins, so reloads or a
-  // shared NAT never lock anyone out in normal operation.
+  // The per-IP cap applies only above 1,000 live sign-ins, so reloads or a shared NAT
+  // never lock anyone out in normal operation. Which X-Forwarded-For hop is the key is
+  // pinned by rate-limit.test.ts.
   it('serves the consent page to more than 20 sign-ins in progress from one IP below the threshold', async () => {
     const before = events('sign_in').length;
     for (let i = 0; i < 25; i += 1) {

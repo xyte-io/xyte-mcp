@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ipKeyGenerator } from 'express-rate-limit';
 import type { Request, Response as ExpressResponse } from 'express';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { HttpClient, HttpRequest, HttpResponse } from '@xyteai/mcp/http/client.js';
@@ -177,6 +178,7 @@ async function registeredClient(
 function fakeRes(ip = '198.51.100.1') {
   const out = {
     status: 200,
+    type: '',
     html: '',
     location: '',
     headers: {} as Record<string, string>,
@@ -186,7 +188,7 @@ function fakeRes(ip = '198.51.100.1') {
     req: fakeReq({ ip }),
     headersSent: false,
     status: (code: number) => ((out.status = code), res),
-    type: () => res,
+    type: (type: string) => ((out.type = type), res),
     send: (body: string) => ((out.html = body), res),
     setHeader: (name: string, value: string) => ((out.headers[name] = value), res),
     cookie: (name: string, value: string, options: Record<string, unknown>) => (
@@ -489,7 +491,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       expect(out.html).toContain('Too many sign-ins in progress. Try again shortly.');
     });
     expect(eventsIn(stderr)).toEqual([
-      { event: 'sign_in', outcome: 'failed', reason: 'pool_full', client: 'client-1' }
+      { event: 'sign_in', outcome: 'failed', reason: 'pool_full', client: 'client-1', live_sign_ins: 10_000 }
     ]);
     expect(await pendingRowCount(store)).toBe(10_000);
   });
@@ -511,8 +513,12 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       refused = await start('198.51.100.7');
     });
     expect(refused.status).toBe(429);
+    expect(refused.type).toBe('html');
+    expect(refused.headers['Retry-After']).toBe('600');
     expect(refused.html).toContain('Too many sign-ins in progress from your network. Try again in a few minutes.');
     expect(refused.cookies).toEqual({});
+    // The production limits; the spy above lowers only the threshold.
+    expect(create.mock.calls[0]![2]).toEqual({ max: 10_000, maxPerIp: 20, perIpLimitStartsAt: 1_000 });
     expect(eventsIn(stderr)).toEqual([
       { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
     ]);
@@ -528,7 +534,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
 
   it('counts IPv6 addresses by their /56', async () => {
     const { provider, store } = makeProvider();
-    perIpLimitFromTheStart(store);
+    const create = perIpLimitFromTheStart(store);
     const client = await registeredClient(provider);
     const start = async (ip: string) => {
       const { out, res } = fakeRes(ip);
@@ -544,8 +550,34 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       refused = await start('2001:db8:0:1ff::99');
     });
     expect(refused.status).toBe(429);
+    expect(refused.html).toContain('Too many sign-ins in progress from your network. Try again in a few minutes.');
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
+    ]);
+    expect(create.mock.calls[0]![1].requesterIpKey).toBe(hashToken(ipKeyGenerator('2001:db8:0:100::1')));
     expect(stderr).not.toContain('2001:db8');
     expect((await start('2001:db8:0:200::1')).status).toBe(200);
+  });
+
+  // Behind the router req.ip is always set; without it every such request shares one
+  // key, which matters only above the threshold.
+  it('keys sign-ins without an IP on one shared key', async () => {
+    const { provider, store } = makeProvider();
+    const create = perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async () => {
+      const { out, res } = fakeRes();
+      (res as unknown as { req: Request }).req = fakeReq({});
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start()).status).toBe(200);
+    expect(create.mock.calls[0]![1].requesterIpKey).toBe(hashToken(''));
+
+    const stderr = await captureStderr(async () => expect((await start()).status).toBe(429));
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'ip_limit', client: 'client-1', live_sign_ins: 20 }
+    ]);
   });
 
   it('callback mints a code bound to the client challenge and stores the hub sign-in', async () => {
@@ -990,6 +1022,21 @@ describe.skipIf(!PG_URL)('XyteOAuthProvider: pending sign-ins on Postgres', () =
   afterEach(async () => {
     await db.drop();
     vi.restoreAllMocks();
+  });
+
+  it('answers 429 to a 21st sign-in in progress from one IP above the threshold', async () => {
+    const { provider, store } = makeProvider(await db.connect(KEY_A));
+    perIpLimitFromTheStart(store);
+    const client = await registeredClient(provider);
+    const start = async (ip: string) => {
+      const { out, res } = fakeRes(ip);
+      await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+      return out;
+    };
+    for (let i = 0; i < 20; i += 1) expect((await start('198.51.100.7')).status).toBe(200);
+    expect((await start('198.51.100.7')).status).toBe(429);
+    expect(await pendingRowCount(store)).toBe(20);
+    expect((await start('198.51.100.8')).status).toBe(200);
   });
 
   // An instance without the key the sign-in was started under (a rotation

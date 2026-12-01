@@ -150,7 +150,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       // RFC 7636 4.1 (and hub) require 43-128 chars: 32 bytes is 43 in base64url.
       hubVerifier: randomBytes(32).toString('base64url'),
       expiresAt: now + PENDING_TTL_SECONDS,
-      // Hashed: the store never holds the IP itself.
+      // Hashed: the store never holds the IP itself. Behind the router req.ip
+      // is always set; without it the requests share the key of ''.
       requesterIpKey: hashToken(ipKeyGenerator(res.req.ip ?? ''))
     };
     // The SDK turns a throw here into a server_error redirect without a log
@@ -180,6 +181,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         client: client.client_id,
         live_sign_ins: created.live
       });
+      // A slot frees within the 10-minute life of a pending sign-in.
+      res.setHeader('Retry-After', String(PENDING_TTL_SECONDS));
       res
         .status(429)
         .type('html')
@@ -187,7 +190,12 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       return;
     }
     if (created.outcome === 'full') {
-      logEvent('sign_in', { outcome: 'failed', reason: 'pool_full', client: client.client_id });
+      logEvent('sign_in', {
+        outcome: 'failed',
+        reason: 'pool_full',
+        client: client.client_id,
+        live_sign_ins: created.live
+      });
       res.status(503).type('html').send(errorPage('Too many sign-ins in progress. Try again shortly.'));
       return;
     }

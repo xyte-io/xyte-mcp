@@ -332,6 +332,17 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       });
     });
 
+    it('answers ip_full when the key is at maxPerIp below the global cap', async () => {
+      const now = NOW();
+      const limits = { max: 3, maxPerIp: 2, perIpLimitStartsAt: 0 };
+      await store().createPendingSignIn('a0', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      await store().createPendingSignIn('a1', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now);
+      expect(await store().createPendingSignIn('a2', pendingSignIn({ requesterIpKey: 'ip-a' }), limits, now)).toEqual({
+        outcome: 'ip_full',
+        live: 2
+      });
+    });
+
     it('counts no expired one toward the threshold', async () => {
       const now = NOW();
       const limits = { max: 100, maxPerIp: 1, perIpLimitStartsAt: 2 };
@@ -348,7 +359,10 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       const limits = { max: 10_000, maxPerIp: 2, perIpLimitStartsAt: 0 };
       const fromA = (expiresAt: number) => pendingSignIn({ requesterIpKey: 'ip-a', expiresAt });
       await store().createPendingSignIn('old', fromA(now + 10), limits, now);
-      await store().createPendingSignIn('p1', fromA(now + 600), limits, now);
+      expect(await store().createPendingSignIn('p1', fromA(now + 600), limits, now)).toEqual({
+        outcome: 'created',
+        live: 1
+      });
       expect((await store().createPendingSignIn('p2', fromA(now + 600), limits, now)).outcome).toBe('ip_full');
 
       expect((await store().createPendingSignIn('p2', fromA(now + 610), limits, now + 10)).outcome).toBe('created');

@@ -2288,6 +2288,44 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect((await store.getGrant(grantId))?.hubRefreshBlockedUntil).toBe(Math.floor(later / 1000) + PAUSE_SECONDS);
   });
 
+  it('during the pause, an unexpired hub pair still works: the pause blocks refreshes only', async () => {
+    const { store, hub, grantId, getOn, provider } = await rejectedClient();
+    await captureStderr(() => expect(getOn(provider)()).rejects.toMatchObject(CLIENT_REJECTED));
+    // An older instance, which ignores the pause, saved a rotated pair.
+    const fresh = { accessToken: 'xoat_9', refreshToken: 'xort_9', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
+    await store.rotateHubTokens(grantId, 'xort_1', fresh);
+    const upstream = stubHttp(() => ({ data: {} }));
+
+    await provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' });
+
+    expect(upstream.calls[0]!.headers.Authorization).toBe('Bearer xoat_9');
+    expect(hub.refreshes()).toHaveLength(1);
+    expect((await store.getGrant(grantId))?.hubRefreshBlockedUntil).toBeGreaterThan(Math.floor(Date.now() / 1000));
+  });
+
+  it('during the pause, a pair another instance rotated while this call waited on the lock is returned, no error', async () => {
+    const { provider, store, hub, grantId, get } = await rejectedClient();
+    await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+    const fresh = { accessToken: 'xoat_9', refreshToken: 'xort_9', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
+    const withLock = store.withGrantLock.bind(store);
+    vi.spyOn(store, 'withGrantLock').mockImplementationOnce((async (
+      id: string,
+      fn: Parameters<OAuthStore['withGrantLock']>[1]
+    ) => {
+      await store.rotateHubTokens(id, 'xort_1', fresh);
+      return withLock(id, fn);
+    }) as never);
+    const upstream = stubHttp(() => ({ data: {} }));
+
+    const stderr = await captureStderr(() =>
+      provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' })
+    );
+
+    expect(upstream.calls[0]!.headers.Authorization).toBe('Bearer xoat_9');
+    expect(hub.refreshes()).toHaveLength(1);
+    expect(stderr).toBe('');
+  });
+
   it('still gives the clear error and keeps the grant when the pause cannot be saved', async () => {
     const { provider, store, hub, grantId, tokens, get } = await rejectedClient();
     const withLock = store.withGrantLock.bind(store);
@@ -2306,8 +2344,12 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
 
     const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
 
-    expect(stderr).toContain(`grant ${grantId}: could not save the refresh pause (57014)`);
     expect(alertLines(stderr)).toHaveLength(1);
+    expect(alertLines(stderr)[0]).toContain(
+      `ERROR grant ${grantId}: ${ALERT}; the refresh pause could not be saved (57014), ` +
+        'so refreshes for this connection are not paused. '
+    );
+    expect(stderr).not.toContain('paused for 300 s');
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
     expect((await store.getGrant(grantId))?.hubRefreshBlockedUntil).toBeUndefined();
     // Not paused: the next call asks hub again.
@@ -2317,14 +2359,7 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
 
   it('still gives the clear error when the grant lock commit fails after the rejection', async () => {
     const { provider, store, grantId, tokens, get } = await rejectedClient();
-    const withLock = store.withGrantLock.bind(store);
-    vi.spyOn(store, 'withGrantLock').mockImplementationOnce((async (
-      id: string,
-      fn: Parameters<OAuthStore['withGrantLock']>[1]
-    ) => {
-      await withLock(id, fn);
-      throw Object.assign(new Error('connection lost'), { code: '08006' });
-    }) as never);
+    failGrantLockCommitOnce(store);
 
     const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
 

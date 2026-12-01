@@ -206,10 +206,12 @@ server is disabled or `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` is wrong (for example d
 client-secret rotation). The hub sends the same answer to every connection, and a wrong
 secret must not end every sign-in, so the connection is kept and its stored refresh token is
 unchanged. That connection then sends the hub no refresh for 5 minutes (stored per connection
-in the database, so every instance honours it). The tool call, and every call of that
-connection during the pause, fails with "The Xyte connection is not available right now" and
-a hint that the user is still signed in. Each first refusal writes one `hub_refresh` event with
-`outcome` `client_rejected` and one line, per connection per pause:
+in the database, so every instance honours it). During a rolling deploy, or after a rollback
+to a build before schema version 7, an older instance ignores the pause and still sends a
+refresh per call (logged as `rejected` with `hub_status` `401`). The tool call, and every
+call of that connection during the pause, fails with "The Xyte connection is not available
+right now" and a hint that the user is still signed in. Each first refusal writes one
+`hub_refresh` event with `outcome` `client_rejected` and one line, per connection per pause:
 
 ```
 [xyte-mcp] error: ERROR grant <id>: hub rejected this server's OAuth client (401 invalid_client) on refresh; refreshes for this connection paused for 300 s. Check that the hub OAuth application is enabled and that the server's hub client secret is current.
@@ -219,9 +221,10 @@ Calls during the pause log nothing more. The fix is at the hub or in the config:
 hub OAuth application again, or set `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` to the hub's current
 secret. Connections then recover by themselves within 5 minutes, with no new sign-in: after
 the pause, the next call refreshes with the same refresh token. If the hub still refuses, a
-new 5-minute pause and a new line follow. If saving the pause fails, a
-`grant <id>: could not save the refresh pause (<code>)` line follows, and that connection's
-next call asks the hub again. To count the connections paused right now:
+new 5-minute pause and a new line follow. If saving the pause fails, the line instead says
+`the refresh pause could not be saved (<code>), so refreshes for this connection are not
+paused`, and that connection's next call asks the hub again (and logs again). To count the
+connections paused right now:
 
 ```sql
 SELECT count(*) FROM oauth_grants WHERE hub_refresh_blocked_until > now() AND revoked_at IS NULL;
@@ -392,7 +395,7 @@ it from production data**.
 | Server down | Uptime check on `GET /healthz` | Fails 2 checks in a row. Timeout about 25 s: with a hung database the check can take up to 20 s (connect + query timeout, 10 s each) before it answers `503`. Probes share one database check and reuse its answer for 2 s. |
 | 5xx rate | Router lines with `status>=500` (this includes our own `500` and `503` answers) | More than 5% of requests over 5 minutes, with at least 20 requests |
 | Hub refresh failures | `hub_refresh` with `outcome` other than `ok` | More than 5 in 15 minutes. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). `unreachable` repeats on every call of a connection while the hub cannot be reached, so count distinct `connection` values, or alert on `unreachable` separately. |
-| Hub refuses the server's OAuth client | `hub_refresh` with `outcome=client_rejected` (one per connection per 5-minute pause) | Any. See [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client). |
+| Hub refuses the server's OAuth client | `hub_refresh` with `outcome=client_rejected` (one per connection per 5-minute pause, while the pause can be saved) | Any. See [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client). |
 | Revoke spike | `revoke` events, counted by `reason` | More than 10 with a reason other than `client` in 1 hour. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). |
 | Cleanup failures | `OAuth store cleanup: the <step> step failed` or `OAuth store cleanup failed` | The same failure in 3 consecutive hourly runs on a dyno. The `deleted` line after a partial run still looks normal. |
 | Rate-limit hits | Router lines with `status=429` (the limits on `/register`, `/token`, `/revoke`, `/authorize`), plus `hub_refresh` with `outcome=rate_limited`, plus `tool_call` with `status=429` | More than 10 in 15 minutes |
@@ -429,15 +432,18 @@ it from production data**.
   means the hub refuses this server itself: check that the hub OAuth application is enabled,
   and the server's hub OAuth client id and secret (`XYTE_MCP_HUB_OAUTH_CLIENT_ID`,
   `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET`); see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client).
-  Many `rejected` with `hub_status` `401` or `400` at once points the same way.
   A hub OAuth client-secret rotation in progress (the step after the token-encryption upgrade)
-  causes such a burst until `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` holds the new secret.
+  causes a burst of `client_rejected` until `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` holds the new
+  secret. Many `rejected` with `hub_status` `401` or `400` at once (another 4xx answer, such
+  as a wrong client id or an `invalid_request`) points the same way.
   `invalid_grant` on connections signed in about 90 days ago is [the 90-day end](#the-90-day-end).
 - **Revoke spike:** the `reason`. First rule out [the 90-day end](#the-90-day-end):
   `invalid_grant` on connections whose sign-in was about 90 days ago (find it on their
   `sign_in` `ok` line). Otherwise `invalid_grant` for many users at once often means a change
-  at the hub (for example the OAuth app was disabled there). `hub_save_failed` means database
-  trouble: the new hub tokens could not be saved, so look at the database first.
+  at the hub (for example this server's tokens were revoked or purged there). A disabled hub
+  OAuth app or a wrong client secret does not show up as revokes but as `hub_refresh`
+  `client_rejected`; see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client).
+  `hub_save_failed` means database trouble: the new hub tokens could not be saved, so look at the database first.
 - **Rate-limit hits:** which source. Router `429` on `/token` or `/register` from one IP is
   usually a client's backend. A hub `429` is shared by every organization on the server, not
   one tenant; count the `organization` values before chasing one

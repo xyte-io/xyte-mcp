@@ -598,15 +598,18 @@ export class XyteOAuthProvider implements OAuthServerProvider {
           // operator fixes it. The grant is kept (a wrong secret must not end every
           // sign-in), and its refreshes pause, so calls do not each send one.
           if (error instanceof HubRefreshError && error.status === 401 && error.error === 'invalid_client') {
+            let pause = `refreshes for this connection paused for ${HUB_CLIENT_REJECTED_PAUSE_SECONDS} s`;
             try {
               await locked.blockRefresh(nowSeconds() + HUB_CLIENT_REJECTED_PAUSE_SECONDS);
             } catch (blockError) {
-              logError(`grant ${grantId}: could not save the refresh pause (${errorCodeOf(blockError)})`);
+              pause =
+                `the refresh pause could not be saved (${errorCodeOf(blockError)}), ` +
+                'so refreshes for this connection are not paused';
             }
             logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'client_rejected', hub_status: 401 });
             logError(
               `ERROR grant ${grantId}: hub rejected this server's OAuth client (401 invalid_client) on refresh; ` +
-                `refreshes for this connection paused for ${HUB_CLIENT_REJECTED_PAUSE_SECONDS} s. ` +
+                `${pause}. ` +
                 "Check that the hub OAuth application is enabled and that the server's hub client secret is current."
             );
             failAfterCommit = hubClientRejected();

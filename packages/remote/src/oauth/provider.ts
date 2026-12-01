@@ -340,7 +340,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
                 error_description: 'Xyte has paused this connection for now. Try signing in again later.'
               }
             : error instanceof HubUnreachableError
-              ? { error: 'temporarily_unavailable', error_description: error.hints.join(' ') }
+              ? { error: 'temporarily_unavailable', error_description: [error.message, ...error.hints].join(' ') }
               : { error: 'server_error', error_description: 'Xyte sign-in failed' }
         )
       );
@@ -437,6 +437,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     const answered: { hub?: HubSignIn; stored?: string; next?: HubTokens } = {};
     /** Set when this refresh ended the grant; logged once the revoke has committed. */
     const ended: { hub?: HubSignIn; stored?: string; reason?: string; detail?: string } = {};
+    /** Set when the POST failed before it was sent: thrown after the lock's commit, which wrote nothing. */
+    let unreachable: HubUnreachableError | undefined;
     let accessToken: string | undefined;
     try {
       // Every signed-out outcome returns undefined rather than throwing: a throw
@@ -465,11 +467,13 @@ export class XyteOAuthProvider implements OAuthServerProvider {
           next = await this.hub.refresh(hub.refreshToken);
         } catch (error) {
           // DNS or connect error: the token never left this server, so the grant
-          // is kept and the next call sends it again. Nothing was written under
-          // the lock, so its rollback loses nothing.
+          // is kept and the next call sends it again. Returned, not thrown: a
+          // throw would roll back and destroy the lock connection on every call
+          // of an outage, and nothing was written, so the commit is harmless.
           if (error instanceof HubUnreachableError) {
             logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unreachable', error_code: error.code });
-            throw error;
+            unreachable = error;
+            return undefined;
           }
           const hubStatus = error instanceof HubRefreshError ? error.status : undefined;
           // A plain 4xx rejection ('auth') never rotated anything: keep the grant.
@@ -556,6 +560,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         }
         throw signInGone();
       }
+      // The commit failed after an unreachable POST: still nothing was sent.
+      if (unreachable) throw unreachable;
       // A XyteError is ours (signed out, hub rejected, restarting); after the
       // POST, anything else is not a lock failure.
       if (this.posting.has(grantId) || error instanceof XyteError) throw error;
@@ -564,6 +570,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       logError(`grant ${grantId}: grant lock transaction failed for a hub refresh (${errorCodeOf(error)})`);
       throw signInBusy();
     }
+    if (unreachable) throw unreachable;
     if (accessToken === undefined) {
       this.unsaved.delete(grantId);
       if (ended.detail) logError(`grant ${grantId}: ${ended.detail}; revoked the grant`);

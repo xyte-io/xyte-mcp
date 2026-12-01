@@ -591,7 +591,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   re-authorizes. A refresh with an unclear outcome (a request timeout, a network error after
   the request was sent, hub 5xx) also revokes the grant, because the refresh token may already
   be used and replaying it later would end the user's sign-in at hub. A refresh whose DNS
-  lookup or connect failed (a connect timeout included), before the request was sent, keeps
+  lookup or connect failed (a connect timeout included, when `XYTE_MCP_TIMEOUT_MS` is above
+  about 11 s; see OPERATIONS.md), before the request was sent, keeps
   the grant: the call fails with a retryable error and the next one sends the same, still
   unused, refresh token. The chain ends 90 days after the first sign-in (hub's refresh tokens
   inherit the first one's expiry): then the client's next request gets a `401` and the user

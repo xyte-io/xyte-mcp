@@ -633,14 +633,15 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       const url = new URL(out.location);
       expect(url.origin + url.pathname).toBe(REDIRECT);
       expect(url.searchParams.get('error')).toBe('temporarily_unavailable');
-      expect(url.searchParams.get('error_description')).toBe(
-        'The Xyte service could not be reached. Try again in a minute.'
-      );
+      expect(url.searchParams.get('error_description')).toBe('Xyte could not be reached. Try again in a minute.');
       expect(url.searchParams.get('state')).toBe('st4te');
       expect(url.searchParams.get('code')).toBeNull();
     });
     // The operator log keeps the path and the code.
     expect(stderr).toContain('hub sign-in failed: hub /oauth/token unreachable (ECONNREFUSED)');
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'failed', reason: 'exchange', client: client.client_id }
+    ]);
   });
 
   it('passes a hub error and error_reason through to the client redirect', async () => {
@@ -1613,6 +1614,30 @@ describe('XyteOAuthProvider: hub token lifecycle', () => {
     expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_3');
   });
 
+  it('keeps an unsaved hub pair through an unreachable refresh, and the retry sends its refresh token', async () => {
+    const { provider, store, hub } = makeProvider();
+    hub.expiresIn = 30;
+    const client = await registeredClient(provider);
+    const { grantId } = await connected(provider, client);
+    hub.expiresIn = 3600;
+    const save = vi.spyOn(store, 'rotateHubTokens').mockRejectedValue(new Error('db down'));
+    const revoke = vi.spyOn(store, 'revokeGrant').mockRejectedValue(new Error('db down'));
+    const get = (upstream = upstreamOk()) =>
+      provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' });
+    await captureStderr(() => get()); // xort_1 -> xort_2, held in memory only
+    save.mockRestore();
+    revoke.mockRestore();
+    // Hub rejects the unsaved access token, so the next call refreshes with the unsaved refresh token.
+    const rejectingUnsaved = () =>
+      stubHttp((request) => (request.headers.Authorization === 'Bearer xoat_2' ? tokenRejected() : { data: {} }));
+    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED', 'connect'));
+    await captureStderr(() => expect(get(rejectingUnsaved())).rejects.toBeInstanceOf(HubUnreachableError));
+    hub.onRefresh = undefined;
+    await get(rejectingUnsaved());
+    expect(hub.refreshes().map((call) => call.form.get('refresh_token'))).toEqual(['xort_1', 'xort_2', 'xort_2']);
+    expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_3');
+  });
+
   it('invalid_grant with the current refresh token revokes the grant: tool error now, 401 next', async () => {
     const { provider, hub } = makeProvider();
     hub.expiresIn = 30;
@@ -1769,9 +1794,7 @@ describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached h
         kind: 'network',
         code: 'ECONNREFUSED',
         message: 'Xyte could not be reached.',
-        hints: [
-          'The Xyte service could not be reached. You are still signed in, so there is no need to reconnect. Try again in a minute.'
-        ]
+        hints: ['You are still signed in, so there is no need to reconnect. Try again in a minute.']
       });
     });
     expect(stderr).not.toContain('outcome unknown');
@@ -1792,6 +1815,44 @@ describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached h
     await expect(get()).resolves.toBeTruthy();
     expect(hub.refreshes().map((call) => call.form.get('refresh_token'))).toEqual(['xort_1', 'xort_1']);
     expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_2');
+  });
+
+  // A failed rollback here would destroy one of the 3 lock connections on every call during an outage.
+  it.runIf(_name === 'postgres')('commits the grant lock transaction and keeps its connection', async () => {
+    const { provider, store, hub } = makeProvider(pair.stores[0]);
+    hub.expiresIn = 30;
+    const client = await registeredClient(provider);
+    const { grantId } = await connected(provider, client);
+    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED', 'connect'));
+    const lockPool = (store as unknown as { lockPool: pg.Pool }).lockPool;
+    const connect = lockPool.connect.bind(lockPool) as () => Promise<pg.PoolClient>;
+    const statements: string[] = [];
+    const releases: unknown[] = [];
+    vi.spyOn(lockPool, 'connect').mockImplementationOnce((async () => {
+      const locked = await connect();
+      const query = locked.query.bind(locked) as (sql: string, values?: unknown[]) => Promise<unknown>;
+      locked.query = ((sql: string, values?: unknown[]) => {
+        statements.push(sql);
+        return query(sql, values);
+      }) as never;
+      const release = locked.release.bind(locked);
+      locked.release = ((destroy?: boolean) => {
+        releases.push(destroy);
+        release(destroy);
+      }) as never;
+      return locked;
+    }) as never);
+
+    await captureStderr(() =>
+      expect(
+        provider
+          .hubHttp(grantId, stubHttp(() => ({ data: {} })))
+          .request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' })
+      ).rejects.toBeInstanceOf(HubUnreachableError)
+    );
+    expect(statements).toContain('COMMIT');
+    expect(statements).not.toContain('ROLLBACK');
+    expect(releases).toEqual([false]);
   });
 
   const unreachableThen = async (then: () => Promise<Response> | Response) => {

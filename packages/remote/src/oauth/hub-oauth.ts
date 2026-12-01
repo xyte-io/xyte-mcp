@@ -54,7 +54,7 @@ export function createHubOAuth(options: {
   async function post(
     path: string,
     form: Record<string, string>,
-    unreachableHint = 'The Xyte service could not be reached. Try again in a minute.'
+    unreachableHint = 'Try again in a minute.'
   ): Promise<Response> {
     try {
       return await fetchImpl(`${hubUrl}${path}`, {
@@ -74,7 +74,7 @@ export function createHubOAuth(options: {
       const timedOut = error instanceof Error && error.name === 'TimeoutError';
       throw new XyteError(
         timedOut ? 'timeout' : 'network',
-        timedOut ? `hub ${path} timed out after ${timeoutMs}ms` : `hub ${path} unreachable`
+        timedOut ? `hub ${path} timed out after ${timeoutMs}ms` : `hub ${path} network error`
       );
     }
   }
@@ -148,7 +148,7 @@ export function createHubOAuth(options: {
         '/oauth/token',
         { grant_type: 'refresh_token', refresh_token: refreshToken },
         // The caller keeps the grant on a HubUnreachableError.
-        'The Xyte service could not be reached. You are still signed in, so there is no need to reconnect. Try again in a minute.'
+        'You are still signed in, so there is no need to reconnect. Try again in a minute.'
       );
       if (response.ok) {
         // The id_token names the same user + org as at sign-in; nothing to update.
@@ -231,10 +231,12 @@ function notSentCodeOf(error: unknown): string | undefined {
   return failedBeforeSending(cause, false) ? codeOf(cause) : undefined;
 }
 
+/** Only a real Error counts: a plain object with a matching code must not read as "not sent". */
 function failedBeforeSending(error: unknown, connectTimeoutIsNotSent: boolean): boolean {
+  if (!(error instanceof Error)) return false;
   const code = codeOf(error);
   if (code === 'UND_ERR_CONNECT_TIMEOUT') return true;
-  const syscall = (error as { syscall?: unknown } | undefined)?.syscall;
+  const syscall = (error as { syscall?: unknown }).syscall;
   return (
     typeof syscall === 'string' &&
     NOT_SENT_SYSCALLS.has(syscall) &&
@@ -256,7 +258,7 @@ export class HubRefreshError extends XyteError {
   ) {
     super(
       status >= 500 ? 'network' : 'auth',
-      `hub token refresh failed: ${status} ${error}`,
+      `hub token refresh failed: ${status}${error ? ` ${error}` : ''}`,
       status === 403 && error === 'application_paused'
         ? [APPLICATION_PAUSED_HINT]
         : status === 429

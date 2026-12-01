@@ -297,7 +297,7 @@ the final hub address. Hub token and revoke requests never follow a redirect, se
 `XYTE_HUB_URL` that redirects (for example `http://` to `https://`) breaks sign-in and every refresh.
 A redirect fails the call and shows up as:
 
-- `tool_call` with `status=302`;
+- `tool_call` with `status=302` (only while the rate-bucket secret is set);
 - `hub_refresh` with `outcome=rejected` and `hub_status=302`;
 - `tool_call` with `outcome=error` and no `status`, right after that `hub_refresh` line;
 - `hub code exchange failed: 302` on a sign-in, with `sign_in` `outcome=failed` `reason=exchange`;

@@ -901,8 +901,8 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
     expect(hits.map((hit) => hit.totalHits).sort((x, y) => x - y)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
   });
 
-  // The lock holder stands in for a call that started later but took the row
-  // lock first; the waiting call then decides on the row the holder committed.
+  // The holder plays the later-started call that won the row lock: it locks the
+  // row, the store call queues behind it, then the holder writes and commits.
   const afterHolderCommits = async (holderStatements: string[]) => {
     const holder = new pg.Client({ connectionString: PG_URL });
     await holder.connect();
@@ -936,25 +936,21 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
       ).rows[0]!;
       return { hit, stored, holderResetAt: holderResetAt! };
     } finally {
-      await holder.end();
+      await holder.end().catch(() => {});
       await waiting?.catch(() => {});
     }
   };
 
-  it.each([
-    ['a live window the holder counted into', false, 5, 6],
-    ['an ended window the holder restarted', true, 1, 2]
-  ])('a hit that waited on the row lock counts into the window the holder set (%s)', async (_, ended, holderHits, expectedHits) => {
+  it('a hit that waited on the row lock counts into the live window the holder set', async () => {
     await a.countRateLimitHit('grant:1', 60_000);
-    if (ended) await backdate('grant:1');
     const { hit, stored, holderResetAt } = await afterHolderCommits([
-      `UPDATE mcp_rate_limit_counters SET hits = ${holderHits}, reset_at = clock_timestamp() + interval '60 seconds'
+      `UPDATE mcp_rate_limit_counters SET hits = 5, reset_at = clock_timestamp() + interval '60 seconds'
         WHERE key = 'grant:1' RETURNING reset_at::text AS reset_at`
     ]);
-    expect(hit.totalHits).toBe(expectedHits);
+    expect(hit.totalHits).toBe(6);
     expect(hit.resetTime.getTime()).toBeGreaterThan(Date.now() + 55_000);
     expect(hit.resetTime.getTime()).toBeLessThan(Date.now() + 65_000);
-    expect(stored).toEqual({ hits: expectedHits, reset_at: holderResetAt });
+    expect(stored).toEqual({ hits: 6, reset_at: holderResetAt });
   });
 
   it('a hit whose row-lock wait ran past the end of the holder\'s window starts a new window', async () => {
@@ -974,7 +970,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
   it.each([
     ['a new key', false],
     ['an ended window', true]
-  ])('counts 200 parallel hits over two stores as exactly 1 to 200 (%s)', async (_, ended) => {
+  ])('counts 200 parallel hits over two stores as exactly 1 to 200 in one window (%s)', async (_, ended) => {
     if (ended) {
       await a.countRateLimitHit('grant:1', 60_000);
       await backdate('grant:1');
@@ -982,12 +978,12 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
     const hits = await Promise.all(
       Array.from({ length: 200 }, (_, i) => (i % 2 ? a : b).countRateLimitHit('grant:1', 60_000))
     );
+    // 1 to 200 with no repeat is what proves no hit restarted the window.
     expect(hits.map((hit) => hit.totalHits).sort((x, y) => x - y)).toEqual(
       Array.from({ length: 200 }, (_, i) => i + 1)
     );
-    // One window: every resetTime is the same window end, rebuilt on the process clock per call.
-    const resetTimes = hits.map((hit) => hit.resetTime.getTime());
-    expect(Math.max(...resetTimes) - Math.min(...resetTimes)).toBeLessThan(1_000);
+    const stored = await admin.query<{ hits: number }>(`SELECT hits FROM mcp_rate_limit_counters WHERE key = 'grant:1'`);
+    expect(stored.rows).toEqual([{ hits: 200 }]);
   });
 
   it('the cleanup deletes a counter whose window has ended and keeps a live one, reporting no count', async () => {

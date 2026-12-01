@@ -25,6 +25,7 @@ import {
  */
 
 const PG_URL = process.env.TEST_DATABASE_URL;
+const RETRY_MESSAGE = /^rate limit exceeded, retry in ([1-9]|[1-5]\d|60) s$/;
 
 describe.skipIf(!PG_URL)('two server processes on one database', () => {
   let schema: TestSchema;
@@ -160,7 +161,7 @@ describe.skipIf(!PG_URL)('two server processes on one database', () => {
     const limited = await listDevices(proxy.base, accessToken);
     expect(limited.status).toBe(429);
     expect(await limited.json()).toMatchObject({
-      error: { code: -32000, message: expect.stringMatching(/^rate limit exceeded, retry in ([1-9]|[1-5]\d|60) s$/) }
+      error: { code: -32000, message: expect.stringMatching(RETRY_MESSAGE) }
     });
     expect(new Set(proxy.routed.slice(from).map((request) => request.backend)).size).toBe(2);
 
@@ -186,6 +187,8 @@ describe.skipIf(!PG_URL)('two server processes on one database', () => {
     expect((await listDevices(proxy.base, accessToken)).status).toBe(429);
   });
 
+  // An end-to-end check of the limit; it does not reproduce the row-lock race
+  // (the row-lock tests in oauth-store.test.ts pin that fix).
   it('lets exactly 60 of 70 parallel calls on one connection through over both processes', async () => {
     const { accessToken } = await signIn(proxy.base);
     const from = proxy.routed.length;
@@ -200,7 +203,7 @@ describe.skipIf(!PG_URL)('two server processes on one database', () => {
     expect(limited).toHaveLength(10);
     for (const answer of limited) {
       expect(JSON.parse(answer.body)).toMatchObject({
-        error: { code: -32000, message: expect.stringMatching(/^rate limit exceeded, retry in ([1-9]|[1-5]\d|60) s$/) }
+        error: { code: -32000, message: expect.stringMatching(RETRY_MESSAGE) }
       });
     }
     expect(new Set(proxy.routed.slice(from).map((request) => request.backend)).size).toBe(2);

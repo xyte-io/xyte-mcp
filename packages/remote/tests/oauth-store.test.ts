@@ -792,6 +792,61 @@ describe.skipIf(!PG_URL)('PgOAuthStore: rate-limit counters', () => {
     expect(hits.map((hit) => hit.totalHits).sort((x, y) => x - y)).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
   });
 
+  // The lock holder stands in for a call that started later but took the row
+  // lock first and (re)started the window; the waiting call counts into it.
+  it.each([
+    ['a live window', false],
+    ['an ended window', true]
+  ])('a hit that waited on the row lock counts into the window the holder set (%s)', async (_, ended) => {
+    await a.countRateLimitHit('grant:1', 60_000);
+    if (ended) await backdate('grant:1');
+    const holder = new pg.Client({ connectionString: PG_URL });
+    await holder.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query(`SELECT 1 FROM mcp_rate_limit_counters WHERE key = 'grant:1' FOR UPDATE`);
+      const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+      const waiting = a.countRateLimitHit('grant:1', 60_000);
+      await vi.waitFor(
+        async () => {
+          const { rows } = await admin.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
+            [holderPid]
+          );
+          expect(rows[0]!.n).toBe(1);
+        },
+        { timeout: 5_000 }
+      );
+      await holder.query(
+        `UPDATE mcp_rate_limit_counters SET hits = 5, reset_at = clock_timestamp() + interval '60 seconds'
+          WHERE key = 'grant:1'`
+      );
+      await holder.query('COMMIT');
+      const hit = await waiting;
+      expect(hit.totalHits).toBe(6);
+      expect(hit.resetTime.getTime()).toBeGreaterThan(Date.now() + 55_000);
+      expect(hit.resetTime.getTime()).toBeLessThan(Date.now() + 65_000);
+    } finally {
+      await holder.end();
+    }
+  });
+
+  it.each([
+    ['a new key', false],
+    ['an ended window', true]
+  ])('counts 200 parallel hits over two stores as exactly 1 to 200 (%s)', async (_, ended) => {
+    if (ended) {
+      await a.countRateLimitHit('grant:1', 60_000);
+      await backdate('grant:1');
+    }
+    const hits = await Promise.all(
+      Array.from({ length: 200 }, (_, i) => (i % 2 ? a : b).countRateLimitHit('grant:1', 60_000))
+    );
+    expect(hits.map((hit) => hit.totalHits).sort((x, y) => x - y)).toEqual(
+      Array.from({ length: 200 }, (_, i) => i + 1)
+    );
+  });
+
   it('the cleanup deletes a counter whose window has ended and keeps a live one, reporting no count', async () => {
     await a.countRateLimitHit('grant:stale', 60_000);
     await a.countRateLimitHit('grant:live', 60_000);

@@ -186,6 +186,21 @@ describe.skipIf(!PG_URL)('two server processes on one database', () => {
     expect((await listDevices(proxy.base, accessToken)).status).toBe(429);
   });
 
+  it('lets exactly 60 of 70 parallel calls on one connection through over both processes', async () => {
+    const { accessToken } = await signIn(proxy.base);
+    const from = proxy.routed.length;
+    const statuses = await Promise.all(
+      Array.from({ length: 70 }, async () => {
+        const answer = await listDevices(proxy.base, accessToken);
+        await answer.arrayBuffer();
+        return answer.status;
+      })
+    );
+    expect(statuses.filter((status) => status === 200)).toHaveLength(60);
+    expect(statuses.filter((status) => status === 429)).toHaveLength(10);
+    expect(new Set(proxy.routed.slice(from).map((request) => request.backend)).size).toBe(2);
+  });
+
   it('answers a POST with no token 401 and writes no rate-limit counter', async () => {
     const counters = async () =>
       (await schema.admin.query<{ n: string }>('SELECT count(*) AS n FROM mcp_rate_limit_counters')).rows[0]!.n;

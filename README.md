@@ -588,14 +588,14 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   tokens are single-use, and a late replay revokes the user's sign-in) and the call retried
   once. A refresh is never retried. Hub `invalid_grant` with the current refresh token
   revokes the grant: that tool call errors and the next request gets a `401`, so the client
-  re-authorizes. A refresh with an unclear outcome (timeout, a network error after the
-  request was sent, hub 5xx) also revokes the grant, because the refresh token may already
+  re-authorizes. A refresh with an unclear outcome (a request timeout, a network error after
+  the request was sent, hub 5xx) also revokes the grant, because the refresh token may already
   be used and replaying it later would end the user's sign-in at hub. A refresh whose DNS
-  lookup or connect failed, before the request was sent, keeps the grant: the call fails
-  with a retryable error and the next one sends the same, still unused, refresh token. The
-  chain ends 90 days after the first sign-in
-  (hub's refresh tokens inherit the first one's expiry): then the client's next request
-  gets a `401` and the user signs in again. Hub's token response carries no chain expiry,
+  lookup or connect failed (a connect timeout included), before the request was sent, keeps
+  the grant: the call fails with a retryable error and the next one sends the same, still
+  unused, refresh token. The chain ends 90 days after the first sign-in (hub's refresh tokens
+  inherit the first one's expiry): then the client's next request gets a `401` and the user
+  signs in again. Hub's token response carries no chain expiry,
   so this cannot be announced ahead.
 - **Disconnect.** Revoking any of our tokens revokes its grant, and calls hub's revoke —
   which ends that user's sign-in on that organization for every client — only when no

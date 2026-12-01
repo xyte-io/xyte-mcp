@@ -323,9 +323,11 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       const detail =
         error instanceof SyntaxError
           ? 'unreadable hub response'
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          : error instanceof HubUnreachableError
+            ? error.detail
+            : error instanceof Error
+              ? error.message
+              : String(error);
       logError(`hub sign-in failed: ${detail}`);
       logEvent('sign_in', { outcome: 'failed', reason: 'exchange', client: taken.clientId });
       res.redirect(
@@ -337,7 +339,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
                 error: 'temporarily_unavailable',
                 error_description: 'Xyte has paused this connection for now. Try signing in again later.'
               }
-            : { error: 'server_error', error_description: 'Xyte sign-in failed' }
+            : error instanceof HubUnreachableError
+              ? { error: 'temporarily_unavailable', error_description: error.hints.join(' ') }
+              : { error: 'server_error', error_description: 'Xyte sign-in failed' }
         )
       );
     }

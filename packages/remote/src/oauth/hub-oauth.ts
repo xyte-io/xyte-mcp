@@ -169,7 +169,9 @@ export function createHubOAuth(options: {
         });
         if (!response.ok) logError(`hub revoke failed: ${response.status} ${await errorOf(response)}`);
       } catch (error) {
-        logError(`hub revoke failed: ${error instanceof Error ? error.message : String(error)}`);
+        const detail =
+          error instanceof HubUnreachableError ? error.detail : error instanceof Error ? error.message : String(error);
+        logError(`hub revoke failed: ${detail}`);
       }
     }
   };
@@ -182,17 +184,22 @@ export class HubPausedError extends Error {
 
 /**
  * The request failed before it was sent (DNS or connect error): hub never saw
- * it, so a refresh token in it is still unused and may be sent again.
+ * it, so a refresh token in it is still unused and may be sent again. The
+ * message reaches the MCP client; logs use `detail`, which names path and code.
  */
 export class HubUnreachableError extends XyteError {
   constructor(
-    path: string,
+    readonly path: string,
     /** The system error code, e.g. ECONNREFUSED. */
     readonly code: string,
     hint: string
   ) {
-    super('network', `hub ${path} unreachable (${code})`, [hint]);
+    super('network', 'Xyte could not be reached.', [hint]);
     this.name = 'HubUnreachableError';
+  }
+
+  get detail(): string {
+    return `hub ${this.path} unreachable (${this.code})`;
   }
 }
 

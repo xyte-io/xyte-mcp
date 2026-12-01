@@ -46,7 +46,9 @@ describe('createHubOAuth: a request that never reached hub', () => {
   ])('%s in %s, before the request was sent, is HubUnreachableError naming the code', async (code, syscall) => {
     const error = await refreshError(fetchFailing(systemError(code, syscall)));
     expect(error).toBeInstanceOf(HubUnreachableError);
-    expect(error).toMatchObject({ kind: 'network', code, message: `hub /oauth/token unreachable (${code})` });
+    // The message reaches the MCP client; path and code stay on the instance for the logs.
+    expect(error).toMatchObject({ kind: 'network', code, path: '/oauth/token', message: 'Xyte could not be reached.' });
+    expect((error as HubUnreachableError).detail).toBe(`hub /oauth/token unreachable (${code})`);
   });
 
   it('on refresh the hint says the user is still signed in; on sign-in it does not', async () => {
@@ -78,9 +80,32 @@ describe('createHubOAuth: a request that never reached hub', () => {
     expect(error).toMatchObject({ kind: 'network', code: 'ETIMEDOUT' });
   });
 
+  it('an AggregateError of a connect timeout and a refused connect is HubUnreachableError', async () => {
+    const cause = Object.assign(
+      new AggregateError([systemError('UND_ERR_CONNECT_TIMEOUT'), systemError('ECONNREFUSED', 'connect')], ''),
+      { code: 'UND_ERR_CONNECT_TIMEOUT' }
+    );
+    const error = await refreshError(fetchFailing(cause));
+    expect(error).toBeInstanceOf(HubUnreachableError);
+    expect(error).toMatchObject({ kind: 'network', code: 'UND_ERR_CONNECT_TIMEOUT' });
+  });
+
+  it("reports the first attempt's code, not the AggregateError's own", async () => {
+    const cause = Object.assign(
+      new AggregateError([systemError('ETIMEDOUT', 'connect'), systemError('ECONNREFUSED', 'connect')], ''),
+      { code: 'ECONNREFUSED' }
+    );
+    const error = await refreshError(fetchFailing(cause));
+    expect(error).toBeInstanceOf(HubUnreachableError);
+    expect(error).toMatchObject({ code: 'ETIMEDOUT' });
+  });
+
   it.each([
     ['any other error', [systemError('ECONNREFUSED', 'connect'), systemError('ECONNRESET', 'read')]],
     ['a pre-connect code from a read', [systemError('ECONNREFUSED', 'connect'), systemError('EHOSTUNREACH', 'read')]],
+    ['a timeout on a read', [systemError('ECONNREFUSED', 'connect'), systemError('ETIMEDOUT', 'read')]],
+    ['an error without a code', [systemError('ECONNREFUSED', 'connect'), new Error('x')]],
+    ['only a reset', [systemError('ECONNRESET', 'read')]],
     ['no error at all', []]
   ])('an AggregateError holding %s stays an unknown outcome', async (_name, errors) => {
     const cause = Object.assign(new AggregateError(errors, ''), { code: 'ECONNREFUSED' });
@@ -128,6 +153,19 @@ describe('createHubOAuth: a request that never reached hub', () => {
       );
     expect(error).toBeInstanceOf(HubUnreachableError);
     expect(error).toMatchObject({ kind: 'network', code: 'ECONNREFUSED' });
+  });
+
+  it('a redirect on the code exchange throws naming the status, not HubUnreachableError', async () => {
+    const redirect = (async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://elsewhere.test/' } })) as unknown as typeof fetch;
+    const error = await hubOAuth('https://hub.test', redirect)
+      .exchangeCode('code', 'verifier')
+      .then(
+        () => undefined,
+        (rejection: unknown) => rejection
+      );
+    expect(error).not.toBeInstanceOf(HubUnreachableError);
+    expect(error).toMatchObject({ message: 'hub code exchange failed: 302 ' });
   });
 
   // A 3xx is hub's answer, not a hop to follow: a failed follow-up hop must not read as "never sent".

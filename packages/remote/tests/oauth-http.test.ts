@@ -781,6 +781,12 @@ describe('oauth over http, in order', () => {
       expect(await tokenAs(sha256(LEGACY_SECRET))).toEqual({ status: 400, error: 'invalid_client' });
     };
     await expectOnlyTheSecretPasses();
+    // Requests read the plain secret; they never rewrite the row.
+    const beforeMigration = await admin!.query<{ data: Record<string, unknown> }>(
+      `SELECT data FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
+      [legacy.client_id]
+    );
+    expect(beforeMigration.rows[0]!.data).toEqual(legacy);
 
     await admin!.query(`DELETE FROM ${PG_SCHEMA}.oauth_schema_migrations WHERE version = 5`);
     const exited = new Promise((resolve) => child!.once('exit', resolve));

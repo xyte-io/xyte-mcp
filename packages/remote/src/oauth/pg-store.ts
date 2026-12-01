@@ -185,9 +185,13 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     breaksRollback: false,
     sql: `
   UPDATE oauth_clients
-     SET data = (data - 'client_secret')
-                || jsonb_build_object('client_secret_hash',
-                                      encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
+     SET data = CASE
+                  -- The stored hash wins, as in clientForSdk: only the plain secret goes.
+                  WHEN data ? 'client_secret_hash' THEN data - 'client_secret'
+                  ELSE (data - 'client_secret')
+                       || jsonb_build_object('client_secret_hash',
+                                             encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
+                END
    WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';
 `
   }

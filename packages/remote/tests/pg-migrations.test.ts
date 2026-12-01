@@ -179,10 +179,17 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
       client_secret_expires_at: 0
     };
     const publicClient = { client_id: 'public', redirect_uris: ['https://client.test/cb'] };
+    // Both keys: the stored hash wins, as in clientForSdk; only the plain secret goes.
+    const bothKeys = {
+      client_id: 'both-keys',
+      redirect_uris: ['https://client.test/cb'],
+      client_secret: 'plain-secret',
+      client_secret_hash: hashToken('other-secret')
+    };
     // Rows no build writes; the readers treat both as public, so the migration leaves them alone.
     const emptySecret = { client_id: 'public-empty', redirect_uris: ['https://client.test/cb'], client_secret: '' };
     const nullSecret = { client_id: 'public-null', redirect_uris: ['https://client.test/cb'], client_secret: null };
-    for (const data of [confidential, publicClient, emptySecret, nullSecret]) {
+    for (const data of [confidential, publicClient, emptySecret, nullSecret, bothKeys]) {
       await pool.query('INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)', [
         data.client_id,
         JSON.stringify(data)
@@ -206,7 +213,10 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
 
     const withoutSecret: Partial<typeof confidential> = { ...confidential };
     delete withoutSecret.client_secret;
+    const bothKeysWithoutSecret: Partial<typeof bothKeys> = { ...bothKeys };
+    delete bothKeysWithoutSecret.client_secret;
     const migrated = [
+      bothKeysWithoutSecret,
       { ...withoutSecret, client_secret_hash: hashToken('plain-secret-é') },
       publicClient,
       emptySecret,

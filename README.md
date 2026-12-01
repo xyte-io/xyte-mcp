@@ -601,7 +601,9 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   sign-ins in progress and the per-connection `/mcp` rate counters across dyno restarts, so a sign-in started on one instance finishes on
   any other. It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
   it, an in-memory store logs a loud warning and every restart logs users out. A registered
-  client's secret is stored as its SHA-256 hash, like our tokens: the registration answer is
+  client's secret is stored as its SHA-256 hash, like our tokens (except rows an older build
+  wrote; see "Schema version 5" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)):
+  the registration answer is
   the only place it appears, and `/token` and `/revoke` compare hashes. At boot and
   then hourly the server deletes sign-ins in progress past their 10 minutes, expired tokens,
   revoked grants with no token left after 7 days (the row shows who was signed out and

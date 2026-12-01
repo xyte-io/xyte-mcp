@@ -70,9 +70,13 @@ const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
 const EXPIRED = 'Authorization expired or invalid. Restart the connection.';
 
-/** A new object, so the one the SDK sends back (memory store: shared) keeps its plain secret. */
-function clientToStore(client: OAuthClientInformationFull): StoredOAuthClient {
+/**
+ * A new object, so the one the SDK sends back (memory store: shared) keeps its plain secret.
+ * Drops any client_secret_hash the registration carried: only one computed here is stored.
+ */
+function clientToStore(client: StoredOAuthClient): StoredOAuthClient {
   const { client_secret: secret, ...rest } = client;
+  delete rest.client_secret_hash;
   return secret ? { ...rest, client_secret_hash: hashToken(secret) } : rest;
 }
 

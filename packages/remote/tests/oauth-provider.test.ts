@@ -762,16 +762,25 @@ function sdkClientAuth(provider: XyteOAuthProvider, body: Record<string, string>
 }
 
 describe('hashPresentedClientSecret', () => {
-  const presented = (body: Record<string, unknown>) => {
+  const passOn = (body: unknown) => {
+    const request = { body } as unknown as Request;
     const next = vi.fn();
-    hashPresentedClientSecret({ body } as unknown as Request, {} as ExpressResponse, next);
+    hashPresentedClientSecret(request, {} as ExpressResponse, next);
     expect(next).toHaveBeenCalledOnce();
-    return body.client_secret;
+    return request.body as unknown;
   };
+  const presented = (body: Record<string, unknown>) => (passOn(body) as Record<string, unknown>).client_secret;
 
   it('hashes a presented secret, and leaves an empty one for the SDK to answer', () => {
     expect(presented({ client_secret: 'plain-secret' })).toBe(hashToken('plain-secret'));
     expect(presented({ client_secret: '' })).toBe('');
+  });
+
+  it('passes on, unchanged, a body that holds no single string secret', () => {
+    expect(passOn(undefined)).toBeUndefined();
+    expect(passOn('client_secret=plain-secret')).toBe('client_secret=plain-secret');
+    expect(presented({ client_secret: ['a', 'a'] })).toEqual(['a', 'a']);
+    expect(presented({ client_secret: 1 })).toBe(1);
   });
 });
 
@@ -822,10 +831,26 @@ describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, make
   it('stores a public client without a secret or a hash', async () => {
     await provider.clientsStore.registerClient!(client({ token_endpoint_auth_method: 'none' }));
 
-    expect(await store.getClient('client-1')).not.toHaveProperty('client_secret_hash');
+    const stored = await store.getClient('client-1');
+    expect(stored).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
+    expect(stored).not.toHaveProperty('client_secret_hash');
     const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
     expect(forSdk).not.toHaveProperty('client_secret');
     expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+
+  // The SDK's registration schema strips unknown keys today; this does not rely on it.
+  it('never stores a client_secret_hash the registration carried', async () => {
+    await provider.clientsStore.registerClient!({
+      ...client({ token_endpoint_auth_method: 'none' }),
+      client_secret_hash: hashToken('caller-chosen')
+    } as OAuthClientInformationFull);
+
+    const stored = await store.getClient('client-1');
+    expect(stored).toMatchObject({ client_id: 'client-1', token_endpoint_auth_method: 'none' });
+    expect(stored).not.toHaveProperty('client_secret_hash');
+    expect(await provider.clientsStore.getClient('client-1')).not.toHaveProperty('client_secret');
   });
 
   // A row an older build wrote during the release window.
@@ -841,6 +866,17 @@ describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, make
     await store.saveClient(client({ client_secret: '' }));
 
     expect(await sdkClientAuth(provider, { client_id: 'client-1' })).toBe('authenticated');
+  });
+
+  // The rollout claim in OPERATIONS.md "Schema version 5": a build before it hands the SDK the
+  // stored row as is, so a migrated row (no client_secret) is a public client to it.
+  it('an older build, which reads the row as is, treats a migrated client as public and checks no secret', async () => {
+    await provider.clientsStore.registerClient!(client({ client_secret: 'plain-secret' }));
+    const olderBuild = {
+      clientsStore: { getClient: (clientId: string) => store.getClient(clientId) }
+    } as unknown as XyteOAuthProvider;
+
+    expect(await sdkClientAuth(olderBuild, { client_id: 'client-1' })).toBe('authenticated');
   });
 
   it('prefers the stored hash to a plain secret on the same row', async () => {

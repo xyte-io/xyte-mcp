@@ -47,10 +47,15 @@ export function createHubOAuth(options: {
   ).toString('base64')}`;
 
   /**
-   * One POST, no retry. Network failure and timeout surface as XyteErrors; a
-   * failure before the request was sent is a HubUnreachableError.
+   * One POST, no retry, no redirect followed (a 3xx is a non-OK answer).
+   * Network failure and timeout surface as XyteErrors; a failure before the
+   * request was sent is a HubUnreachableError carrying `unreachableHint`.
    */
-  async function post(path: string, form: Record<string, string>): Promise<Response> {
+  async function post(
+    path: string,
+    form: Record<string, string>,
+    unreachableHint = 'The Xyte service could not be reached. Try again in a minute.'
+  ): Promise<Response> {
     try {
       return await fetchImpl(`${hubUrl}${path}`, {
         method: 'POST',
@@ -60,11 +65,12 @@ export function createHubOAuth(options: {
           Accept: 'application/json'
         },
         body: new URLSearchParams(form),
+        redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (error) {
       const unsentCode = notSentCodeOf(error);
-      if (unsentCode) throw new HubUnreachableError(path, unsentCode);
+      if (unsentCode) throw new HubUnreachableError(path, unsentCode, unreachableHint);
       const timedOut = error instanceof Error && error.name === 'TimeoutError';
       throw new XyteError(
         timedOut ? 'timeout' : 'network',
@@ -138,10 +144,12 @@ export function createHubOAuth(options: {
      * unknown whether hub rotated — the caller must not send the token again.
      */
     async refresh(refreshToken: string): Promise<HubTokens | 'invalid_grant'> {
-      const response = await post('/oauth/token', {
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken
-      });
+      const response = await post(
+        '/oauth/token',
+        { grant_type: 'refresh_token', refresh_token: refreshToken },
+        // The caller keeps the grant on a HubUnreachableError.
+        'The Xyte service could not be reached. You are still signed in, so there is no need to reconnect. Try again in a minute.'
+      );
       if (response.ok) {
         // The id_token names the same user + org as at sign-in; nothing to update.
         const { accessToken, refreshToken: next, expiresAt } = await tokens(response);
@@ -180,42 +188,52 @@ export class HubUnreachableError extends XyteError {
   constructor(
     path: string,
     /** The system error code, e.g. ECONNREFUSED. */
-    readonly code: string
+    readonly code: string,
+    hint: string
   ) {
-    super('network', `hub ${path} unreachable (${code})`, [
-      'The Xyte service could not be reached. You are still signed in, so there is no need to reconnect. Try again in a minute.'
-    ]);
+    super('network', `hub ${path} unreachable (${code})`, [hint]);
     this.name = 'HubUnreachableError';
   }
 }
 
-/** Codes undici's fetch fails with only before a request is sent: DNS and connect. */
-const NOT_SENT_CODES = new Set([
-  'ECONNREFUSED',
-  'ENOTFOUND',
-  'EAI_AGAIN',
-  'UND_ERR_CONNECT_TIMEOUT',
-  'EHOSTUNREACH',
-  'ENETUNREACH'
-]);
+/** Codes a DNS lookup or a connect fails with. */
+const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL']);
+
+/**
+ * Syscalls that run before a request is sent: connect, and the DNS lookup
+ * (dns.lookup fails in getaddrinfo, dns.resolve in queryA / queryAaaa). A
+ * socket error once connected carries `read` or `write` instead, even with a
+ * code from the set above (e.g. an ICMP unreachable on a keep-alive socket).
+ */
+const NOT_SENT_SYSCALLS = new Set(['connect', 'getaddrinfo', 'queryA', 'queryAaaa']);
 
 /**
  * The cause's code when `error` is a fetch that failed before its request was
  * sent, else undefined. Node tries each address of a dual-stack host and fails
- * with an AggregateError of every connect attempt; ETIMEDOUT counts only there,
+ * with an AggregateError of every connect attempt, its code that of the first;
+ * every attempt must have failed before sending. ETIMEDOUT counts only there,
  * where it is a connect timeout — elsewhere it may come after the request was sent.
  */
 function notSentCodeOf(error: unknown): string | undefined {
   const cause = error instanceof Error ? error.cause : undefined;
   if (cause instanceof AggregateError) {
-    const codes = cause.errors.map(codeOf);
-    const connectOnly =
-      codes.length > 0 &&
-      codes.every((code) => code !== undefined && (NOT_SENT_CODES.has(code) || code === 'ETIMEDOUT'));
-    return connectOnly ? (codeOf(cause) ?? codes[0]) : undefined;
+    const errors: unknown[] = cause.errors;
+    const connectOnly = errors.length > 0 && errors.every((inner) => failedBeforeSending(inner, true));
+    return connectOnly ? codeOf(errors[0]) : undefined;
   }
-  const code = codeOf(cause);
-  return code !== undefined && NOT_SENT_CODES.has(code) ? code : undefined;
+  return failedBeforeSending(cause, false) ? codeOf(cause) : undefined;
+}
+
+function failedBeforeSending(error: unknown, connectTimeoutIsNotSent: boolean): boolean {
+  const code = codeOf(error);
+  if (code === 'UND_ERR_CONNECT_TIMEOUT') return true;
+  const syscall = (error as { syscall?: unknown } | undefined)?.syscall;
+  return (
+    typeof syscall === 'string' &&
+    NOT_SENT_SYSCALLS.has(syscall) &&
+    code !== undefined &&
+    (NOT_SENT_CODES.has(code) || (connectTimeoutIsNotSent && code === 'ETIMEDOUT'))
+  );
 }
 
 function codeOf(error: unknown): string | undefined {

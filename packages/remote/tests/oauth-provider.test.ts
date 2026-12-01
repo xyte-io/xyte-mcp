@@ -92,8 +92,8 @@ async function captureStderr(fn: () => Promise<unknown>): Promise<string> {
 }
 
 /** undici's failed request: TypeError('fetch failed') caused by a system error with `code`. */
-function fetchFailed(code: string): TypeError {
-  return new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+function fetchFailed(code: string, syscall?: string): TypeError {
+  return new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code, syscall }) });
 }
 
 function json(status: number, body: unknown): Response {
@@ -1729,7 +1729,7 @@ describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached h
     const client = await registeredClient(provider);
     const { grantId, tokens } = await connected(provider, client);
     hub.expiresIn = 3600;
-    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED'));
+    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED', 'connect'));
     const get = () =>
       provider
         .hubHttp(grantId, stubHttp(() => ({ data: {} })))

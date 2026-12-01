@@ -590,9 +590,10 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   revokes the grant: that tool call errors and the next request gets a `401`, so the client
   re-authorizes. A refresh with an unclear outcome (timeout, a network error after the
   request was sent, hub 5xx) also revokes the grant, because the refresh token may already
-  be used and replaying it later would end the user's sign-in at hub. A refresh that never
-  reached hub (a DNS or connect error) keeps the grant: the call fails with a retryable
-  error and the next one sends the same, still unused, refresh token. The chain ends 90 days after the first sign-in
+  be used and replaying it later would end the user's sign-in at hub. A refresh whose DNS
+  lookup or connect failed, before the request was sent, keeps the grant: the call fails
+  with a retryable error and the next one sends the same, still unused, refresh token. The
+  chain ends 90 days after the first sign-in
   (hub's refresh tokens inherit the first one's expiry): then the client's next request
   gets a `401` and the user signs in again. Hub's token response carries no chain expiry,
   so this cannot be announced ahead.

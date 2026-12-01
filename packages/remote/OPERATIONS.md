@@ -218,7 +218,9 @@ from `/token` and `/revoke` too (a client usually first retries its stored refre
 The server logs nothing for it: the router's lines are the only trace. The fix is to remove
 the connector in the client and add it again.
 
-Client secrets do not expire. A confidential client (one registered with a secret) stored by
+Client secrets are stored as their SHA-256 hash (`client_secret_hash` in `oauth_clients.data`),
+so a database copy holds no usable secret, except on rows an older build wrote (see
+[Schema version 6](#schema-version-6-client-secrets-hashed)). Client secrets do not expire. A confidential client (one registered with a secret) stored by
 an older pre-release build still carries that build's 30-day secret expiry: from then on
 `/token` and `/revoke` answer `400` `invalid_client` ("Client secret has expired") while
 `/authorize` still accepts it. The fix is the same: remove the connector and add it again.
@@ -277,6 +279,25 @@ failed:`; a connect or TLS failure has the outer prefix only.
   migration line mean the migration needs fixing, in a new build.
 - A stack trace with no `[xyte-mcp]` line: a bug in the build. Roll forward with a fixed
   build; do not roll back past a breaking migration.
+
+### Schema version 6: client secrets hashed
+
+Migration 6 (`hash_client_secrets`) replaces each stored client secret with its SHA-256 hash.
+It is one-way: the plain secrets are gone and cannot be restored.
+
+- During the release window, old dynos still serving read a migrated client as public: they
+  accept a confidential client at `/token` and `/revoke` without checking its secret (PKCE,
+  the code and the refresh token are still required), so no client is locked out.
+- A rollback past this release leaves confidential clients unchecked by secret the same way
+  until a roll-forward. The older build still serves, so the migration is marked rollback-safe.
+  For as long as the rollback lasts, the older build also stores the secrets of the clients
+  it registers in plain text, and the roll-forward does not hash them (migration 6 has run).
+- After the release, and after any roll-forward that follows a rollback past this release,
+  check for clients an older build registered with a plain secret:
+  `SELECT count(*) FROM oauth_clients WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';`.
+  A non-zero count needs no immediate action: those clients keep working (their secret is
+  hashed on read), but their plain secret stays in the database until a later migration
+  re-hashes it (not scheduled yet).
 
 ## Hub rate limit
 

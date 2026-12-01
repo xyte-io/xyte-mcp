@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { ipKeyGenerator } from 'express-rate-limit';
 import {
   InvalidClientError,
@@ -35,6 +35,7 @@ import {
   type OAuthStore,
   type PendingSignIn,
   type PendingSignInCreation,
+  type StoredOAuthClient,
   type TokenRecord
 } from './store.js';
 
@@ -79,6 +80,54 @@ const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
 const EXPIRED = 'Authorization expired or invalid. Restart the connection.';
 
+/**
+ * A new object, so the one the SDK sends back (memory store: shared) keeps its plain secret.
+ * Drops any client_secret_hash the registration carried: only one computed here is stored.
+ */
+function clientToStore(client: StoredOAuthClient): StoredOAuthClient {
+  const { client_secret: secret, ...rest } = client;
+  delete rest.client_secret_hash;
+  return secret ? { ...rest, client_secret_hash: hashToken(secret) } : rest;
+}
+
+/**
+ * The client as the SDK's client authentication sees it: its `client_secret`
+ * is the stored hash, which hashPresentedClientSecret makes the presented
+ * secret comparable to. A falsy one means a public client.
+ */
+function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
+  const { client_secret_hash: hash, ...client } = stored;
+  if (hash) return { ...client, client_secret: hash };
+  // A plain secret on a row an older build wrote during the release window.
+  // To remove once a later migration has re-hashed such rows (not scheduled yet).
+  if (typeof client.client_secret === 'string' && client.client_secret !== '') {
+    return { ...client, client_secret: hashToken(client.client_secret) };
+  }
+  return client;
+}
+
+/**
+ * Mounted in front of the SDK's /token and /revoke (http.ts): replaces a
+ * presented client_secret with its SHA-256, so the SDK's client authentication
+ * compares it to the stored hash (clientForSdk). Its comparison is not
+ * constant-time, but timing can reveal only a prefix of a hash, never the
+ * secret, so this meets the constant-time requirement without patching the
+ * SDK. Fail-closed: a path that skipped this would compare a plain secret to a
+ * hash and refuse the client. Anything but a single non-empty string (absent,
+ * empty, a repeated parameter) is left as is, for the SDK to answer as it
+ * always has.
+ */
+export function hashPresentedClientSecret(req: Request, _res: Response, next: NextFunction): void {
+  const body: unknown = req.body;
+  if (body && typeof body === 'object') {
+    const form = body as Record<string, unknown>;
+    if (typeof form.client_secret === 'string' && form.client_secret !== '') {
+      form.client_secret = hashToken(form.client_secret);
+    }
+  }
+  next();
+}
+
 export class XyteOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   // Pending sign-ins live in the store (Postgres off localhost), so a sign-in
@@ -102,11 +151,15 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     private readonly issuerUrl: string
   ) {
     this.clientsStore = {
-      getClient: (clientId) => this.store.getClient(clientId),
+      getClient: async (clientId) => {
+        const stored = await this.store.getClient(clientId);
+        return stored && clientForSdk(stored);
+      },
       registerClient: async (client) => {
-        // The SDK's registration handler has already minted client_id/secret.
+        // The SDK's registration handler has already minted client_id/secret,
+        // and answers with what this returns: the secret, this once.
         const full = client as OAuthClientInformationFull;
-        await this.store.saveClient(full);
+        await this.store.saveClient(clientToStore(full));
         return full;
       }
     };

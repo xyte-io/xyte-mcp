@@ -600,7 +600,11 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
 - **Storage.** `DATABASE_URL` (Heroku Postgres) persists clients, grants, token hashes,
   sign-ins in progress and the per-connection `/mcp` rate counters across dyno restarts, so a sign-in started on one instance finishes on
   any other. It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
-  it, an in-memory store logs a loud warning and every restart logs users out. At boot and
+  it, an in-memory store logs a loud warning and every restart logs users out. A registered
+  client's secret is stored as its SHA-256 hash, like our tokens (except rows an older build
+  wrote; see "Schema version 6" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)):
+  the registration answer is
+  the only place it appears, and `/token` and `/revoke` compare hashes. At boot and
   then hourly the server deletes sign-ins in progress past their 10 minutes, expired tokens,
   revoked grants with no token left after 7 days (the row shows who was signed out and
   when), sign-ins with no token left, 97 days after the sign-in (hub's 90-day chain has
@@ -637,8 +641,9 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   release once a breaking migration has run. During a deploy the old dynos still serve
   against the new schema while the release phase and the new boot run, even with preboot off,
   so a breaking migration may only drop or rewrite what the previous release already stopped
-  reading (schema version 2 is a deliberate pre-launch exception: see
-  the upgrade note under [Deploy it](#deploy-it)). A database created before versioning is adopted as
+  reading (schema versions 2 and 6 are deliberate pre-launch exceptions: see
+  the upgrade note under [Deploy it](#deploy-it) and "Schema version 6" in
+  [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)). A database created before versioning is adopted as
   version 1 with its data; a pre-release database needs the one-time drop under
   [Deploy it](#deploy-it).
   TLS to a non-local database verifies the certificate (chain and hostname) against Node's CA bundle

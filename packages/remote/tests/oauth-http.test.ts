@@ -709,12 +709,22 @@ describe('oauth over http, in order', () => {
     const refusals: Array<Record<string, string>> = [
       { client_secret: 'wrong-secret' },
       {},
+      { client_secret: '' },
       { client_secret: sha256(secret) }
     ];
     for (const refused of refusals) {
       expect(await oauthAnswer(token(refused))).toEqual({ status: 400, error: 'invalid_client' });
       expect(await oauthAnswer(revoke(refused))).toEqual({ status: 400, error: 'invalid_client' });
     }
+  });
+
+  // The SDK checks no secret for a public client, so one it sends anyway is ignored.
+  it('accepts a public client that sends a client_secret at /token and /revoke', async () => {
+    const fields = { client_id: clientId, client_secret: 'arbitrary-secret' };
+    expect(
+      await oauthAnswer(postForm('/token', { grant_type: 'refresh_token', refresh_token: 'not-a-token', ...fields }))
+    ).toEqual({ status: 400, error: 'invalid_grant' });
+    expect((await postForm('/revoke', { token: 'not-a-token', ...fields })).status).toBe(200);
   });
 
   // The secret hashing in front of the SDK passes these through untouched.

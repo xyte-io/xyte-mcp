@@ -6,8 +6,9 @@ import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/share
 import type { HttpClient, HttpRequest, HttpResponse } from '@xyteai/mcp/http/client.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '@xyteai/mcp/http/errors.js';
 import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { authenticateClient } from '@modelcontextprotocol/sdk/server/auth/middleware/clientAuth.js';
 import { createHubOAuth } from '../src/oauth/hub-oauth.js';
-import { hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
+import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { hashToken, MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
 import { TokenCipher } from '../src/oauth/token-cipher.js';
@@ -748,6 +749,32 @@ if (PG_URL) {
   ]);
 }
 
+/** The SDK's client authentication on `body`: 'authenticated', or the OAuth error it answers. */
+function sdkClientAuth(provider: XyteOAuthProvider, body: Record<string, string>): Promise<string> {
+  return new Promise((resolve) => {
+    const res = { status: () => res, json: (answer: { error: string }) => resolve(answer.error) };
+    void authenticateClient({ clientsStore: provider.clientsStore })(
+      { body } as unknown as Request,
+      res as unknown as ExpressResponse,
+      () => resolve('authenticated')
+    );
+  });
+}
+
+describe('hashPresentedClientSecret', () => {
+  const presented = (body: Record<string, unknown>) => {
+    const next = vi.fn();
+    hashPresentedClientSecret({ body } as unknown as Request, {} as ExpressResponse, next);
+    expect(next).toHaveBeenCalledOnce();
+    return body.client_secret;
+  };
+
+  it('hashes a presented secret, and leaves an empty one for the SDK to answer', () => {
+    expect(presented({ client_secret: 'plain-secret' })).toBe(hashToken('plain-secret'));
+    expect(presented({ client_secret: '' })).toBe('');
+  });
+});
+
 describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, makeStores) => {
   let pair: Awaited<ReturnType<typeof makeStores>>;
   let store: OAuthStore;
@@ -808,6 +835,30 @@ describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, make
     const forSdk = await provider.clientsStore.getClient('client-1');
     expect(forSdk?.client_secret).toBe(hashToken('plain-secret'));
     expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+
+  it('treats an empty plain secret as no secret, as migration 5 does', async () => {
+    await store.saveClient(client({ client_secret: '' }));
+
+    expect(await sdkClientAuth(provider, { client_id: 'client-1' })).toBe('authenticated');
+  });
+
+  it('prefers the stored hash to a plain secret on the same row', async () => {
+    await store.saveClient({ ...client({ client_secret: 'plain' }), client_secret_hash: hashToken('other') });
+
+    expect((await provider.clientsStore.getClient('client-1'))?.client_secret).toBe(hashToken('other'));
+  });
+
+  // Fail-closed: a path that skips hashPresentedClientSecret compares the plain secret to the hash.
+  it("refuses the right secret in the SDK's client authentication when it is not hashed first", async () => {
+    await provider.clientsStore.registerClient!(client({ client_secret: 'plain-secret' }));
+
+    expect(await sdkClientAuth(provider, { client_id: 'client-1', client_secret: 'plain-secret' })).toBe(
+      'invalid_client'
+    );
+    expect(
+      await sdkClientAuth(provider, { client_id: 'client-1', client_secret: hashToken('plain-secret') })
+    ).toBe('authenticated');
   });
 });
 

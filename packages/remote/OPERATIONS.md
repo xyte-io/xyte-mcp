@@ -206,7 +206,8 @@ The server logs nothing for it: the router's lines are the only trace. The fix i
 the connector in the client and add it again.
 
 Client secrets are stored as their SHA-256 hash (`client_secret_hash` in `oauth_clients.data`),
-so a database copy holds no usable secret. Client secrets do not expire. A confidential client (one registered with a secret) stored by
+so a database copy holds no usable secret, except on rows an older build wrote (see
+[Schema version 5](#schema-version-5-client-secrets-hashed)). Client secrets do not expire. A confidential client (one registered with a secret) stored by
 an older pre-release build still carries that build's 30-day secret expiry: from then on
 `/token` and `/revoke` answer `400` `invalid_client` ("Client secret has expired") while
 `/authorize` still accepts it. The fix is the same: remove the connector and add it again.
@@ -276,10 +277,14 @@ It is one-way: the plain secrets are gone and cannot be restored.
   the code and the refresh token are still required), so no client is locked out.
 - A rollback past this release leaves confidential clients unchecked by secret the same way
   until a roll-forward. The older build still serves, so the migration is marked rollback-safe.
-- After the release, check for clients an old dyno registered during the window:
-  `SELECT count(*) FROM oauth_clients WHERE data ? 'client_secret';`. A non-zero count needs
-  no immediate action: those clients keep working (their secret is hashed on read), but their
-  plain secret stays in the database until a later migration re-hashes it (not scheduled yet).
+  For as long as the rollback lasts, the older build also stores the secrets of the clients
+  it registers in plain text, and the roll-forward does not hash them (migration 5 has run).
+- After the release, and after any roll-forward that follows a rollback past this release,
+  check for clients an older build registered with a plain secret:
+  `SELECT count(*) FROM oauth_clients WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';`.
+  A non-zero count needs no immediate action: those clients keep working (their secret is
+  hashed on read), but their plain secret stays in the database until a later migration
+  re-hashes it (not scheduled yet).
 
 ## Hub rate limit
 

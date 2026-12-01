@@ -86,7 +86,7 @@ function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
   if (hash) return { ...client, client_secret: hash };
   // A plain secret on a row an older build wrote during the release window.
   // To remove once a later migration has re-hashed such rows (not scheduled yet).
-  if (typeof client.client_secret === 'string') {
+  if (typeof client.client_secret === 'string' && client.client_secret !== '') {
     return { ...client, client_secret: hashToken(client.client_secret) };
   }
   return client;
@@ -99,14 +99,17 @@ function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
  * constant-time, but timing can reveal only a prefix of a hash, never the
  * secret, so this meets the constant-time requirement without patching the
  * SDK. Fail-closed: a path that skipped this would compare a plain secret to a
- * hash and refuse the client. Anything but a single string (absent, a
- * repeated parameter) is left as is, for the SDK to answer as it always has.
+ * hash and refuse the client. Anything but a single non-empty string (absent,
+ * empty, a repeated parameter) is left as is, for the SDK to answer as it
+ * always has.
  */
 export function hashPresentedClientSecret(req: Request, _res: Response, next: NextFunction): void {
   const body: unknown = req.body;
   if (body && typeof body === 'object') {
     const form = body as Record<string, unknown>;
-    if (typeof form.client_secret === 'string') form.client_secret = hashToken(form.client_secret);
+    if (typeof form.client_secret === 'string' && form.client_secret !== '') {
+      form.client_secret = hashToken(form.client_secret);
+    }
   }
   next();
 }

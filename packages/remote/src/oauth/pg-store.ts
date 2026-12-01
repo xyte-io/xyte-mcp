@@ -50,10 +50,12 @@ export interface Migration {
  * reorder a shipped entry.
  *
  * Each entry says whether it is rollback-safe, i.e. whether an older build
- * still boots against the schema it leaves: adding a table, a nullable column
- * or an index is safe (`breaksRollback: false`); dropping, renaming or
- * tightening anything an older build reads is not (`true`), and an older build
- * then refuses to boot instead of running against a schema it does not know.
+ * still boots and serves against the schema it leaves: adding a table, a
+ * nullable column or an index is safe (`breaksRollback: false`); dropping,
+ * renaming or tightening anything an older build reads usually is not
+ * (`true`), and an older build then refuses to boot instead of running against
+ * a schema it does not know. Safe does not mean unchanged: after version 5 an
+ * older build serves with weaker checks (it does not check client secrets).
  *
  * The flag guards a later release or boot of an older build, not the rollout
  * itself: during a deploy the old dyno keeps serving against the new schema until it
@@ -186,7 +188,7 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
      SET data = (data - 'client_secret')
                 || jsonb_build_object('client_secret_hash',
                                       encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
-   WHERE jsonb_typeof(data->'client_secret') = 'string';
+   WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';
 `
   }
 ];

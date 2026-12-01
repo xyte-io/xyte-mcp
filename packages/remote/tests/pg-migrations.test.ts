@@ -179,7 +179,10 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
       client_secret_expires_at: 0
     };
     const publicClient = { client_id: 'public', redirect_uris: ['https://client.test/cb'] };
-    for (const data of [confidential, publicClient]) {
+    // Rows no build writes; the readers treat both as public, so the migration leaves them alone.
+    const emptySecret = { client_id: 'public-empty', redirect_uris: ['https://client.test/cb'], client_secret: '' };
+    const nullSecret = { client_id: 'public-null', redirect_uris: ['https://client.test/cb'], client_secret: null };
+    for (const data of [confidential, publicClient, emptySecret, nullSecret]) {
       await pool.query('INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)', [
         data.client_id,
         JSON.stringify(data)
@@ -190,18 +193,33 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
         (row) => row.data
       );
 
+    const untouchedRows = async () =>
+      (
+        await pool.query<{ data: string }>(
+          "SELECT data::text AS data FROM oauth_clients WHERE client_id IN ('public-empty', 'public-null') ORDER BY client_id"
+        )
+      ).rows.map((row) => row.data);
+    const untouchedBefore = await untouchedRows();
+
     captureLog();
     await migrateOAuthSchema(pool);
 
     const withoutSecret: Partial<typeof confidential> = { ...confidential };
     delete withoutSecret.client_secret;
-    const migrated = [{ ...withoutSecret, client_secret_hash: hashToken('plain-secret-é') }, publicClient];
+    const migrated = [
+      { ...withoutSecret, client_secret_hash: hashToken('plain-secret-é') },
+      publicClient,
+      emptySecret,
+      nullSecret
+    ];
     expect(await rows()).toEqual(migrated);
+    expect(await untouchedRows()).toEqual(untouchedBefore);
     expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
 
     await migrateOAuthSchema(pool);
     await pool.query(MIGRATIONS[4]!.sql);
     expect(await rows()).toEqual(migrated);
+    expect(await untouchedRows()).toEqual(untouchedBefore);
   });
 
   it('runs nothing again on a second boot', async () => {

@@ -884,6 +884,44 @@ describe('oauth over http, in order', () => {
     ]);
   });
 
+  it('answers a repeated callback from the browser that finished the sign-in with a neutral page', async () => {
+    // Rows are readable only on the Postgres store: counted from this sign-in on.
+    const since = (await admin?.query<{ now: string }>('SELECT now()::text AS now'))?.rows[0]?.now;
+    const { hubUrl, cookie } = await approve();
+    const url = `${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`;
+    const signIns = events('sign_in').length;
+    const first = await fetch(url, { redirect: 'manual', headers: { Cookie: cookie } });
+    expect(first.status).toBe(302);
+    expect(first.headers.get('location')).toContain('code=xmcp_ac_');
+    const hubCalls = hub.requests.length;
+    await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 1));
+    const rowCounts = async () =>
+      (
+        await admin?.query<{ grants: string; codes: string }>(
+          `SELECT (SELECT count(*) FROM ${PG_SCHEMA}.oauth_grants WHERE created_at >= $1) AS grants,
+                  (SELECT count(*) FROM ${PG_SCHEMA}.oauth_tokens WHERE kind = 'code' AND created_at >= $1) AS codes`,
+          [since]
+        )
+      )?.rows[0];
+    const oneSignIn = PG_URL ? { grants: '1', codes: '1' } : undefined;
+    expect(await rowCounts()).toEqual(oneSignIn);
+
+    const flowCookie = cookieOf(first);
+    const repeat = await fetch(url, { redirect: 'manual', headers: { Cookie: flowCookie } });
+    expect(repeat.status).toBe(200);
+    expect(await repeat.text()).toContain('This sign-in is already complete. You can close this tab.');
+    expect(repeat.headers.get('location')).toBeNull();
+    const flowCookieName = flowCookie.split('=')[0]!;
+    expect(repeat.headers.getSetCookie().filter((set) => set.startsWith(`${flowCookieName}=`))).toEqual([]);
+    expect(hub.requests.length).toBe(hubCalls);
+    expect(await rowCounts()).toEqual(oneSignIn);
+    await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 2));
+    expect(events('sign_in').at(-1)).toEqual({ event: 'sign_in', outcome: 'already_complete', step: 'callback' });
+    // Its stderr may trail the response: give a stray event the time to show up.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(events('sign_in')).toHaveLength(signIns + 2);
+  });
+
   it.skipIf(!PG_URL)('deletes expired tokens, pending sign-ins and old unused clients at boot, logging the counts', async () => {
     const grant = await admin!.query<{ id: string }>(
       `SELECT id FROM ${PG_SCHEMA}.oauth_grants WHERE revoked_at IS NULL LIMIT 1`

@@ -188,7 +188,9 @@ function fakeRes(ip = '198.51.100.1') {
     html: '',
     location: '',
     headers: {} as Record<string, string>,
-    cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>
+    cookies: {} as Record<string, { value: string; options: Record<string, unknown> }>,
+    /** Every Set-Cookie name in order: `cookies` keeps only the last one per name. */
+    setCookieNames: [] as string[]
   };
   const res = {
     req: fakeReq({ ip }),
@@ -198,7 +200,7 @@ function fakeRes(ip = '198.51.100.1') {
     send: (body: string) => ((out.html = body), res),
     setHeader: (name: string, value: string) => ((out.headers[name] = value), res),
     cookie: (name: string, value: string, options: Record<string, unknown>) => (
-      (out.cookies[name] = { value, options }), res
+      out.setCookieNames.push(name), (out.cookies[name] = { value, options }), res
     ),
     redirect: (code: number, url: string) => {
       out.status = code;
@@ -397,6 +399,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       expect(out.status).toBe(400);
       expect(out.html).toContain('Authorization expired or invalid');
       expect(out.location).toBe('');
+      // Left to /authorize housekeeping and maxAge: landing after the callback's
+      // 302, a clear here would undo its done cookie.
+      expect(out.setCookieNames).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -444,7 +449,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       Object.assign(new Error('connect ECONNREFUSED db.internal:5432'), { code: 'ECONNREFUSED' })
     );
     const { out, res } = fakeRes();
-    (res as unknown as { req: Request }).req = fakeReq({ cookie: '__Host-xmcp_gone=v' });
+    (res as unknown as { req: Request }).req = fakeReq({ cookie: '__Host-xmcp_gone=v; __Host-xmcp_finished=done' });
 
     const stderr = await captureStderr(() =>
       provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res)
@@ -452,6 +457,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(out.status).toBe(200);
     expect(out.html).toContain('name="pending"');
     expect(out.cookies['__Host-xmcp_gone']).toBeUndefined();
+    expect(out.setCookieNames.filter((set) => set === '__Host-xmcp_finished')).toEqual([]);
     expect(stderr).toContain('ECONNREFUSED');
     expect(stderr).not.toContain('db.internal');
     expect(eventsIn(stderr)).toEqual([]);
@@ -644,6 +650,213 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect((await callback(provider, { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
   });
 
+  it('a successful callback sets the flow cookie once, to done, for the same 10 minutes', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+
+    const out = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    expect(out.status).toBe(302);
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]).toEqual({
+      value: 'done',
+      options: { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 10 * 60 * 1000 }
+    });
+  });
+
+  // A reload, the back button or a client that opens the callback twice.
+  it('a repeat of a finished callback from its browser gets a neutral page: no code, grant or hub call; an already_complete event', async () => {
+    const { provider, store, hub } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    const first = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    expect(first.location).toContain('code=xmcp_ac_');
+    const rows = store as unknown as { tokens: Map<string, unknown>; grants: Map<string, unknown> };
+    const before = { tokens: rows.tokens.size, grants: rows.grants.size, hubCalls: hub.calls.length };
+
+    let repeat!: Awaited<ReturnType<typeof callback>>;
+    const stderr = await captureStderr(async () => {
+      repeat = await callback(provider, { state: pending, code: 'hub-code' }, `${name}=${first.cookies[name]!.value}`);
+    });
+    expect(repeat.status).toBe(200);
+    expect(repeat.location).toBe('');
+    expect(repeat.html).toContain('This sign-in is already complete. You can close this tab.');
+    expect(repeat.html).not.toContain('Cannot continue');
+    expect(repeat.headers['X-Frame-Options']).toBe('DENY');
+    expect(repeat.setCookieNames).toEqual([]);
+    expect({ tokens: rows.tokens.size, grants: rows.grants.size, hubCalls: hub.calls.length }).toEqual(before);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'callback' }]);
+  });
+
+  it('an Approve re-posted after a successful callback gets the neutral page and keeps the done cookie', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const approved = await submitApprove(provider, consent);
+    const name = approved.cookie.split('=')[0]!;
+    const finished = await callback(provider, { state: consent.pending, code: 'hub-code' }, approved.cookie);
+    expect(finished.cookies[name]?.value).toBe('done');
+
+    let again!: Awaited<ReturnType<typeof submitApprove>>;
+    const stderr = await captureStderr(async () => {
+      again = await submitApprove(provider, { ...consent, cookie: `${name}=done` });
+    });
+    expect(again.out.status).toBe(200);
+    expect(again.out.html).toContain('This sign-in is already complete. You can close this tab.');
+    expect(again.out.location).toBe('');
+    expect(again.out.setCookieNames.filter((set) => set === name)).toEqual([]);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'consent' }]);
+  });
+
+  it('a Deny posted with a done cookie gets the neutral page and leaves the pending sign-in untouched', async () => {
+    const { provider, store } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const name = consent.cookie.split('=')[0]!;
+    const { out, res } = fakeRes();
+
+    const stderr = await captureStderr(() =>
+      provider.consent(
+        fakeReq({ body: { pending: consent.pending, csrf: consent.csrf, decision: 'deny' }, cookie: `${name}=done` }),
+        res
+      )
+    );
+    expect(out.status).toBe(200);
+    expect(out.html).toContain('This sign-in is already complete. You can close this tab.');
+    expect(out.location).toBe('');
+    expect(out.setCookieNames).toEqual([]);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'consent' }]);
+    expect(await store.getPendingSignIn(consent.pending, Math.floor(Date.now() / 1000))).toBeDefined();
+    expect((await submitApprove(provider, consent)).out.status).toBe(302);
+  });
+
+  // The answer to a done cookie never depends on whether its state exists or is live.
+  it('a done cookie for a state that never existed gets the neutral page, on callback and consent', async () => {
+    const { provider } = makeProvider();
+    const done = '__Host-xmcp_no-such-state=done';
+
+    let viaCallback!: Awaited<ReturnType<typeof callback>>;
+    let viaConsent!: Awaited<ReturnType<typeof submitApprove>>;
+    const stderr = await captureStderr(async () => {
+      viaCallback = await callback(provider, { state: 'no-such-state', code: 'c' }, done);
+      viaConsent = await submitApprove(provider, { pending: 'no-such-state', csrf: 'x', cookie: done });
+    });
+    for (const out of [viaCallback, viaConsent.out]) {
+      expect(out.status).toBe(200);
+      expect(out.html).toContain('This sign-in is already complete. You can close this tab.');
+      expect(out.location).toBe('');
+      expect(out.setCookieNames).toEqual([]);
+    }
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'already_complete', step: 'callback' },
+      { event: 'sign_in', outcome: 'already_complete', step: 'consent' }
+    ]);
+  });
+
+  it('a done cookie on a live sign-in gets the neutral page and leaves the sign-in for its own browser', async () => {
+    const { provider, store, hub } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const name = consent.cookie.split('=')[0]!;
+    const done = `${name}=done`;
+
+    let viaConsent!: Awaited<ReturnType<typeof submitApprove>>;
+    let viaCallback!: Awaited<ReturnType<typeof callback>>;
+    const stderr = await captureStderr(async () => {
+      viaConsent = await submitApprove(provider, { ...consent, cookie: done });
+      const approved = await submitApprove(provider, consent);
+      expect(approved.out.status).toBe(302);
+      viaCallback = await callback(provider, { state: consent.pending, code: 'c' }, done);
+    });
+    for (const out of [viaConsent.out, viaCallback]) {
+      expect(out.status).toBe(200);
+      expect(out.html).toContain('This sign-in is already complete. You can close this tab.');
+      expect(out.location).toBe('');
+      expect(out.setCookieNames).toEqual([]);
+    }
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'sign_in', outcome: 'already_complete', step: 'consent' },
+      { event: 'sign_in', outcome: 'already_complete', step: 'callback' }
+    ]);
+    expect(hub.calls).toHaveLength(0);
+    expect(await store.getPendingSignIn(consent.pending, Math.floor(Date.now() / 1000))).toBeDefined();
+    const real = await callback(provider, { state: consent.pending, code: 'hub-code' }, consent.cookie);
+    expect(new URL(real.location).searchParams.get('code')).toMatch(/^xmcp_ac_/);
+  });
+
+  it('a forged cookie other than done on a live sign-in ends on the expired page and sets no cookie', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const name = consent.cookie.split('=')[0]!;
+    const forged = `${name}=attacker-value`;
+
+    const viaConsent = await submitApprove(provider, { ...consent, cookie: forged });
+    expect((await submitApprove(provider, consent)).out.status).toBe(302);
+    const viaCallback = await callback(provider, { state: consent.pending, code: 'c' }, forged);
+    for (const out of [viaConsent.out, viaCallback]) {
+      expect(out.status).toBe(400);
+      expect(out.html).toContain('Authorization expired or invalid');
+      expect(out.setCookieNames.filter((set) => set === name)).toEqual([]);
+    }
+  });
+
+  it('a callback for an unknown state without a cookie, or with a cookie other than done, ends on the expired page', async () => {
+    const { provider } = makeProvider();
+
+    const cookieless = await callback(provider, { state: 'no-such-state', code: 'c' });
+    expect(cookieless.status).toBe(400);
+    expect(cookieless.html).toContain('Authorization expired or invalid');
+    expect(cookieless.setCookieNames).toEqual([]);
+
+    const other = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=donex');
+    expect(other.status).toBe(400);
+    expect(other.html).toContain('Authorization expired or invalid');
+    expect(other.setCookieNames).toEqual([]);
+  });
+
+  it('a repeat of a callback whose hub exchange failed ends on the expired page', async () => {
+    const { provider, hub } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    hub.onCode = () => json(502, {});
+
+    let first!: Awaited<ReturnType<typeof callback>>;
+    await captureStderr(async () => {
+      first = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    });
+    expect(first.location).toContain('error=server_error');
+    expect(first.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(first.cookies[name]).toMatchObject({ value: '', options: { maxAge: 0 } });
+
+    // The browser dropped the cleared cookie, so the repeat comes without one.
+    const repeat = await callback(provider, { state: pending, code: 'hub-code' });
+    expect(repeat.status).toBe(400);
+    expect(repeat.html).toContain('Authorization expired or invalid');
+  });
+
+  it('a later /authorize in the same browser keeps a done cookie and still expires a dead flow cookie', async () => {
+    const { provider } = makeProvider();
+    const client = await registeredClient(provider);
+    const { pending, cookie } = await approve(provider, client);
+    const name = cookie.split('=')[0]!;
+    const finished = await callback(provider, { state: pending, code: 'hub-code' }, cookie);
+    const done = `${name}=${finished.cookies[name]!.value}`;
+
+    const { out, res } = fakeRes();
+    (res as unknown as { req: Request }).req = fakeReq({ cookie: `${done}; __Host-xmcp_gone=v` });
+    await provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res);
+    expect(out.status).toBe(200);
+    expect(out.cookies[name]).toBeUndefined();
+    expect(out.cookies['__Host-xmcp_gone']?.options.maxAge).toBe(0);
+
+    // ...so a reload of the first tab still gets the neutral page.
+    expect((await callback(provider, { state: pending, code: 'hub-code' }, done)).status).toBe(200);
+  });
+
   it('refuses a callback for a consent that was never approved, even with its cookie', async () => {
     const { provider, hub } = makeProvider();
     const client = await registeredClient(provider);
@@ -653,6 +866,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(out.status).toBe(400);
     expect(out.location).toBe('');
     expect(hub.calls).toHaveLength(0);
+    const name = cookie.split('=')[0]!;
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]?.options.maxAge).toBe(0);
   });
 
   it.each([
@@ -724,6 +940,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       );
       expect(url.searchParams.get('state')).toBe('st4te');
       expect(url.searchParams.get('code')).toBeNull();
+      const name = cookie.split('=')[0]!;
+      expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+      expect(out.cookies[name]).toMatchObject({ value: '', options: { maxAge: 0 } });
     });
     expect(stderr).toContain('hub sign-in failed: hub code exchange failed: 403 application_paused');
   });
@@ -771,6 +990,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(url.searchParams.get('error_description')).toBe('org_not_approved: Ask your administrator');
     expect(url.searchParams.get('state')).toBe('st4te');
     expect(url.searchParams.get('code')).toBeNull();
+    const name = cookie.split('=')[0]!;
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]?.options.maxAge).toBe(0);
     // The error ended the login: a later code on the same state mints nothing.
     expect((await callback(provider, { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
     expect(hub.calls).toHaveLength(0);
@@ -789,6 +1011,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(url.searchParams.get('error')).toBe('server_error');
     expect(url.searchParams.get('state')).toBe('st4te');
     expect(hub.calls).toHaveLength(0);
+    const name = cookie.split('=')[0]!;
+    expect(out.setCookieNames.filter((set) => set === name)).toHaveLength(1);
+    expect(out.cookies[name]).toMatchObject({ value: '', options: { maxAge: 0 } });
   });
 
   it('refuses an unknown or an expired state, asking hub nothing', async () => {
@@ -797,7 +1022,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
 
     const unknown = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=v');
     expect(unknown.status).toBe(400);
-    expect(unknown.cookies['__Host-xmcp_no-such-state']?.options.maxAge).toBe(0);
+    expect(unknown.setCookieNames).toEqual([]);
 
     const { pending, cookie } = await approve(provider, client);
     vi.useFakeTimers({ now: Date.now() + 11 * 60 * 1000 });
@@ -1074,6 +1299,9 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     );
     expect(outs.map((out) => out.status).sort()).toEqual([302, 400]);
     expect(outs.filter((out) => out.location.includes('code=xmcp_ac_'))).toHaveLength(1);
+    // The browser applies the last response: the loser must not undo the winner's done cookie.
+    const name = cookie.split('=')[0]!;
+    expect(outs.find((out) => out.status === 400)!.setCookieNames.filter((set) => set === name)).toEqual([]);
     expect((await callback(instances[1], { state: pending, code: 'hub-code' }, cookie)).status).toBe(400);
     expect(hub.calls.filter((call) => call.form.get('grant_type') === 'authorization_code')).toHaveLength(1);
   });
@@ -1105,7 +1333,8 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     const { out } = await submitApprove(instances[1], consent);
     expect(out.status).toBe(400);
     expect(out.html).toContain('Authorization expired or invalid');
-    expect(out.cookies[consent.cookie.split('=')[0]!]?.options.maxAge).toBe(0);
+    // The browser applies the last response: the loser must not undo the winner's done cookie.
+    expect(out.setCookieNames.filter((set) => set === consent.cookie.split('=')[0])).toEqual([]);
     expect(out.location).toBe('');
     expect(hub.calls).toHaveLength(0);
   });
@@ -1127,7 +1356,7 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     );
     expect(out.status).toBe(400);
     expect(out.html).toContain('Authorization expired or invalid');
-    expect(out.cookies[consent.cookie.split('=')[0]!]?.options.maxAge).toBe(0);
+    expect(out.setCookieNames.filter((set) => set === consent.cookie.split('=')[0])).toEqual([]);
     expect(out.location).toBe('');
   });
 
@@ -1144,7 +1373,7 @@ describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', 
     const out = await callback(instances[1], { state: pending, code: 'hub-code' }, cookie);
     expect(out.status).toBe(400);
     expect(out.html).toContain('Authorization expired or invalid');
-    expect(out.cookies[cookie.split('=')[0]!]?.options.maxAge).toBe(0);
+    expect(out.setCookieNames).toEqual([]);
     expect(out.location).toBe('');
     expect(hub.calls).toHaveLength(0);
   });

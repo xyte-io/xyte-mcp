@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { ipKeyGenerator } from 'express-rate-limit';
 import {
   InvalidClientError,
   InvalidGrantError,
@@ -33,6 +34,7 @@ import {
   hashToken,
   type OAuthStore,
   type PendingSignIn,
+  type PendingSignInCreation,
   type StoredOAuthClient,
   type TokenRecord
 } from './store.js';
@@ -62,9 +64,17 @@ const HUB_REFRESH_SKEW_SECONDS = 60;
 const HUB_SAVE_ATTEMPTS = 3;
 
 const PENDING_TTL_SECONDS = 10 * 60;
-// ponytail: a fixed ceiling on parked logins (DCR is open, so /authorize is
-// reachable from any number of IPs); per-client caps if this is ever hit.
+// DCR is open, so /authorize is reachable from any number of IPs: a fixed
+// ceiling on parked logins. Under pressure a per-IP cap keeps a few sources
+// from filling it for everyone (a per-client cap would not help: client ids are
+// free to mint). It applies only above 1,000 live sign-ins: normal traffic
+// never gets there, so a shared NAT, reloads or a cross-site page firing GETs
+// at /authorize lock nobody out in normal operation. Under pressure one IP
+// holds at most about 1,000 of the 10,000 (~10%: what it parked below the
+// threshold), and filling the other 9,000 takes ~450 IP keys at 20 each.
 const MAX_PENDING = 10_000;
+const MAX_PENDING_PER_IP = 20;
+const MAX_PENDING_BEFORE_PER_IP_LIMIT = 1_000;
 /** Clients send a short random value; this bounds what an unauthenticated /authorize parks for 10 minutes. */
 const MAX_STATE_LENGTH = 1024;
 const COOKIE_PREFIX = '__Host-xmcp_';
@@ -192,19 +202,53 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       approved: false,
       // RFC 7636 4.1 (and hub) require 43-128 chars: 32 bytes is 43 in base64url.
       hubVerifier: randomBytes(32).toString('base64url'),
-      expiresAt: now + PENDING_TTL_SECONDS
+      expiresAt: now + PENDING_TTL_SECONDS,
+      // Hashed: the store never holds the IP itself. Behind the router req.ip
+      // is always set; without it the requests share the key of ''.
+      requesterIpKey: hashToken(ipKeyGenerator(res.req.ip ?? ''))
     };
     // The SDK turns a throw here into a server_error redirect without a log
     // line, so on-call would not see the sign-ins failing.
-    let created: boolean;
+    let created: PendingSignInCreation;
     try {
-      created = await this.store.createPendingSignIn(pendingId, entry, MAX_PENDING, now);
+      created = await this.store.createPendingSignIn(
+        pendingId,
+        entry,
+        {
+          max: MAX_PENDING,
+          maxPerIp: MAX_PENDING_PER_IP,
+          perIpLimitStartsAt: MAX_PENDING_BEFORE_PER_IP_LIMIT
+        },
+        now
+      );
     } catch (error) {
       logError(`authorize: saving the pending sign-in failed (${errorCodeOf(error)})`);
       logEvent('sign_in', { outcome: 'failed', reason: 'store', client: client.client_id });
       throw error;
     }
-    if (!created) {
+    // Never the IP or its key: the events name the client only.
+    if (created.outcome === 'ip_full') {
+      logEvent('sign_in', {
+        outcome: 'failed',
+        reason: 'ip_limit',
+        client: client.client_id,
+        live_sign_ins: created.live
+      });
+      // A slot frees within the 10-minute life of a pending sign-in.
+      res.setHeader('Retry-After', String(PENDING_TTL_SECONDS));
+      res
+        .status(429)
+        .type('html')
+        .send(errorPage('Too many sign-ins in progress from your network. Try again in a few minutes.'));
+      return;
+    }
+    if (created.outcome === 'full') {
+      logEvent('sign_in', {
+        outcome: 'failed',
+        reason: 'pool_full',
+        client: client.client_id,
+        live_sign_ins: created.live
+      });
       res.status(503).type('html').send(errorPage('Too many sign-ins in progress. Try again shortly.'));
       return;
     }

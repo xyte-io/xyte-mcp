@@ -17,7 +17,8 @@ const BASELINE = { version: 1, name: 'baseline', breaks_rollback: false };
 const ENCRYPT = { version: 2, name: 'encrypt_hub_tokens', breaks_rollback: true };
 const PENDING = { version: 3, name: 'pending_sign_ins', breaks_rollback: false };
 const RATE_LIMITS = { version: 4, name: 'rate_limit_counters', breaks_rollback: false };
-const HASH_SECRETS = { version: 5, name: 'hash_client_secrets', breaks_rollback: false };
+const REQUESTER_IP = { version: 5, name: 'pending_sign_ins_requester_ip', breaks_rollback: false };
+const HASH_SECRETS = { version: 6, name: 'hash_client_secrets', breaks_rollback: false };
 /** A build that only knew the baseline. */
 const V1 = [MIGRATIONS[0]!];
 
@@ -81,12 +82,13 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
       'oauth_schema_migrations',
       'oauth_tokens'
     ]);
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
     expect(logText()).toContain('OAuth store schema migrated to version 1 (baseline)');
     expect(logText()).toContain('OAuth store schema migrated to version 2 (encrypt_hub_tokens)');
     expect(logText()).toContain('OAuth store schema migrated to version 3 (pending_sign_ins)');
     expect(logText()).toContain('OAuth store schema migrated to version 4 (rate_limit_counters)');
-    expect(logText()).toContain('OAuth store schema migrated to version 5 (hash_client_secrets)');
+    expect(logText()).toContain('OAuth store schema migrated to version 5 (pending_sign_ins_requester_ip)');
+    expect(logText()).toContain('OAuth store schema migrated to version 6 (hash_client_secrets)');
     // Unlogged: the counters are hot, short-lived writes that need no WAL or crash safety.
     const persistence = await admin.query<{ relpersistence: string }>(
       `SELECT c.relpersistence FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -108,7 +110,7 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
     const logText = captureLog();
     await migrateOAuthSchema(pool);
 
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
     expect(logText()).toContain('adopted the existing schema as version 1 (baseline)');
     expect((await pool.query('SELECT client_id FROM oauth_clients')).rows).toEqual([
       { client_id: 'c1' }
@@ -135,7 +137,7 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
     captureLog();
     await migrateOAuthSchema(pool);
 
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
     const grants = await pool.query(
       `SELECT revoked_at IS NOT NULL AS revoked, revoked_at < '2021-01-01' AS revoked_earlier,
               hub_access_token, hub_refresh_token, hub_refresh_token_hash
@@ -154,24 +156,48 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
   });
 
   // Older releases keep serving during the rollout, and may be rolled back to:
-  // the v4 build (the one a rollback lands on) and the older ones must still boot against version 5.
-  it.each([2, 3, 4])('lets a build that only knows versions 1 to %i boot against version 5', async (known) => {
+  // the v5 build (the one a rollback lands on) and the older builds must still boot against version 6.
+  it.each([2, 3, 4, 5])('lets a build that only knows versions 1 to %i boot against version 6', async (known) => {
     const pool = poolForSchema();
     await migrateOAuthSchema(pool);
 
     const logText = captureLog();
     await expect(migrateOAuthSchema(pool, MIGRATIONS.slice(0, known))).resolves.toBeUndefined();
 
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
     expect(logText()).toContain(
-      `OAuth store schema is at version 5, newer than this build's ${known}; those versions are rollback-safe, continuing`
+      `OAuth store schema is at version 6, newer than this build's ${known}; those versions are rollback-safe, continuing`
     );
   });
 
-  // Plain secrets are gone after it; a row without a secret (a public client) is left alone.
-  it('version 5 replaces every plain client secret with its SHA-256, once', async () => {
+  // A version 4 build keeps inserting pending sign-ins without the column.
+  it('version 5 adds a nullable requester_ip_key to pending sign-ins, keeping their rows', async () => {
     const pool = poolForSchema();
     await migrateOAuthSchema(pool, MIGRATIONS.slice(0, 4));
+    const insertAsVersion4 = (id: string) =>
+      pool.query(
+        `INSERT INTO oauth_pending_sign_ins
+           (id_hash, client_id, redirect_uri, code_challenge, csrf_hash, browser_key_hash, hub_pkce_verifier, expires_at)
+         VALUES ($1, 'c1', 'https://a/cb', 'ch', 'csrf', 'bk', 'v', now() + interval '10 minutes')`,
+        [id]
+      );
+    await insertAsVersion4('before');
+
+    await migrateOAuthSchema(pool);
+    await insertAsVersion4('after');
+
+    expect(
+      (await pool.query('SELECT id_hash, requester_ip_key FROM oauth_pending_sign_ins ORDER BY id_hash')).rows
+    ).toEqual([
+      { id_hash: 'after', requester_ip_key: null },
+      { id_hash: 'before', requester_ip_key: null }
+    ]);
+  });
+
+  // Plain secrets are gone after it; a row without a secret (a public client) is left alone.
+  it('version 6 replaces every plain client secret with its SHA-256, once', async () => {
+    const pool = poolForSchema();
+    await migrateOAuthSchema(pool, MIGRATIONS.slice(0, 5));
     const confidential = {
       client_id: 'confidential',
       redirect_uris: ['https://client.test/cb'],
@@ -224,10 +250,10 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
     ];
     expect(await rows()).toEqual(migrated);
     expect(await untouchedRows()).toEqual(untouchedBefore);
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
 
     await migrateOAuthSchema(pool);
-    await pool.query(MIGRATIONS[4]!.sql);
+    await pool.query(MIGRATIONS[5]!.sql);
     expect(await rows()).toEqual(migrated);
     expect(await untouchedRows()).toEqual(untouchedBefore);
   });
@@ -247,7 +273,7 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
   it('lets two boots migrate an empty database at once without racing', async () => {
     await Promise.all([migrateOAuthSchema(poolForSchema()), migrateOAuthSchema(poolForSchema())]);
 
-    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, HASH_SECRETS]);
+    expect(await appliedVersions()).toEqual([BASELINE, ENCRYPT, PENDING, RATE_LIMITS, REQUESTER_IP, HASH_SECRETS]);
   });
 
   it('records whether a migration breaks rollback', async () => {

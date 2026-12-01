@@ -653,6 +653,19 @@ describe('oauth over http, in order', () => {
     expect(stderr.join('')).toContain('no DATABASE_URL');
   });
 
+  // The per-IP cap applies only above 1,000 live sign-ins, so reloads or a shared NAT
+  // never lock anyone out in normal operation. Which X-Forwarded-For hop is the key is
+  // pinned by rate-limit.test.ts.
+  it('serves the consent page to more than 20 sign-ins in progress from one IP below the threshold', async () => {
+    const before = events('sign_in').length;
+    for (let i = 0; i < 25; i += 1) {
+      const page = await fetch(authorizeUrl(), { redirect: 'manual', headers: { 'X-Forwarded-For': '203.0.113.10' } });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain('name="pending"');
+    }
+    expect(events('sign_in').slice(before)).toEqual([]);
+  });
+
   // claude.ai and ChatGPT register from shared egress IPs; the SDK default is 20/h per IP.
   it('lets one IP register more clients than the SDK default allows', async () => {
     for (let i = 0; i < 25; i += 1) {
@@ -751,9 +764,9 @@ describe('oauth over http, in order', () => {
   });
 
   // A row an older build wrote during the release window holds the plain secret; reads
-  // hash it. Then back to schema version 4 with the row still plain: the next boot runs
-  // migration 5 on it, and the client keeps its secret.
-  it.skipIf(!PG_URL)('authenticates a client stored with a plain secret, before and after migration 5 hashes it', async () => {
+  // hash it. Then back to schema version 5 with the row still plain: the next boot runs
+  // migration 6 on it, and the client keeps its secret.
+  it.skipIf(!PG_URL)('authenticates a client stored with a plain secret, before and after migration 6 hashes it', async () => {
     const legacy = {
       client_id: 'legacy-client',
       client_id_issued_at: 1,
@@ -788,7 +801,7 @@ describe('oauth over http, in order', () => {
     );
     expect(beforeMigration.rows[0]!.data).toEqual(legacy);
 
-    await admin!.query(`DELETE FROM ${PG_SCHEMA}.oauth_schema_migrations WHERE version = 5`);
+    await admin!.query(`DELETE FROM ${PG_SCHEMA}.oauth_schema_migrations WHERE version = 6`);
     const exited = new Promise((resolve) => child!.once('exit', resolve));
     child!.kill('SIGTERM');
     await exited;

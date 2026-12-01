@@ -602,7 +602,7 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   any other. It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
   it, an in-memory store logs a loud warning and every restart logs users out. A registered
   client's secret is stored as its SHA-256 hash, like our tokens (except rows an older build
-  wrote; see "Schema version 5" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)):
+  wrote; see "Schema version 6" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)):
   the registration answer is
   the only place it appears, and `/token` and `/revoke` compare hashes. At boot and
   then hourly the server deletes sign-ins in progress past their 10 minutes, expired tokens,
@@ -641,8 +641,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   release once a breaking migration has run. During a deploy the old dynos still serve
   against the new schema while the release phase and the new boot run, even with preboot off,
   so a breaking migration may only drop or rewrite what the previous release already stopped
-  reading (schema versions 2 and 5 are deliberate pre-launch exceptions: see
-  the upgrade note under [Deploy it](#deploy-it) and "Schema version 5" in
+  reading (schema versions 2 and 6 are deliberate pre-launch exceptions: see
+  the upgrade note under [Deploy it](#deploy-it) and "Schema version 6" in
   [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)). A database created before versioning is adopted as
   version 1 with its data; a pre-release database needs the one-time drop under
   [Deploy it](#deploy-it).
@@ -674,7 +674,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
 - **Rate limits.** Per IP (behind Heroku's router, `trust proxy` 1): `/register` 1000/hour,
   `/token` 2000 and `/revoke` 500 per 15 minutes, `/authorize` the SDK's 100 per 15 minutes.
   The first three are raised from the SDK defaults because claude.ai and ChatGPT call them
-  from shared backend IPs. `/mcp` allows 60 calls a minute per connection (OAuth grant) and
+  from shared backend IPs. Once 1,000 sign-ins are in progress across all instances,
+  `/authorize` also refuses a 21st one in progress from one IP (an IPv6 /56) with 429. `/mcp` allows 60 calls a minute per connection (OAuth grant) and
   300 a minute per IP for requests without a valid token; over that it answers 429 with
   `Retry-After` and draft-8 `RateLimit` / `RateLimit-Policy` headers (sent on every `/mcp`
   answer), so a flooded IP sees 429 instead of 401 for up to a minute. The per-connection

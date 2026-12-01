@@ -209,7 +209,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     const flowCookies = cookieNames(res.req);
     if (flowCookies.length) {
       // Housekeeping only: on a failed lookup the old cookies wait for the next
-      // /authorize.
+      // /authorize. Done cookies live out their 10 minutes, so the Cookie header
+      // grows with the sign-ins finished in that window, bounded by the sign-in
+      // rate and the per-IP limit.
       const live = await this.store
         .livePendingSignInIds(
           flowCookies.map((name) => name.slice(COOKIE_PREFIX.length)),
@@ -247,16 +249,18 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     const form = (req.body ?? {}) as Record<string, unknown>;
     const pendingId = typeof form.pending === 'string' ? form.pending : '';
     const cookie = readCookie(req, COOKIE_PREFIX + pendingId);
-    // A re-posted Approve after a finished sign-in; the done cookie stays.
+    // A re-posted Approve or Deny after a finished sign-in; the done cookie stays.
     if (cookie === SIGN_IN_DONE) {
-      endOnAlreadyCompletePage(res);
+      endOnAlreadyCompletePage(res, 'consent');
       return;
     }
     const entry = await this.store.getPendingSignIn(pendingId, nowSeconds());
     // A mismatch leaves the entry alone: the pending id travels in URLs, so
     // dropping it here would let anyone who saw one cancel that login.
     if (!entry) {
-      if (cookie !== undefined) clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
+      // Never cleared on a missing row, as in callback(): a stale 400 landing after
+      // the callback's 302 would undo its done cookie, as the browser applies the
+      // last response. Dead cookies go to /authorize housekeeping or maxAge.
       endOnExpiredPage(res, 'expired');
       return;
     }
@@ -316,7 +320,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // The answer depends only on the client's own cookie, never on whether the
     // state exists or is still live, and changes no row.
     if (cookie === SIGN_IN_DONE) {
-      endOnAlreadyCompletePage(res);
+      endOnAlreadyCompletePage(res, 'callback');
       return;
     }
     const entry = await this.store.getPendingSignIn(pendingId, nowSeconds());
@@ -970,8 +974,8 @@ function endOnExpiredPage(res: Response, reason: string, clientId?: string): voi
 }
 
 /** A repeat from the browser whose sign-in finished (or a self-set done cookie): not a failure. */
-function endOnAlreadyCompletePage(res: Response): void {
-  logEvent('sign_in', { outcome: 'already_complete' });
+function endOnAlreadyCompletePage(res: Response, step: 'callback' | 'consent'): void {
+  logEvent('sign_in', { outcome: 'already_complete', step });
   frameDeny(res)
     .status(200)
     .type('html')

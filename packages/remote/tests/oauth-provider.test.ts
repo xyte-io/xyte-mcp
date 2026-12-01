@@ -393,6 +393,9 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       expect(out.status).toBe(400);
       expect(out.html).toContain('Authorization expired or invalid');
       expect(out.location).toBe('');
+      // Left to /authorize housekeeping and maxAge: landing after the callback's
+      // 302, a clear here would undo its done cookie.
+      expect(out.setCookieNames).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -440,7 +443,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       Object.assign(new Error('connect ECONNREFUSED db.internal:5432'), { code: 'ECONNREFUSED' })
     );
     const { out, res } = fakeRes();
-    (res as unknown as { req: Request }).req = fakeReq({ cookie: '__Host-xmcp_gone=v' });
+    (res as unknown as { req: Request }).req = fakeReq({ cookie: '__Host-xmcp_gone=v; __Host-xmcp_finished=done' });
 
     const stderr = await captureStderr(() =>
       provider.authorize(client, { codeChallenge: 'c', redirectUri: REDIRECT }, res)
@@ -448,6 +451,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(out.status).toBe(200);
     expect(out.html).toContain('name="pending"');
     expect(out.cookies['__Host-xmcp_gone']).toBeUndefined();
+    expect(out.setCookieNames.filter((set) => set === '__Host-xmcp_finished')).toEqual([]);
     expect(stderr).toContain('ECONNREFUSED');
     expect(stderr).not.toContain('db.internal');
     expect(eventsIn(stderr)).toEqual([]);
@@ -677,7 +681,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(repeat.headers['X-Frame-Options']).toBe('DENY');
     expect(repeat.setCookieNames).toEqual([]);
     expect({ tokens: rows.tokens.size, grants: rows.grants.size, hubCalls: hub.calls.length }).toEqual(before);
-    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete' }]);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'callback' }]);
   });
 
   it('an Approve re-posted after a successful callback gets the neutral page and keeps the done cookie', async () => {
@@ -697,7 +701,29 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(again.out.html).toContain('This sign-in is already complete. You can close this tab.');
     expect(again.out.location).toBe('');
     expect(again.out.setCookieNames.filter((set) => set === name)).toEqual([]);
-    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete' }]);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'consent' }]);
+  });
+
+  it('a Deny posted with a done cookie gets the neutral page and leaves the pending sign-in untouched', async () => {
+    const { provider, store } = makeProvider();
+    const client = await registeredClient(provider);
+    const consent = await openConsent(provider, client);
+    const name = consent.cookie.split('=')[0]!;
+    const { out, res } = fakeRes();
+
+    const stderr = await captureStderr(() =>
+      provider.consent(
+        fakeReq({ body: { pending: consent.pending, csrf: consent.csrf, decision: 'deny' }, cookie: `${name}=done` }),
+        res
+      )
+    );
+    expect(out.status).toBe(200);
+    expect(out.html).toContain('This sign-in is already complete. You can close this tab.');
+    expect(out.location).toBe('');
+    expect(out.setCookieNames).toEqual([]);
+    expect(eventsIn(stderr)).toEqual([{ event: 'sign_in', outcome: 'already_complete', step: 'consent' }]);
+    expect(await store.getPendingSignIn(consent.pending, Math.floor(Date.now() / 1000))).toBeDefined();
+    expect((await submitApprove(provider, consent)).out.status).toBe(302);
   });
 
   // The answer to a done cookie never depends on whether its state exists or is live.
@@ -718,8 +744,8 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       expect(out.setCookieNames).toEqual([]);
     }
     expect(eventsIn(stderr)).toEqual([
-      { event: 'sign_in', outcome: 'already_complete' },
-      { event: 'sign_in', outcome: 'already_complete' }
+      { event: 'sign_in', outcome: 'already_complete', step: 'callback' },
+      { event: 'sign_in', outcome: 'already_complete', step: 'consent' }
     ]);
   });
 
@@ -745,8 +771,8 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
       expect(out.setCookieNames).toEqual([]);
     }
     expect(eventsIn(stderr)).toEqual([
-      { event: 'sign_in', outcome: 'already_complete' },
-      { event: 'sign_in', outcome: 'already_complete' }
+      { event: 'sign_in', outcome: 'already_complete', step: 'consent' },
+      { event: 'sign_in', outcome: 'already_complete', step: 'callback' }
     ]);
     expect(hub.calls).toHaveLength(0);
     expect(await store.getPendingSignIn(consent.pending, Math.floor(Date.now() / 1000))).toBeDefined();
@@ -777,6 +803,7 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     const cookieless = await callback(provider, { state: 'no-such-state', code: 'c' });
     expect(cookieless.status).toBe(400);
     expect(cookieless.html).toContain('Authorization expired or invalid');
+    expect(cookieless.setCookieNames).toEqual([]);
 
     const other = await callback(provider, { state: 'no-such-state', code: 'c' }, '__Host-xmcp_no-such-state=donex');
     expect(other.status).toBe(400);

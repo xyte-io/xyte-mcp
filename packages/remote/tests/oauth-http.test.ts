@@ -753,6 +753,8 @@ describe('oauth over http, in order', () => {
   });
 
   it('answers a repeated callback from the browser that finished the sign-in with a neutral page', async () => {
+    // Rows are readable only on the Postgres store: counted from this sign-in on.
+    const since = (await admin?.query<{ now: string }>('SELECT now()::text AS now'))?.rows[0]?.now;
     const { hubUrl, cookie } = await approve();
     const url = `${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`;
     const signIns = events('sign_in').length;
@@ -761,15 +763,16 @@ describe('oauth over http, in order', () => {
     expect(first.headers.get('location')).toContain('code=xmcp_ac_');
     const hubCalls = hub.requests.length;
     await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 1));
-    // Rows are readable only on the Postgres store.
     const rowCounts = async () =>
       (
         await admin?.query<{ grants: string; codes: string }>(
-          `SELECT (SELECT count(*) FROM ${PG_SCHEMA}.oauth_grants) AS grants,
-                  (SELECT count(*) FROM ${PG_SCHEMA}.oauth_tokens WHERE kind = 'code') AS codes`
+          `SELECT (SELECT count(*) FROM ${PG_SCHEMA}.oauth_grants WHERE created_at >= $1) AS grants,
+                  (SELECT count(*) FROM ${PG_SCHEMA}.oauth_tokens WHERE kind = 'code' AND created_at >= $1) AS codes`,
+          [since]
         )
       )?.rows[0];
-    const rowsBefore = await rowCounts();
+    const oneSignIn = PG_URL ? { grants: '1', codes: '1' } : undefined;
+    expect(await rowCounts()).toEqual(oneSignIn);
 
     const flowCookie = cookieOf(first);
     const repeat = await fetch(url, { redirect: 'manual', headers: { Cookie: flowCookie } });
@@ -779,9 +782,9 @@ describe('oauth over http, in order', () => {
     const flowCookieName = flowCookie.split('=')[0]!;
     expect(repeat.headers.getSetCookie().filter((set) => set.startsWith(`${flowCookieName}=`))).toEqual([]);
     expect(hub.requests.length).toBe(hubCalls);
-    expect(await rowCounts()).toEqual(rowsBefore);
+    expect(await rowCounts()).toEqual(oneSignIn);
     await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 2));
-    expect(events('sign_in').at(-1)).toEqual({ event: 'sign_in', outcome: 'already_complete' });
+    expect(events('sign_in').at(-1)).toEqual({ event: 'sign_in', outcome: 'already_complete', step: 'callback' });
     // Its stderr may trail the response: give a stray event the time to show up.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(events('sign_in')).toHaveLength(signIns + 2);

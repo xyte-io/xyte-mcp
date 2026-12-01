@@ -101,7 +101,7 @@ the upgrade. Where the two disagree, the restrictive one wins. New stdio configu
 use `XYTE_MCP_READ_ONLY`; on the hosted server, `XYTE_MCP_ALLOW_WRITES=1` is the one way to turn
 writes on (`XYTE_MCP_READ_ONLY=0` alone does not).
 
-From the first release after 0.5.1, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
+From the first release after 0.5.3, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 `package.json` `exports`; deep imports into `dist/` no longer resolve.
 
 ## Tools
@@ -177,7 +177,7 @@ API keys are never echoed back: output is filtered both by field name (`api_key`
 
 ## The endpoint catalog
 
-`packages/mcp/src/catalog/endpoints.generated.json` holds 112 endpoints (74 organization, 38 partner). It
+`packages/mcp/src/catalog/endpoints.generated.json` holds 113 endpoints (75 organization, 38 partner). It
 is **generated** from hub's Bruno collection — `hub/docs/api/Xyte Public/` — which is the
 upstream source the [public API reference](https://docs.xyte.io/reference) is built from, and
 committed so this repo has no dependency on a hub checkout at runtime.

@@ -761,15 +761,30 @@ describe('oauth over http, in order', () => {
     expect(first.headers.get('location')).toContain('code=xmcp_ac_');
     const hubCalls = hub.requests.length;
     await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 1));
+    // Rows are readable only on the Postgres store.
+    const rowCounts = async () =>
+      (
+        await admin?.query<{ grants: string; codes: string }>(
+          `SELECT (SELECT count(*) FROM ${PG_SCHEMA}.oauth_grants) AS grants,
+                  (SELECT count(*) FROM ${PG_SCHEMA}.oauth_tokens WHERE kind = 'code') AS codes`
+        )
+      )?.rows[0];
+    const rowsBefore = await rowCounts();
 
-    const repeat = await fetch(url, { redirect: 'manual', headers: { Cookie: cookieOf(first) } });
+    const flowCookie = cookieOf(first);
+    const repeat = await fetch(url, { redirect: 'manual', headers: { Cookie: flowCookie } });
     expect(repeat.status).toBe(200);
     expect(await repeat.text()).toContain('This sign-in is already complete. You can close this tab.');
     expect(repeat.headers.get('location')).toBeNull();
+    const flowCookieName = flowCookie.split('=')[0]!;
+    expect(repeat.headers.getSetCookie().filter((set) => set.startsWith(`${flowCookieName}=`))).toEqual([]);
     expect(hub.requests.length).toBe(hubCalls);
+    expect(await rowCounts()).toEqual(rowsBefore);
+    await vi.waitFor(() => expect(events('sign_in')).toHaveLength(signIns + 2));
+    expect(events('sign_in').at(-1)).toEqual({ event: 'sign_in', outcome: 'already_complete' });
     // Its stderr may trail the response: give a stray event the time to show up.
     await new Promise((resolve) => setTimeout(resolve, 300));
-    expect(events('sign_in')).toHaveLength(signIns + 1);
+    expect(events('sign_in')).toHaveLength(signIns + 2);
   });
 
   it.skipIf(!PG_URL)('deletes expired tokens, pending sign-ins and old unused clients at boot, logging the counts', async () => {

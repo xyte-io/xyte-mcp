@@ -110,7 +110,7 @@ argument. A field without a value is left out.
 | Event | When | Fields |
 | --- | --- | --- |
 | `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `duration_ms` |
-| `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
+| `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `already_complete` (a repeat from a browser whose sign-in already finished, below; no other field), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
 | `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx`, the connection is kept), `invalid_grant` (the hub chain is dead), `unknown` (timeout, network error, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
 
@@ -123,8 +123,11 @@ argument. A field without a value is left out.
   `[xyte-mcp] error: pending sign-in unreadable: <reason> (key id …)` (`XYTE_MCP_TOKEN_KEY`
   changed mid-sign-in without the old key as `XYTE_MCP_TOKEN_KEY_PREVIOUS`; the user starts
   the sign-in again). The user sees "Authorization expired". A repeat of a callback that
-  succeeded, from the same browser within 10 minutes (a reload, the back button), is not a
-  failure: it gets a "This sign-in is already complete" page and writes no `sign_in` event.
+  succeeded, or a re-posted Approve, from the same browser within 10 minutes (a reload, the
+  back button), is not a failure: it gets a "This sign-in is already complete" page, changes
+  nothing, and writes `sign_in` `already_complete` instead. That page answers any request
+  carrying a `done` flow cookie, so `already_complete` also counts probes with a self-set
+  cookie; many of them at once point at a script, not at users reloading.
 - `csrf`, `cookie`: the consent form or the hub callback did not come from the browser that
   opened the consent page. One-off: a user switched browsers. Many: someone is forging them.
 - `not_approved`: the hub callback came for a sign-in nobody approved on our consent page.

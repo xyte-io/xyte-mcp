@@ -184,7 +184,7 @@ describe('createHubOAuth: a request that never reached hub', () => {
         (rejection: unknown) => rejection
       );
     expect(error).not.toBeInstanceOf(HubUnreachableError);
-    expect(error).toMatchObject({ message: 'hub code exchange failed: 302 ' });
+    expect(error).toMatchObject({ message: 'hub code exchange failed: 302' });
   });
 
   /** A hub answering every request 302 to a closed port: following it would fail the connect. */

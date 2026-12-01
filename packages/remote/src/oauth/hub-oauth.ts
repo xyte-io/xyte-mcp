@@ -117,7 +117,7 @@ export function createHubOAuth(options: {
       });
       if (!response.ok) {
         const error = await errorOf(response);
-        const message = `hub code exchange failed: ${response.status} ${error}`;
+        const message = `hub code exchange failed: ${response.status}${error ? ` ${error}` : ''}`;
         // Hub paused the app between /oauth/authorize and this exchange: a try-later, not a failure.
         if (response.status === 403 && error === 'application_paused') throw new HubPausedError(message);
         throw new Error(message);
@@ -167,7 +167,10 @@ export function createHubOAuth(options: {
           token: refreshToken,
           token_type_hint: 'refresh_token'
         });
-        if (!response.ok) logError(`hub revoke failed: ${response.status} ${await errorOf(response)}`);
+        if (!response.ok) {
+          const error = await errorOf(response);
+          logError(`hub revoke failed: ${response.status}${error ? ` ${error}` : ''}`);
+        }
       } catch (error) {
         const detail =
           error instanceof HubUnreachableError ? error.detail : error instanceof Error ? error.message : String(error);

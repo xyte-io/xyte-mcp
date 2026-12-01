@@ -2127,6 +2127,27 @@ describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached h
     expect(releases).toEqual([false]);
   });
 
+  it('still fails retryably when the grant lock commit fails after an unreachable refresh', async () => {
+    const { provider, store, hub } = makeProvider(pair.stores[0]);
+    hub.expiresIn = 30;
+    const client = await registeredClient(provider);
+    const { grantId, tokens } = await connected(provider, client);
+    hub.onRefresh = () => Promise.reject(fetchFailed('ECONNREFUSED', 'connect'));
+    failGrantLockCommitOnce(store);
+
+    const stderr = await captureStderr(() =>
+      expect(
+        provider
+          .hubHttp(grantId, stubHttp(() => ({ data: {} })))
+          .request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' })
+      ).rejects.toBeInstanceOf(HubUnreachableError)
+    );
+
+    expect(stderr).not.toContain('grant lock transaction failed');
+    expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_1');
+    await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+  });
+
   const unreachableThen = async (then: () => Promise<Response> | Response) => {
     const { provider, store, hub } = makeProvider(pair.stores[0]);
     hub.expiresIn = 30;
@@ -2366,6 +2387,54 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect(stderr).not.toContain('grant lock transaction failed');
     expect((await store.getGrant(grantId))?.revoked).toBe(false);
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+  });
+
+  it.each([
+    ['no error code', {}],
+    ['invalid_grant', { error: 'invalid_grant' }]
+  ])('another 401 answer (%s) is a plain rejection: no pause, no client_rejected alert', async (_label, body) => {
+    const { provider, store, hub, grantId, tokens, get } = await rejectedClient();
+    hub.onRefresh = () => json(401, body);
+
+    const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject({ kind: 'auth' }));
+
+    expect(eventsIn(stderr)).toEqual([
+      { event: 'hub_refresh', connection: grantId, organization: 'org-1', user: 'user-1', outcome: 'rejected', hub_status: 401 }
+    ]);
+    expect(alertLines(stderr)).toEqual([]);
+    const grant = await store.getGrant(grantId);
+    expect(grant?.hubRefreshBlockedUntil).toBeUndefined();
+    expect(grant?.revoked).toBe(false);
+    await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+    // Not paused: the next call asks hub again.
+    await captureStderr(() => expect(get()).rejects.toMatchObject({ kind: 'auth' }));
+    expect(hub.refreshes()).toHaveLength(2);
+  });
+
+  it('the pause ends at exactly blockedUntil: one second before it no refresh is sent, at it one is', async () => {
+    const { store, hub, grantId, get } = await rejectedClient();
+    await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+    const blockedUntil = (await store.getGrant(grantId))!.hubRefreshBlockedUntil!;
+    hub.onRefresh = undefined;
+
+    clockAt((blockedUntil - 1) * 1000);
+    await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+    expect(hub.refreshes()).toHaveLength(1);
+
+    clockAt(blockedUntil * 1000);
+    await expect(get()).resolves.toBeTruthy();
+    expect(hub.refreshes()).toHaveLength(2);
+  });
+
+  it('a paused grant that is then revoked fails as signed out and sends no refresh', async () => {
+    const { store, hub, grantId, get } = await rejectedClient();
+    await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+    await store.revokeGrant(grantId);
+
+    await captureStderr(() =>
+      expect(get()).rejects.toMatchObject({ kind: 'auth', message: 'The Xyte sign-in behind this connection has ended.' })
+    );
+    expect(hub.refreshes()).toHaveLength(1);
   });
 });
 

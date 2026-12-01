@@ -595,9 +595,12 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   about 11 s; see OPERATIONS.md), before the request was sent, keeps
   the grant: the call fails with a retryable error and the next one sends the same, still
   unused, refresh token. Hub `401` `invalid_client` on a refresh (the hub OAuth application is
-  disabled, or this server's client secret is wrong) also keeps the grant: the call fails with
-  "The Xyte connection is not available right now", and that connection sends no refresh for
-  5 minutes, then tries again with the same refresh token (see OPERATIONS.md). The chain ends 90 days after the first sign-in (hub's refresh tokens
+  disabled, or this server's client secret or client id is wrong) also keeps the grant: the call
+  fails with "The Xyte connection is not available right now", and that connection sends no
+  refresh for 5 minutes, then tries again with the same refresh token (see OPERATIONS.md). Once
+  a wrong secret or client id is fixed, that refresh works with no new sign-in; a disabled
+  application ends its connections once it is enabled again (hub revoked their tokens), and
+  users reconnect. The chain ends 90 days after the first sign-in (hub's refresh tokens
   inherit the first one's expiry): then the client's next request gets a `401` and the user
   signs in again. Hub's token response carries no chain expiry,
   so this cannot be announced ahead.

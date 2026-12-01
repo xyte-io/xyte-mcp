@@ -85,7 +85,7 @@ function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
   const { client_secret_hash: hash, ...client } = stored;
   if (hash) return { ...client, client_secret: hash };
   // A plain secret on a row an older build wrote during the release window.
-  // Remove in a later contract step, once no such build can write.
+  // To remove once a later migration has re-hashed such rows (not scheduled yet).
   if (typeof client.client_secret === 'string') {
     return { ...client, client_secret: hashToken(client.client_secret) };
   }

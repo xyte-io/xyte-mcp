@@ -599,10 +599,10 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   other live grant rides the same sign-in.
 - **Storage.** `DATABASE_URL` (Heroku Postgres) persists clients, grants, token hashes,
   sign-ins in progress and the per-connection `/mcp` rate counters across dyno restarts, so a sign-in started on one instance finishes on
-  any other. A registered client's secret is stored as its SHA-256 hash, like our tokens: the
-  registration answer is the only place it appears, and `/token` and `/revoke` compare hashes.
-  It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
-  it, an in-memory store logs a loud warning and every restart logs users out. At boot and
+  any other. It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
+  it, an in-memory store logs a loud warning and every restart logs users out. A registered
+  client's secret is stored as its SHA-256 hash, like our tokens: the registration answer is
+  the only place it appears, and `/token` and `/revoke` compare hashes. At boot and
   then hourly the server deletes sign-ins in progress past their 10 minutes, expired tokens,
   revoked grants with no token left after 7 days (the row shows who was signed out and
   when), sign-ins with no token left, 97 days after the sign-in (hub's 90-day chain has

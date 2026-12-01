@@ -278,8 +278,8 @@ It is one-way: the plain secrets are gone and cannot be restored.
   until a roll-forward. The older build still serves, so the migration is marked rollback-safe.
 - After the release, check for clients an old dyno registered during the window:
   `SELECT count(*) FROM oauth_clients WHERE data ? 'client_secret';`. A non-zero count needs
-  no action: those clients keep working (their secret is hashed on read), and a later release
-  re-hashes them in the database.
+  no immediate action: those clients keep working (their secret is hashed on read), but their
+  plain secret stays in the database until a later migration re-hashes it (not scheduled yet).
 
 ## Hub rate limit
 

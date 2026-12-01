@@ -5,6 +5,7 @@
 - **Breaking:** `@xyteai/mcp` resolves only `.` and the subpaths listed in its `package.json` `exports`; deep imports into `dist/` no longer resolve.
 - `XYTE_MCP_ALLOW_WRITES`: the hosted server is read-only unless it is set to `1`. Over stdio, writes stay permitted by default and `XYTE_MCP_READ_ONLY=1` still wins.
 - Catalog: "Signed-in user access" notes on endpoints whose results depend on the signed-in user.
+- Hosted server: registered OAuth clients' secrets are stored as SHA-256 hashes; schema migration 5 hashes the existing ones (one-way).
 - The repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub). It is not part of the npm package.
 
 ## 0.5.3

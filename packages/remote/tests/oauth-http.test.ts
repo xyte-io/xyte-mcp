@@ -227,6 +227,25 @@ function form(fields: Record<string, string>): string {
   return new URLSearchParams(fields).toString();
 }
 
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function postForm(path: string, fields: Record<string, string>): Promise<Response> {
+  return fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form(fields)
+  });
+}
+
+/** Status and OAuth `error` of an answer. */
+async function oauthAnswer(answer: Promise<Response>): Promise<{ status: number; error?: string }> {
+  const response = await answer;
+  const body = (await response.json().catch(() => ({}))) as { error?: string };
+  return { status: response.status, error: body.error };
+}
+
 async function mcp(token: string | null, body: unknown): Promise<Response> {
   return fetch(`${base}/mcp`, {
     method: 'POST',
@@ -299,6 +318,9 @@ let clientId = '';
 let code = '';
 let accessToken = '';
 let refreshToken = '';
+/** The confidential client registered mid-suite, with the secret its registration answered. */
+let confidential = { id: '', secret: '' };
+const LEGACY_SECRET = 'legacy-plain-secret-0123456789abcdef';
 const REDIRECT = 'http://127.0.0.1:9/callback';
 
 describe('oauth over http, in order', () => {
@@ -643,8 +665,9 @@ describe('oauth over http, in order', () => {
     }
   });
 
-  // The SDK default is 30 days, after which /token answers invalid_client.
-  it('gives a confidential client a secret that never expires', async () => {
+  // The SDK default is 30 days, after which /token answers invalid_client. The registration
+  // answer is the only place the secret appears; the store keeps its SHA-256.
+  it('gives a confidential client a secret that never expires, storing only its hash', async () => {
     const response = await fetch(`${base}/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -658,26 +681,114 @@ describe('oauth over http, in order', () => {
     };
     expect(client.client_secret).toBeTruthy();
     expect(client.client_secret_expires_at).toBe(0);
+    expect(client).not.toHaveProperty('client_secret_hash');
+    confidential = { id: client.client_id, secret: client.client_secret! };
 
-    // The stored client authenticates with its secret at /token (past client auth, the bogus
-    // refresh token fails). This does not pin the stored expiry; the registration answer does.
-    const refresh = (secret: string) =>
-      fetch(`${base}/token`, {
+    if (admin) {
+      const stored = await admin.query<{ data: Record<string, unknown> }>(
+        `SELECT data FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
+        [client.client_id]
+      );
+      expect(stored.rows[0]!.data.client_secret_hash).toBe(sha256(client.client_secret!));
+      expect(stored.rows[0]!.data).not.toHaveProperty('client_secret');
+    }
+  });
+
+  // Past client auth, the bogus refresh token or token fails on its own (invalid_grant at
+  // /token; /revoke answers 200 for any token). The stored hash is what a database leak
+  // exposes, so it must not pass as the secret.
+  it('authenticates a confidential client at /token and /revoke by its secret, never by the stored hash', async () => {
+    const { id, secret } = confidential;
+    const token = (fields: Record<string, string>) =>
+      postForm('/token', { grant_type: 'refresh_token', refresh_token: 'not-a-token', client_id: id, ...fields });
+    const revoke = (fields: Record<string, string>) =>
+      postForm('/revoke', { token: 'not-a-token', client_id: id, ...fields });
+
+    expect(await oauthAnswer(token({ client_secret: secret }))).toEqual({ status: 400, error: 'invalid_grant' });
+    expect((await revoke({ client_secret: secret })).status).toBe(200);
+    for (const refused of [{ client_secret: 'wrong-secret' }, {}, { client_secret: sha256(secret) }]) {
+      expect(await oauthAnswer(token(refused))).toEqual({ status: 400, error: 'invalid_client' });
+      expect(await oauthAnswer(revoke(refused))).toEqual({ status: 400, error: 'invalid_client' });
+    }
+  });
+
+  // The secret hashing in front of the SDK passes these through untouched.
+  it('answers a body without a usable client_secret as the SDK does, never with a 500', async () => {
+    const { id, secret } = confidential;
+    for (const path of ['/token', '/revoke']) {
+      expect(await oauthAnswer(fetch(`${base}${path}`, { method: 'POST' })), path).toEqual({
+        status: 400,
+        error: 'invalid_request'
+      });
+      const asJson = fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: id, client_secret: secret })
+      });
+      expect(await oauthAnswer(asJson), path).toEqual({ status: 400, error: 'invalid_request' });
+      const repeated = fetch(`${base}${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
+        body: `client_id=${id}&client_secret=${secret}&client_secret=${secret}`
+      });
+      expect(await oauthAnswer(repeated), path).toEqual({ status: 400, error: 'invalid_request' });
+    }
+  });
+
+  // A row an older build wrote during the release window holds the plain secret; reads
+  // hash it. Then back to schema version 4 with the row still plain: the next boot runs
+  // migration 5 on it, and the client keeps its secret.
+  it.skipIf(!PG_URL)('authenticates a client stored with a plain secret, before and after migration 5 hashes it', async () => {
+    const legacy = {
+      client_id: 'legacy-client',
+      client_id_issued_at: 1,
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: 'client_secret_post',
+      client_secret: LEGACY_SECRET,
+      client_secret_expires_at: 0
+    };
+    await admin!.query(`INSERT INTO ${PG_SCHEMA}.oauth_clients (client_id, data) VALUES ($1, $2)`, [
+      legacy.client_id,
+      JSON.stringify(legacy)
+    ]);
+    const tokenAs = (secret: string) =>
+      oauthAnswer(
+        postForm('/token', {
           grant_type: 'refresh_token',
           refresh_token: 'not-a-token',
-          client_id: client.client_id,
+          client_id: legacy.client_id,
           client_secret: secret
         })
-      });
-    const accepted = await refresh(client.client_secret!);
-    expect(accepted.status).toBe(400);
-    expect(((await accepted.json()) as { error: string }).error).toBe('invalid_grant');
-    const refused = await refresh('wrong-secret');
-    expect(refused.status).toBe(400);
-    expect(((await refused.json()) as { error: string }).error).toBe('invalid_client');
+      );
+    const expectOnlyTheSecretPasses = async () => {
+      expect(await tokenAs(LEGACY_SECRET)).toEqual({ status: 400, error: 'invalid_grant' });
+      expect(await tokenAs('wrong-secret')).toEqual({ status: 400, error: 'invalid_client' });
+      expect(await tokenAs(sha256(LEGACY_SECRET))).toEqual({ status: 400, error: 'invalid_client' });
+    };
+    await expectOnlyTheSecretPasses();
+
+    await admin!.query(`DELETE FROM ${PG_SCHEMA}.oauth_schema_migrations WHERE version = 5`);
+    const exited = new Promise((resolve) => child!.once('exit', resolve));
+    child!.kill('SIGTERM');
+    await exited;
+    await startServer();
+
+    const stored = await admin!.query<{ data: Record<string, unknown> }>(
+      `SELECT data FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
+      [legacy.client_id]
+    );
+    const withoutSecret: Partial<typeof legacy> = { ...legacy };
+    delete withoutSecret.client_secret;
+    expect(stored.rows[0]!.data).toEqual({ ...withoutSecret, client_secret_hash: sha256(LEGACY_SECRET) });
+    await expectOnlyTheSecretPasses();
+  });
+
+  it('never logs a client secret or its hash', () => {
+    const all = stderr.join('') + stdout.join('');
+    for (const secret of [confidential.secret, LEGACY_SECRET]) {
+      expect(all).not.toContain(secret);
+      expect(all).not.toContain(sha256(secret));
+    }
   });
 
   it.skipIf(!PG_URL)('keeps a connection across a restart mid key rotation: hub gets the decrypted token, and a forced refresh rotates it under the new key', async () => {

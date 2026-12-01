@@ -9,7 +9,7 @@ import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/au
 import { createHubOAuth } from '../src/oauth/hub-oauth.js';
 import { hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
-import { MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
+import { hashToken, MemoryOAuthStore, type OAuthStore } from '../src/oauth/store.js';
 import { TokenCipher } from '../src/oauth/token-cipher.js';
 import { stubHttp } from '../../mcp/tests/support/context.js';
 import { hubAcceptsPkce } from './support/pkce.js';
@@ -747,6 +747,69 @@ if (PG_URL) {
     }
   ]);
 }
+
+describe.each(storePairs)('XyteOAuthProvider: client secrets (%s)', (_name, makeStores) => {
+  let pair: Awaited<ReturnType<typeof makeStores>>;
+  let store: OAuthStore;
+  let provider: XyteOAuthProvider;
+  beforeEach(async () => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    pair = await makeStores();
+    store = pair.stores[0];
+    provider = makeProvider(store).provider;
+  });
+  afterEach(async () => {
+    await pair.drop();
+    vi.restoreAllMocks();
+  });
+
+  const client = (fields: Partial<OAuthClientInformationFull>) =>
+    ({
+      client_id: 'client-1',
+      client_id_issued_at: 1,
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: 'client_secret_post',
+      ...fields
+    }) as OAuthClientInformationFull;
+
+  it('stores only the SHA-256 of a secret, answers the secret once, and hands the SDK the hash', async () => {
+    const registered = await provider.clientsStore.registerClient!(
+      client({ client_secret: 'plain-secret', client_secret_expires_at: 0 })
+    );
+    expect(registered.client_secret).toBe('plain-secret');
+    expect(registered).not.toHaveProperty('client_secret_hash');
+
+    const stored = await store.getClient('client-1');
+    expect(stored).not.toHaveProperty('client_secret');
+    expect(stored).toMatchObject({ client_secret_hash: hashToken('plain-secret'), client_secret_expires_at: 0 });
+
+    // The SDK compares the hash of the presented secret (hashPresentedClientSecret) to this.
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk?.client_secret).toBe(hashToken('plain-secret'));
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+    // Reading it back changed nothing the registration answer holds (the memory store keeps references).
+    expect(registered.client_secret).toBe('plain-secret');
+    expect(registered).not.toHaveProperty('client_secret_hash');
+  });
+
+  it('stores a public client without a secret or a hash', async () => {
+    await provider.clientsStore.registerClient!(client({ token_endpoint_auth_method: 'none' }));
+
+    expect(await store.getClient('client-1')).not.toHaveProperty('client_secret_hash');
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk).not.toHaveProperty('client_secret');
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+
+  // A row an older build wrote during the release window.
+  it('hands the SDK the hash of a secret stored in plain text', async () => {
+    await store.saveClient(client({ client_secret: 'plain-secret' }));
+
+    const forSdk = await provider.clientsStore.getClient('client-1');
+    expect(forSdk?.client_secret).toBe(hashToken('plain-secret'));
+    expect(forSdk).not.toHaveProperty('client_secret_hash');
+  });
+});
 
 describe.each(storePairs)('XyteOAuthProvider: a sign-in across instances (%s)', (_name, makeStores) => {
   let pair: Awaited<ReturnType<typeof makeStores>>;

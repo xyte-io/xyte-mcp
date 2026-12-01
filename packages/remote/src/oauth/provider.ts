@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { ipKeyGenerator } from 'express-rate-limit';
 import {
   InvalidClientError,
@@ -25,6 +25,7 @@ import { errorCodeOf, logEvent } from '../log-event.js';
 import {
   HubPausedError,
   HubRefreshError,
+  HubUnreachableError,
   nowSeconds,
   type HubOAuth,
   type HubSignIn,
@@ -35,6 +36,7 @@ import {
   type OAuthStore,
   type PendingSignIn,
   type PendingSignInCreation,
+  type StoredOAuthClient,
   type TokenRecord
 } from './store.js';
 
@@ -84,6 +86,54 @@ const EXPIRED = 'Authorization expired or invalid. Restart the connection.';
  */
 const SIGN_IN_DONE = 'done';
 
+/**
+ * A new object, so the one the SDK sends back (memory store: shared) keeps its plain secret.
+ * Drops any client_secret_hash the registration carried: only one computed here is stored.
+ */
+function clientToStore(client: StoredOAuthClient): StoredOAuthClient {
+  const { client_secret: secret, ...rest } = client;
+  delete rest.client_secret_hash;
+  return secret ? { ...rest, client_secret_hash: hashToken(secret) } : rest;
+}
+
+/**
+ * The client as the SDK's client authentication sees it: its `client_secret`
+ * is the stored hash, which hashPresentedClientSecret makes the presented
+ * secret comparable to. A falsy one means a public client.
+ */
+function clientForSdk(stored: StoredOAuthClient): OAuthClientInformationFull {
+  const { client_secret_hash: hash, ...client } = stored;
+  if (hash) return { ...client, client_secret: hash };
+  // A plain secret on a row an older build wrote during the release window.
+  // To remove once a later migration has re-hashed such rows (not scheduled yet).
+  if (typeof client.client_secret === 'string' && client.client_secret !== '') {
+    return { ...client, client_secret: hashToken(client.client_secret) };
+  }
+  return client;
+}
+
+/**
+ * Mounted in front of the SDK's /token and /revoke (http.ts): replaces a
+ * presented client_secret with its SHA-256, so the SDK's client authentication
+ * compares it to the stored hash (clientForSdk). Its comparison is not
+ * constant-time, but timing can reveal only a prefix of a hash, never the
+ * secret, so this meets the constant-time requirement without patching the
+ * SDK. Fail-closed: a path that skipped this would compare a plain secret to a
+ * hash and refuse the client. Anything but a single non-empty string (absent,
+ * empty, a repeated parameter) is left as is, for the SDK to answer as it
+ * always has.
+ */
+export function hashPresentedClientSecret(req: Request, _res: Response, next: NextFunction): void {
+  const body: unknown = req.body;
+  if (body && typeof body === 'object') {
+    const form = body as Record<string, unknown>;
+    if (typeof form.client_secret === 'string' && form.client_secret !== '') {
+      form.client_secret = hashToken(form.client_secret);
+    }
+  }
+  next();
+}
+
 export class XyteOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   // Pending sign-ins live in the store (Postgres off localhost), so a sign-in
@@ -107,11 +157,15 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     private readonly issuerUrl: string
   ) {
     this.clientsStore = {
-      getClient: (clientId) => this.store.getClient(clientId),
+      getClient: async (clientId) => {
+        const stored = await this.store.getClient(clientId);
+        return stored && clientForSdk(stored);
+      },
       registerClient: async (client) => {
-        // The SDK's registration handler has already minted client_id/secret.
+        // The SDK's registration handler has already minted client_id/secret,
+        // and answers with what this returns: the secret, this once.
         const full = client as OAuthClientInformationFull;
-        await this.store.saveClient(full);
+        await this.store.saveClient(clientToStore(full));
         return full;
       }
     };
@@ -405,9 +459,11 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       const detail =
         error instanceof SyntaxError
           ? 'unreadable hub response'
-          : error instanceof Error
-            ? error.message
-            : String(error);
+          : error instanceof HubUnreachableError
+            ? error.detail
+            : error instanceof Error
+              ? error.message
+              : String(error);
       logError(`hub sign-in failed: ${detail}`);
       logEvent('sign_in', { outcome: 'failed', reason: 'exchange', client: taken.clientId });
       res.redirect(
@@ -419,7 +475,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
                 error: 'temporarily_unavailable',
                 error_description: 'Xyte has paused this connection for now. Try signing in again later.'
               }
-            : { error: 'server_error', error_description: 'Xyte sign-in failed' }
+            : error instanceof HubUnreachableError
+              ? { error: 'temporarily_unavailable', error_description: [error.message, ...error.hints].join(' ') }
+              : { error: 'server_error', error_description: 'Xyte sign-in failed' }
         )
       );
     }
@@ -515,6 +573,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     const answered: { hub?: HubSignIn; stored?: string; next?: HubTokens } = {};
     /** Set when this refresh ended the grant; logged once the revoke has committed. */
     const ended: { hub?: HubSignIn; stored?: string; reason?: string; detail?: string } = {};
+    /** Set when the POST failed before it was sent: thrown after the lock's commit, which wrote nothing. */
+    let unreachable: HubUnreachableError | undefined;
     let accessToken: string | undefined;
     try {
       // Every signed-out outcome returns undefined rather than throwing: a throw
@@ -542,6 +602,15 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         try {
           next = await this.hub.refresh(hub.refreshToken);
         } catch (error) {
+          // DNS or connect error: the token never left this server, so the grant
+          // is kept and the next call sends it again. Returned, not thrown: a
+          // throw would roll back and destroy the lock connection on every call
+          // of an outage, and nothing was written, so the commit is harmless.
+          if (error instanceof HubUnreachableError) {
+            logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unreachable', error_code: error.code });
+            unreachable = error;
+            return undefined;
+          }
           const hubStatus = error instanceof HubRefreshError ? error.status : undefined;
           // A plain 4xx rejection ('auth') never rotated anything: keep the grant.
           if (error instanceof XyteError && error.kind === 'auth') {
@@ -553,10 +622,11 @@ export class XyteOAuthProvider implements OAuthServerProvider {
             throw error;
           }
           logEvent('hub_refresh', { ...whoOf(grantId, hub), outcome: 'unknown', hub_status: hubStatus });
-          // Timeout, network, 5xx or an unreadable 200: hub may have rotated and
-          // burned the token. A replay inside hub's 60 s window only gets invalid_grant
-          // (no pair), and one after it ends the user's sign-in — so it is never
-          // sent again: the grant ends here and the client reconnects.
+          // Timeout, a network error once connected, 5xx or an unreadable 200:
+          // hub may have rotated and burned the token. A replay inside hub's 60 s
+          // window only gets invalid_grant (no pair), and one after it ends the
+          // user's sign-in — so it is never sent again: the grant ends here and
+          // the client reconnects.
           // Only our own messages: a JSON parse error would quote the response body.
           logError(
             `grant ${grantId}: hub refresh outcome unknown ` +
@@ -626,6 +696,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
         }
         throw signInGone();
       }
+      // The commit failed after an unreachable POST: still nothing was sent.
+      if (unreachable) throw unreachable;
       // A XyteError is ours (signed out, hub rejected, restarting); after the
       // POST, anything else is not a lock failure.
       if (this.posting.has(grantId) || error instanceof XyteError) throw error;
@@ -634,6 +706,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       logError(`grant ${grantId}: grant lock transaction failed for a hub refresh (${errorCodeOf(error)})`);
       throw signInBusy();
     }
+    if (unreachable) throw unreachable;
     if (accessToken === undefined) {
       this.unsaved.delete(grantId);
       if (ended.detail) logError(`grant ${grantId}: ${ended.detail}; revoked the grant`);

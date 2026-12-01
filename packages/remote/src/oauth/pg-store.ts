@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import pg from 'pg';
-import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { XyteError } from '@xyteai/mcp/http/errors.js';
 import { log, logError } from '@xyteai/mcp/log.js';
 import { errorCodeOf, logEvent } from '../log-event.js';
@@ -18,6 +17,7 @@ import {
   type PendingSignIn,
   type PendingSignInCreation,
   type PendingSignInLimits,
+  type StoredOAuthClient,
   type TokenKind,
   type TokenRecord
 } from './store.js';
@@ -29,8 +29,8 @@ import { TokenDecryptError, type TokenCipher } from './token-cipher.js';
  * This service owns its whole schema: the tables built by the ordered
  * MIGRATIONS below (in the release phase, see migrateOAuthSchema), plus the
  * oauth_schema_migrations ledger that migrateOAuthSchema keeps. Client metadata is one jsonb blob because the
- * server never queries inside it — it goes back to the SDK exactly as
- * registered. The hub tokens are encrypted (TokenCipher); the refresh token's
+ * server never queries inside it — it goes back to the SDK as registered,
+ * except that the client secret is stored as its hash. The hub tokens are encrypted (TokenCipher); the refresh token's
  * hash sits next to them, so a rotation compares without decrypting.
  */
 
@@ -52,10 +52,12 @@ export interface Migration {
  * reorder a shipped entry.
  *
  * Each entry says whether it is rollback-safe, i.e. whether an older build
- * still boots against the schema it leaves: adding a table, a nullable column
- * or an index is safe (`breaksRollback: false`); dropping, renaming or
- * tightening anything an older build reads is not (`true`), and an older build
- * then refuses to boot instead of running against a schema it does not know.
+ * still boots and serves against the schema it leaves: adding a table, a
+ * nullable column or an index is safe (`breaksRollback: false`); dropping,
+ * renaming or tightening anything an older build reads usually is not
+ * (`true`), and an older build then refuses to boot instead of running against
+ * a schema it does not know. Safe does not mean unchanged: after version 6 an
+ * older build serves with weaker checks (it does not check client secrets).
  *
  * The flag guards a later release or boot of an older build, not the rollout
  * itself: during a deploy the old dyno keeps serving against the new schema until it
@@ -182,6 +184,30 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     breaksRollback: false,
     sql: `
   ALTER TABLE oauth_pending_sign_ins ADD COLUMN IF NOT EXISTS requester_ip_key text;
+`
+  },
+  // Registered clients' secrets become their SHA-256 (hashToken), as this build
+  // writes them. One-way: the plain secrets are gone. A deliberate pre-launch
+  // exception to "only rewrite what the previous release stopped reading", like
+  // version 2: during the release window an older dyno reads a migrated client
+  // as public and checks no secret (PKCE, the code and the refresh token are
+  // still required), so no client is locked out. A rollback past it leaves
+  // confidential clients unchecked by secret until a roll-forward; the older
+  // build still serves, so it does not break rollback.
+  {
+    version: 6,
+    name: 'hash_client_secrets',
+    breaksRollback: false,
+    sql: `
+  UPDATE oauth_clients
+     SET data = CASE
+                  -- The stored hash wins, as in clientForSdk: only the plain secret goes.
+                  WHEN data ? 'client_secret_hash' THEN data - 'client_secret'
+                  ELSE (data - 'client_secret')
+                       || jsonb_build_object('client_secret_hash',
+                                             encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
+                END
+   WHERE jsonb_typeof(data->'client_secret') = 'string' AND data->>'client_secret' <> '';
 `
   }
 ];
@@ -616,15 +642,15 @@ export class PgOAuthStore implements OAuthStore {
     return new PgOAuthStore(pool, lockPool, cipher, hubWaitMs);
   }
 
-  async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-    const result = await this.pool.query<{ data: OAuthClientInformationFull }>(
+  async getClient(clientId: string): Promise<StoredOAuthClient | undefined> {
+    const result = await this.pool.query<{ data: StoredOAuthClient }>(
       'SELECT data FROM oauth_clients WHERE client_id = $1',
       [clientId]
     );
     return result.rows[0]?.data;
   }
 
-  async saveClient(client: OAuthClientInformationFull): Promise<void> {
+  async saveClient(client: StoredOAuthClient): Promise<void> {
     await this.pool.query(
       `INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)
        ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data`,
@@ -991,7 +1017,17 @@ export class PgOAuthStore implements OAuthStore {
    * One hit on `key` in a fixed window of `windowMs`, timed by the database
    * clock so every instance agrees; the window restarts at the first hit after
    * it ends, or once it ends more than one window ahead (the database clock
-   * stepped back), so a grant is never locked out longer than one window.
+   * stepped back; restarting a live window early on such a step is accepted),
+   * so a grant is never locked out longer than one window.
+   * The restart decision reads the database clock once, after the row lock is
+   * held (clock_timestamp(), not now(), which is fixed when the statement
+   * starts), so a call that waited on the lock does not restart a window
+   * another call just started. This relies on Postgres's default READ
+   * COMMITTED (the pool never changes the isolation level), where a waiter
+   * re-reads the row the holder committed. A lock wait longer than the pool's
+   * lock_timeout fails the call (answered 503, not counted).
+   * The time left is clamped at 0 because the RETURNING clock read comes after
+   * the decision's, so a hit counted just before the window ends reports 0.
    * resetTime is the time left added to this process's clock, the clock the
    * Retry-After header and the 'retry in N s' text are computed against.
    * The express-rate-limit store of the per-grant /mcp limit.
@@ -1001,16 +1037,16 @@ export class PgOAuthStore implements OAuthStore {
    */
   async countRateLimitHit(key: string, windowMs: number): Promise<{ totalHits: number; resetTime: Date }> {
     const result = await this.pool.query<{ hits: number; remaining_ms: number }>(
-      `INSERT INTO mcp_rate_limit_counters (key, hits, reset_at)
-       VALUES ($1, 1, now() + $2 * interval '1 millisecond')
-       ON CONFLICT (key) DO UPDATE SET
-         hits = CASE WHEN mcp_rate_limit_counters.reset_at <= now()
-                       OR mcp_rate_limit_counters.reset_at > EXCLUDED.reset_at THEN 1
-                     ELSE mcp_rate_limit_counters.hits + 1 END,
-         reset_at = CASE WHEN mcp_rate_limit_counters.reset_at <= now()
-                           OR mcp_rate_limit_counters.reset_at > EXCLUDED.reset_at THEN EXCLUDED.reset_at
-                         ELSE mcp_rate_limit_counters.reset_at END
-       RETURNING hits, (extract(epoch FROM reset_at - now()) * 1000)::float8 AS remaining_ms`,
+      `INSERT INTO mcp_rate_limit_counters AS counter (key, hits, reset_at)
+       VALUES ($1, 1, clock_timestamp() + $2 * interval '1 millisecond')
+       ON CONFLICT (key) DO UPDATE SET (hits, reset_at) = (
+         SELECT CASE WHEN restart THEN 1 ELSE counter.hits + 1 END,
+                CASE WHEN restart THEN clock.window_end ELSE counter.reset_at END
+           FROM (SELECT now_at, now_at + $2 * interval '1 millisecond' AS window_end
+                   FROM (SELECT clock_timestamp() AS now_at) AS read_once) AS clock,
+                LATERAL (SELECT counter.reset_at <= clock.now_at
+                             OR counter.reset_at > clock.window_end AS restart) AS decision)
+       RETURNING hits, (GREATEST(0, extract(epoch FROM reset_at - clock_timestamp())) * 1000)::float8 AS remaining_ms`,
       [key, windowMs]
     );
     const row = result.rows[0]!;

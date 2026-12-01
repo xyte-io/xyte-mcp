@@ -551,6 +551,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
      * the refresh pause), or that pause is still on.
      */
     let failAfterCommit: XyteError | undefined;
+    /** The lock's commit would save the refresh pause hub's client rejection started. */
+    let pauseWritten = false;
     let accessToken: string | undefined;
     try {
       // Every signed-out outcome returns undefined rather than throwing: a throw
@@ -601,6 +603,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
             let pause = `refreshes for this connection paused for ${HUB_CLIENT_REJECTED_PAUSE_SECONDS} s`;
             try {
               await locked.blockRefresh(nowSeconds() + HUB_CLIENT_REJECTED_PAUSE_SECONDS);
+              pauseWritten = true;
             } catch (blockError) {
               pause =
                 `the refresh pause could not be saved (${errorCodeOf(blockError)}), ` +
@@ -610,7 +613,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
             logError(
               `ERROR grant ${grantId}: hub rejected this server's OAuth client (401 invalid_client) on refresh; ` +
                 `${pause}. ` +
-                "Check that the hub OAuth application is enabled and that the server's hub client secret is current."
+                "Check that the hub OAuth application is enabled and that the server's hub client id and client secret are current."
             );
             failAfterCommit = hubClientRejected();
             return undefined;
@@ -702,6 +705,12 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       }
       // The commit failed after an unreachable POST (still nothing was sent) or
       // a rejected client (the pause is lost; the next call asks hub again).
+      if (pauseWritten) {
+        logError(
+          `grant ${grantId}: the refresh pause was not saved (the lock commit failed, ${errorCodeOf(error)}); ` +
+            'the next call asks the hub again'
+        );
+      }
       if (failAfterCommit) throw failAfterCommit;
       // A XyteError is ours (signed out, hub rejected, restarting); after the
       // POST, anything else is not a lock failure.
@@ -1063,7 +1072,7 @@ function signInBusy(): XyteError {
 /** Hub rejects this server's OAuth client: an operator must fix it; the user's sign-in is intact. */
 function hubClientRejected(): XyteError {
   return new XyteError('auth', 'The Xyte connection is not available right now.', [
-    'Contact your Xyte administrator. You are still signed in, so there is no need to reconnect.'
+    'Contact your Xyte administrator, then try again in a few minutes. You are still signed in.'
   ]);
 }
 

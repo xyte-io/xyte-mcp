@@ -2144,6 +2144,7 @@ describe.each(storePairs)('XyteOAuthProvider: a hub refresh that never reached h
     );
 
     expect(stderr).not.toContain('grant lock transaction failed');
+    expect(stderr).not.toContain('the refresh pause was not saved');
     expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_1');
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
   });
@@ -2203,7 +2204,7 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
   const CLIENT_REJECTED = {
     kind: 'auth',
     message: 'The Xyte connection is not available right now.',
-    hints: ['Contact your Xyte administrator. You are still signed in, so there is no need to reconnect.']
+    hints: ['Contact your Xyte administrator, then try again in a few minutes. You are still signed in.']
   };
   const ALERT = 'hub rejected this server\'s OAuth client (401 invalid_client) on refresh';
   const alertLines = (stderr: string) => stderr.split('\n').filter((line) => line.includes(ALERT));
@@ -2255,7 +2256,7 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect(alertLines(stderr)).toHaveLength(1);
     expect(alertLines(stderr)[0]).toContain(
       `ERROR grant ${grantId}: ${ALERT}; refreshes for this connection paused for 300 s. ` +
-        "Check that the hub OAuth application is enabled and that the server's hub client secret is current."
+        "Check that the hub OAuth application is enabled and that the server's hub client id and client secret are current."
     );
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
     const grant = await store.getGrant(grantId);
@@ -2365,6 +2366,17 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
 
     const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
 
+    expect(eventsIn(stderr)).toEqual([
+      {
+        event: 'hub_refresh',
+        connection: grantId,
+        organization: 'org-1',
+        user: 'user-1',
+        outcome: 'client_rejected',
+        hub_status: 401
+      }
+    ]);
+    expect(stderr).not.toContain('grant lock transaction failed');
     expect(alertLines(stderr)).toHaveLength(1);
     expect(alertLines(stderr)[0]).toContain(
       `ERROR grant ${grantId}: ${ALERT}; the refresh pause could not be saved (57014), ` +
@@ -2385,9 +2397,53 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
 
     expect(stderr).not.toContain('grant lock transaction failed');
+    expect(stderr.split('\n').filter((line) => line.includes('the refresh pause was not saved'))).toEqual([
+      `[xyte-mcp] error: grant ${grantId}: the refresh pause was not saved (the lock commit failed, 08006); the next call asks the hub again`
+    ]);
     expect((await store.getGrant(grantId))?.revoked).toBe(false);
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
   });
+
+  it.runIf(_name === 'postgres')(
+    'an instance waiting on the grant lock while hub refuses the client sends no second refresh and does not alert',
+    async () => {
+      const { hub, get, getOn } = await rejectedClient();
+      const other = makeProvider(pair.stores[1], hub).provider;
+      let answer!: (response: Response) => void;
+      let posted!: () => void;
+      const postSent = new Promise<void>((resolve) => (posted = resolve));
+      hub.onRefresh = () => {
+        posted();
+        return new Promise<Response>((resolve) => (answer = resolve));
+      };
+      let waiting!: () => void;
+      const otherAtLock = new Promise<void>((resolve) => (waiting = resolve));
+      const otherLock = pair.stores[1].withGrantLock.bind(pair.stores[1]);
+      vi.spyOn(pair.stores[1], 'withGrantLock').mockImplementation(((
+        id: string,
+        fn: Parameters<OAuthStore['withGrantLock']>[1]
+      ) => {
+        waiting();
+        return otherLock(id, fn);
+      }) as never);
+
+      const stderr = await captureStderr(async () => {
+        const first = get();
+        await postSent;
+        const second = getOn(other)();
+        await otherAtLock;
+        // Let B's SELECT ... FOR UPDATE reach Postgres and block on A's row lock.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        answer(json(401, { error: 'invalid_client' }));
+        await expect(first).rejects.toMatchObject(CLIENT_REJECTED);
+        await expect(second).rejects.toMatchObject(CLIENT_REJECTED);
+      });
+
+      expect(hub.refreshes()).toHaveLength(1);
+      expect(alertLines(stderr)).toHaveLength(1);
+      expect(stderr.split('\n').filter((line) => line.includes('ERROR'))).toHaveLength(1);
+    }
+  );
 
   it.each([
     ['no error code', {}],

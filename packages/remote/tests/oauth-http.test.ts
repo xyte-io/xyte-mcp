@@ -706,7 +706,12 @@ describe('oauth over http, in order', () => {
 
     expect(await oauthAnswer(token({ client_secret: secret }))).toEqual({ status: 400, error: 'invalid_grant' });
     expect((await revoke({ client_secret: secret })).status).toBe(200);
-    for (const refused of [{ client_secret: 'wrong-secret' }, {}, { client_secret: sha256(secret) }]) {
+    const refusals: Array<Record<string, string>> = [
+      { client_secret: 'wrong-secret' },
+      {},
+      { client_secret: sha256(secret) }
+    ];
+    for (const refused of refusals) {
       expect(await oauthAnswer(token(refused))).toEqual({ status: 400, error: 'invalid_client' });
       expect(await oauthAnswer(revoke(refused))).toEqual({ status: 400, error: 'invalid_client' });
     }

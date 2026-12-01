@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import pg from 'pg';
-import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { XyteError } from '@xyteai/mcp/http/errors.js';
 import { log, logError } from '@xyteai/mcp/log.js';
 import { errorCodeOf, logEvent } from '../log-event.js';
@@ -16,6 +15,7 @@ import {
   type NewToken,
   type OAuthStore,
   type PendingSignIn,
+  type StoredOAuthClient,
   type TokenKind,
   type TokenRecord
 } from './store.js';
@@ -27,8 +27,8 @@ import { TokenDecryptError, type TokenCipher } from './token-cipher.js';
  * This service owns its whole schema: the tables built by the ordered
  * MIGRATIONS below (in the release phase, see migrateOAuthSchema), plus the
  * oauth_schema_migrations ledger that migrateOAuthSchema keeps. Client metadata is one jsonb blob because the
- * server never queries inside it — it goes back to the SDK exactly as
- * registered. The hub tokens are encrypted (TokenCipher); the refresh token's
+ * server never queries inside it — it goes back to the SDK as registered,
+ * except that the client secret is stored as its hash. The hub tokens are encrypted (TokenCipher); the refresh token's
  * hash sits next to them, so a rotation compares without decrypting.
  */
 
@@ -167,6 +167,26 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     hits     integer NOT NULL,
     reset_at timestamptz NOT NULL
   );
+`
+  },
+  // Registered clients' secrets become their SHA-256 (hashToken), as this build
+  // writes them. One-way: the plain secrets are gone. A deliberate pre-launch
+  // exception to "only rewrite what the previous release stopped reading", like
+  // version 2: during the release window an older dyno reads a migrated client
+  // as public and checks no secret (PKCE, the code and the refresh token are
+  // still required), so no client is locked out. A rollback past it leaves
+  // confidential clients unchecked by secret until a roll-forward; the older
+  // build still serves, so it does not break rollback.
+  {
+    version: 5,
+    name: 'hash_client_secrets',
+    breaksRollback: false,
+    sql: `
+  UPDATE oauth_clients
+     SET data = (data - 'client_secret')
+                || jsonb_build_object('client_secret_hash',
+                                      encode(sha256(convert_to(data->>'client_secret', 'UTF8')), 'hex'))
+   WHERE jsonb_typeof(data->'client_secret') = 'string';
 `
   }
 ];
@@ -599,15 +619,15 @@ export class PgOAuthStore implements OAuthStore {
     return new PgOAuthStore(pool, lockPool, cipher, hubWaitMs);
   }
 
-  async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-    const result = await this.pool.query<{ data: OAuthClientInformationFull }>(
+  async getClient(clientId: string): Promise<StoredOAuthClient | undefined> {
+    const result = await this.pool.query<{ data: StoredOAuthClient }>(
       'SELECT data FROM oauth_clients WHERE client_id = $1',
       [clientId]
     );
     return result.rows[0]?.data;
   }
 
-  async saveClient(client: OAuthClientInformationFull): Promise<void> {
+  async saveClient(client: StoredOAuthClient): Promise<void> {
     await this.pool.query(
       `INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)
        ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data`,

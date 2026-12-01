@@ -17,7 +17,7 @@ import { createToolContext, type ToolContext } from '@xyteai/mcp/context.js';
 import { createHttpClient } from '@xyteai/mcp/http/client.js';
 import { withRateBucketSecret } from '../hub-fetch.js';
 import { createHubOAuth } from '../oauth/hub-oauth.js';
-import { hubIdentityOf, XyteOAuthProvider } from '../oauth/provider.js';
+import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../oauth/provider.js';
 import { PgOAuthStore } from '../oauth/pg-store.js';
 import { MemoryOAuthStore, type OAuthStore } from '../oauth/store.js';
 import { TokenCipher } from '../oauth/token-cipher.js';
@@ -178,6 +178,10 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
       oauth.issuerUrl
     );
 
+    // Ahead of the SDK's client authentication there, which then compares
+    // hashes. The SDK mounts these paths the same way (prefix, any method); its
+    // own body parser finds the body already parsed.
+    app.use(['/token', '/revoke'], express.urlencoded({ extended: false }), hashPresentedClientSecret);
     app.use(
       mcpAuthRouter({
         provider,

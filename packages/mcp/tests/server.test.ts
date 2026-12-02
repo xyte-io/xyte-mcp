@@ -165,6 +165,19 @@ describe('createServer onToolCall', () => {
     expect(records).toMatchObject([{ tool: 'test_tool', isError: true, reason: 'config' }]);
   });
 
+  it('drops what a handler reported before it threw a plain Error: exception, no error code or endpoint', async () => {
+    const records = await withTestTool(
+      async (_args, context) => {
+        context.recordToolFailure?.({ reason: 'http', endpoint: 'some.key', errorCode: 'x_y' });
+        throw new Error('boom');
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', isError: true, reason: 'exception', durationMs: expect.any(Number) }
+    ]);
+  });
+
   it('reports a successful call with no reason or error code', async () => {
     const records = await callWithHook(testContext(), 'xyte_api_call', {
       key: 'organization.devices.getDevices'

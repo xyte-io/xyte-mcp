@@ -70,6 +70,8 @@ let rejectNextHubCall = false;
 let heldRefreshes: Array<() => void> | undefined;
 /** While set, the fake hub answers the next refresh 429, as its rate limit does. */
 let rateLimitNextRefresh = false;
+/** While set, the fake hub answers the next refresh invalid_grant, as for a dead hub chain. */
+let invalidGrantNextRefresh = false;
 /** The server sends it on every hub call; it must never reach the log. */
 const RATE_BUCKET_SECRET = 'rate-bucket-test-secret-0123456789';
 
@@ -107,6 +109,12 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
           rateLimitNextRefresh = false;
           res.writeHead(429, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'rate_limited' }));
+          return;
+        }
+        if (tokenForm.get('grant_type') === 'refresh_token' && invalidGrantNextRefresh) {
+          invalidGrantNextRefresh = false;
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
           return;
         }
         if (tokenForm.get('grant_type') === 'refresh_token' && heldRefreshes) {
@@ -589,9 +597,12 @@ describe('oauth over http, in order', () => {
   });
 
   /** One xyte_api_call; returns the tool_call line it wrote. */
-  async function loggedToolCall(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async function loggedToolCall(
+    args: Record<string, unknown>,
+    token = accessToken
+  ): Promise<Record<string, unknown>> {
     const before = events('tool_call').length;
-    const response = await mcp(accessToken, {
+    const response = await mcp(token, {
       jsonrpc: '2.0',
       id: 6,
       method: 'tools/call',
@@ -1105,6 +1116,53 @@ describe('oauth over http, in order', () => {
       expect((await fetch(`${base}/healthz`)).status).toBe(200);
     } finally {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
+    }
+  });
+
+  // OPERATIONS.md: a tool call whose hub token refresh fails logs reason auth or network, no status.
+  it('logs a tool call whose hub refresh gets invalid_grant as reason auth, with no status', async () => {
+    hubExpiresIn = 30; // this sign-in's hub token starts inside the refresh window
+    const token = await connectAgain();
+    hubExpiresIn = 3600;
+    invalidGrantNextRefresh = true;
+    try {
+      const line = await loggedToolCall({ key: 'organization.devices.getDevices' }, token);
+      expect(line).toMatchObject({
+        endpoint: 'organization.devices.getDevices',
+        outcome: 'error',
+        reason: 'auth'
+      });
+      expect(line).not.toHaveProperty('status');
+      expect(line).not.toHaveProperty('error_code');
+      expect(events('hub_refresh').at(-1)).toMatchObject({ connection: line.connection, outcome: 'invalid_grant' });
+    } finally {
+      invalidGrantNextRefresh = false;
+    }
+  });
+
+  it('logs a tool call whose hub refresh cannot reach the hub as reason network, with no status', async () => {
+    hubExpiresIn = 30;
+    const token = await connectAgain();
+    hubExpiresIn = 3600;
+    const { port: hubPort } = hub.server.address() as { port: number };
+    hub.server.closeAllConnections();
+    await new Promise<void>((resolve) => hub.server.close(() => resolve()));
+    try {
+      const line = await loggedToolCall({ key: 'organization.devices.getDevices' }, token);
+      expect(line).toMatchObject({
+        endpoint: 'organization.devices.getDevices',
+        outcome: 'error',
+        reason: 'network'
+      });
+      expect(line).not.toHaveProperty('status');
+      expect(line).not.toHaveProperty('error_code');
+      expect(events('hub_refresh').at(-1)).toMatchObject({
+        connection: line.connection,
+        outcome: 'unreachable',
+        error_code: 'ECONNREFUSED'
+      });
+    } finally {
+      await new Promise<void>((resolve) => hub.server.listen(hubPort, '127.0.0.1', resolve));
     }
   });
 

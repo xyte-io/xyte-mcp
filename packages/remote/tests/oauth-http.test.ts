@@ -70,6 +70,8 @@ let rejectNextHubCall = false;
 let heldRefreshes: Array<() => void> | undefined;
 /** While set, the fake hub answers the next refresh 429, as its rate limit does. */
 let rateLimitNextRefresh = false;
+/** While set, the fake hub answers the next refresh invalid_grant, as for a dead hub chain. */
+let invalidGrantNextRefresh = false;
 /** The server sends it on every hub call; it must never reach the log. */
 const RATE_BUCKET_SECRET = 'rate-bucket-test-secret-0123456789';
 
@@ -109,6 +111,12 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
           res.end(JSON.stringify({ error: 'rate_limited' }));
           return;
         }
+        if (tokenForm.get('grant_type') === 'refresh_token' && invalidGrantNextRefresh) {
+          invalidGrantNextRefresh = false;
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
+          return;
+        }
         if (tokenForm.get('grant_type') === 'refresh_token' && heldRefreshes) {
           heldRefreshes.push(answer);
         } else {
@@ -130,6 +138,16 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
       if (req.url?.endsWith('/devices/missing')) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'not found' }));
+        return;
+      }
+      if (req.url?.endsWith('/devices/forbidden')) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
+        return;
+      }
+      if (req.url?.endsWith('/devices/odd-code')) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -465,6 +483,54 @@ describe('oauth over http, in order', () => {
     expect(((await response.json()) as { error: string }).error).toBe('invalid_client');
   });
 
+  // RFC 6749 5.2: a code issued to another client is invalid_grant; the owner can still redeem it.
+  it('refuses the token exchange for a code issued to another registered client with invalid_grant', async () => {
+    const registered = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'other-connector',
+        redirect_uris: [REDIRECT],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code']
+      })
+    });
+    const otherClientId = ((await registered.json()) as { client_id: string }).client_id;
+    const response = await fetch(`${base}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        client_id: otherClientId,
+        redirect_uri: REDIRECT
+      })
+    });
+    expect(response.status).toBe(400);
+    const refused = (await response.json()) as { error: string; error_description: string };
+    expect(refused.error).toBe('invalid_grant');
+
+    // The same answer as for a code that does not exist, so the refusal tells nothing more.
+    const unknown = await fetch(`${base}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form({
+        grant_type: 'authorization_code',
+        code: randomBytes(32).toString('base64url'),
+        code_verifier: verifier,
+        client_id: otherClientId,
+        redirect_uri: REDIRECT
+      })
+    });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error_description: string }).error_description).toBe(
+      refused.error_description
+    );
+  });
+
+  // Runs after the refusals above: the code is still usable by its owner.
   it('exchanges the code with the right verifier', async () => {
     const response = await fetch(`${base}/token`, {
       method: 'POST',
@@ -542,8 +608,54 @@ describe('oauth over http, in order', () => {
       tool: 'xyte_api_call',
       endpoint: 'organization.devices.getDevice',
       status: 404,
-      outcome: 'error'
+      outcome: 'error',
+      reason: 'http'
     });
+    expect(events('tool_call')[1]!.error_code).toBeUndefined();
+  });
+
+  /** One xyte_api_call; returns the tool_call line it wrote. */
+  async function loggedToolCall(
+    args: Record<string, unknown>,
+    token = accessToken
+  ): Promise<Record<string, unknown>> {
+    const before = events('tool_call').length;
+    const response = await mcp(token, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'xyte_api_call', arguments: args }
+    });
+    expect(response.status).toBe(200);
+    await vi.waitFor(() => expect(events('tool_call')).toHaveLength(before + 1));
+    return events('tool_call').at(-1)!;
+  }
+
+  it("logs a hub 403's error_code and the reason on the tool_call line", async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.getDevice', path: { device_id: 'forbidden' } });
+    expect(line).toMatchObject({
+      endpoint: 'organization.devices.getDevice',
+      status: 403,
+      outcome: 'error',
+      reason: 'http',
+      error_code: 'no_access_to_resource'
+    });
+    expect(JSON.stringify(line)).not.toContain('hub-body-text');
+  });
+
+  it('logs no error_code and no body text when the hub error_code is not an identifier', async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.getDevice', path: { device_id: 'odd-code' } });
+    expect(line).toMatchObject({ status: 422, outcome: 'error', reason: 'http' });
+    expect(line.error_code).toBeUndefined();
+    expect(JSON.stringify(line)).not.toContain('Hub Body Code');
+    expect(JSON.stringify(line)).not.toContain('hub-body-text');
+  });
+
+  it('logs an unknown key as unknown-endpoint, without the key the caller sent', async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.caller-typed-key' });
+    expect(line).toMatchObject({ tool: 'xyte_api_call', outcome: 'error', reason: 'unknown-endpoint' });
+    expect(line.endpoint).toBeUndefined();
+    expect(JSON.stringify(line)).not.toContain('caller-typed-key');
   });
 
   it('401s a bearer that is no token of ours, with the challenge', async () => {
@@ -1022,6 +1134,53 @@ describe('oauth over http, in order', () => {
       expect((await fetch(`${base}/healthz`)).status).toBe(200);
     } finally {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
+    }
+  });
+
+  // OPERATIONS.md: a tool call whose hub token refresh fails logs reason auth or network, no status.
+  it('logs a tool call whose hub refresh gets invalid_grant as reason auth, with no status', async () => {
+    hubExpiresIn = 30; // this sign-in's hub token starts inside the refresh window
+    const token = await connectAgain();
+    hubExpiresIn = 3600;
+    invalidGrantNextRefresh = true;
+    try {
+      const line = await loggedToolCall({ key: 'organization.devices.getDevices' }, token);
+      expect(line).toMatchObject({
+        endpoint: 'organization.devices.getDevices',
+        outcome: 'error',
+        reason: 'auth'
+      });
+      expect(line).not.toHaveProperty('status');
+      expect(line).not.toHaveProperty('error_code');
+      expect(events('hub_refresh').at(-1)).toMatchObject({ connection: line.connection, outcome: 'invalid_grant' });
+    } finally {
+      invalidGrantNextRefresh = false;
+    }
+  });
+
+  it('logs a tool call whose hub refresh cannot reach the hub as reason network, with no status', async () => {
+    hubExpiresIn = 30;
+    const token = await connectAgain();
+    hubExpiresIn = 3600;
+    const { port: hubPort } = hub.server.address() as { port: number };
+    hub.server.closeAllConnections();
+    await new Promise<void>((resolve) => hub.server.close(() => resolve()));
+    try {
+      const line = await loggedToolCall({ key: 'organization.devices.getDevices' }, token);
+      expect(line).toMatchObject({
+        endpoint: 'organization.devices.getDevices',
+        outcome: 'error',
+        reason: 'network'
+      });
+      expect(line).not.toHaveProperty('status');
+      expect(line).not.toHaveProperty('error_code');
+      expect(events('hub_refresh').at(-1)).toMatchObject({
+        connection: line.connection,
+        outcome: 'unreachable',
+        error_code: 'ECONNREFUSED'
+      });
+    } finally {
+      await new Promise<void>((resolve) => hub.server.listen(hubPort, '127.0.0.1', resolve));
     }
   });
 

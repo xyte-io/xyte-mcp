@@ -109,7 +109,7 @@ argument. A field without a value is left out.
 
 | Event | When | Fields |
 | --- | --- | --- |
-| `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `duration_ms` |
+| `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool`; `endpoint` (catalog key of the hub request, or of the endpoint a refusal named; never an unknown key the caller sent); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `reason` on every `error` line, never on `ok` (an error result whose tool gave no reason is logged as `exception`): `http` (hub answered with an error status), `network` or `timeout` (no hub answer: on the tool's own hub request, which the line's `endpoint` names, the write may still have landed; with no `status`, when it came from a hub token refresh (see below), a busy sign-in or a restarting server, the tool's hub request was never sent), `auth` (the hub refresh was refused (including rate-limited or a paused app) or the sign-in ended; no status, see below), `validation` (an argument was refused before any hub call), `write-blocked` (read-only server, or a DELETE without `confirm`), `unknown-endpoint`, `config` (no credential for that endpoint), `exception` (an error that is not one of the server's own kinds — for example a database error while reading the sign-in — or a bug); `error_code` (on `http`: hub's `error_code` from the error body, e.g. `no_access_to_resource`, only when it is lowercase letters, digits and `_`, starting with a letter, at most 64 characters; on `exception`: the error's own code, e.g. a Postgres SQLSTATE such as `28P01` or `ECONNRESET`, which tells a database or network failure from a bug, or else its class name, e.g. `TypeError`, so a bug is visible; only when it is letters, digits and `_`, at most 64 characters; never a message or other body text; `hub_refresh` lines use `error_code` too (for a connect errno), so a query on it filters on `event` = `tool_call`); `duration_ms` |
 | `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `already_complete` (a repeat from a browser whose sign-in already finished, below; with `step`: `callback` or `consent`, the request that repeated), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
 | `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx` (not `429`, not `401` `invalid_client`), or a `3xx`: token requests never follow a redirect; the connection is kept), `client_rejected` (hub `401` `invalid_client`: the hub refuses this server's own OAuth client; the connection is kept and its refreshes pause for 5 minutes, see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client)), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
@@ -158,15 +158,27 @@ once point at a script, not at users reloading.
   trust-proxy hops, or every user shares one key.
 - `error`: an unexpected failure (a stack trace is on the line above).
 
+A refused authorization code at `/token` (unknown, expired, already used, its connection
+ended, or issued to another client) answers `400` `invalid_grant` with the same description
+every time, so the answer tells nothing about which. Only a code presented by a client it was
+not issued to writes a line: `[xyte-mcp] error: token: authorization code presented by another
+client (client <client_id>)`, naming the presenting client, never the code or the connection;
+the code stays usable by its own client. One-off: a client bug; many: someone is trying codes
+taken from other clients.
+
 When a tool call's hub token refresh fails (because the token was due, or the hub rejected
-it), the `tool_call` line has `outcome` `error` and no `status`. The reason is on the
+it), the `tool_call` line has `outcome` `error`, no `status`, and `reason` `auth` (the hub
+refused the refresh, its client is refused or paused, or the sign-in ended) or `network` (the hub
+could not be reached, or the sign-in was busy or the server restarting). The detail is on the
 `hub_refresh` line of the same `connection` just before it; concurrent calls of one connection
 share one refresh, so they share that one `hub_refresh` line (`unreachable` there means the DNS lookup or
 connect failed, so the request was never sent; the connection is kept and the next call
 retries); if there is none, the connection may be inside a refresh pause: look for that
 connection's earlier `client_rejected` line, or its `hub_refresh_blocked_until` (see
 [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client)); otherwise
-look for that grant's `grant lock transaction failed for a hub refresh` line (below).
+look for that grant's `grant lock transaction failed for a hub refresh` line (below); failing
+that, the connection ended mid-call (`auth`: its `revoke` line, or an operator cut-off) or the
+server was shutting down (`network`).
 
 One connection's hub refresh runs once at a time across all server processes (a Postgres row
 lock); a revoke of the connection waits for it too. A call that waits longer than the hub
@@ -401,7 +413,7 @@ A redirect fails the call and shows up as:
 
 - `tool_call` with `status=302` (only while the rate-bucket secret is set);
 - `hub_refresh` with `outcome=rejected` and `hub_status=302`;
-- `tool_call` with `outcome=error` and no `status`, right after that `hub_refresh` line;
+- `tool_call` with `outcome=error`, `reason=auth` and no `status`, right after that `hub_refresh` line;
 - `hub code exchange failed: 302` on a sign-in, with `sign_in` `outcome=failed` `reason=exchange`;
 - `hub revoke failed: 302` on a disconnect.
 
@@ -435,7 +447,7 @@ it from production data**.
 | Hub refuses the server's OAuth client | `hub_refresh` with `outcome=client_rejected` (one per connection per 5-minute pause, while the pause can be saved) | Any in 15 minutes, alerting once per window (grouped by nothing, or deduplicated), not once per connection: one refusal hits every active connection. It also fires during a planned client-secret rotation, until `XYTE_MCP_HUB_OAUTH_CLIENT_SECRET` holds the new secret. See [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client). |
 | Revoke spike | `revoke` events, counted by `reason` | More than 10 with a reason other than `client` in 1 hour. Expect it to fire 90 days after a busy sign-in day ([the 90-day end](#the-90-day-end)). |
 | Cleanup failures | `OAuth store cleanup: the <step> step failed` or `OAuth store cleanup failed` | The same failure in 3 consecutive hourly runs on a dyno. The `deleted` line after a partial run still looks normal. |
-| Rate-limit hits | Router lines with `status=429` (the limits on `/register`, `/token`, `/revoke`, `/authorize`), plus `hub_refresh` with `outcome=rate_limited`, plus `tool_call` with `status=429` | More than 10 in 15 minutes |
+| Rate-limit hits | Router lines with `status=429` (the limits on `/register`, `/token`, `/revoke`, `/authorize`, `/oauth/callback`, and `/mcp`: per connection, and per IP for unauthenticated calls), plus `hub_refresh` with `outcome=rate_limited`, plus `tool_call` with `status=429` | More than 10 in 15 minutes |
 
 ### Where to look first
 
@@ -492,6 +504,11 @@ it from production data**.
     the per-IP cap on sign-ins in progress (an HTML page); otherwise the SDK's `/authorize`
     limiter (100 per 15 minutes per IP per instance: its store is in memory), whose `429` is
     a JSON `too_many_requests` body.
+  - Router `429` on `/oauth/callback`: its own limiter, 30 a minute per client address per
+    instance (an IPv6 address counts by its /56), keyed on the client address the platform
+    router appends to `X-Forwarded-For` (an HTML page and an
+    `[xyte-mcp] error: 429 GET /oauth/callback — rate limited (per IP)` line for every refused
+    request, unlike `/mcp`, which logs only the first refusal per key per window).
   - `tool_call` `status=429`: the shared bucket when the secret is set, otherwise the per-IP
     limit for this server's address. The boot line `hub rate bucket secret: set` or `not set`
     says which.

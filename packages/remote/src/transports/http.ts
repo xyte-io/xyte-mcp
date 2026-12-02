@@ -490,6 +490,8 @@ async function handleMcp(
         endpoint: call.endpoint,
         status: call.status,
         outcome: call.isError ? 'error' : 'ok',
+        reason: call.reason,
+        error_code: call.errorCode,
         duration_ms: call.durationMs
       })
   });

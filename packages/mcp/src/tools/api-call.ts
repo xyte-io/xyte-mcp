@@ -4,7 +4,13 @@ import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
 import { buildRequest } from '../http/build-request.js';
 import type { HttpRequest, HttpResponse } from '../http/client.js';
-import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteHttpError, isXyteError } from '../http/errors.js';
+import {
+  APPLICATION_PAUSED_HINT,
+  RATE_LIMITED_HINT,
+  XyteHttpError,
+  errorCodeOf,
+  isXyteError
+} from '../http/errors.js';
 import { log } from '../log.js';
 import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
@@ -65,6 +71,8 @@ export const apiCallTool = defineTool({
   handler: async (args, context) => {
     const endpoint = getEndpoint(args.key);
     if (!endpoint) {
+      // Never the caller's key: it is free text.
+      context.recordToolFailure?.({ reason: 'unknown-endpoint' });
       const suggestions = suggestKeys(args.key);
       return errorResult(
         `Unknown endpoint key: ${args.key}`,
@@ -76,6 +84,7 @@ export const apiCallTool = defineTool({
 
     const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
     if (!decision.allowed) {
+      context.recordToolFailure?.({ reason: 'write-blocked', endpoint: endpoint.key });
       return errorResult(decision.reason, decision.hints);
     }
 
@@ -107,6 +116,13 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
+      // The host checks the code's shape before it logs it.
+      const errorCode = errorCodeOf(error);
+      context.recordToolFailure?.({
+        reason: isXyteError(error) ? error.kind : 'exception',
+        endpoint: endpoint.key,
+        ...(errorCode ? { errorCode } : {})
+      });
       return toErrorResult(
         error,
         endpoint.key,
@@ -192,10 +208,7 @@ function toErrorResult(
  * match its error_code, never its text.
  */
 function signedInAccessHint(error: XyteHttpError): string | undefined {
-  const errorCode =
-    typeof error.body === 'object' && error.body !== null
-      ? (error.body as { error_code?: unknown }).error_code
-      : undefined;
+  const errorCode = errorCodeOf(error);
   if (error.status === 403) {
     if (errorCode === 'organization_administrator_required') {
       return 'Only an organization administrator can do this. Ask an administrator of your organization.';

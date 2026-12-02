@@ -41,6 +41,8 @@ export const endpointDescribeTool = defineTool({
   handler: (args, context) => {
     const endpoint = getEndpoint(args.key);
     if (!endpoint) {
+      // Never the caller's key: it is free text.
+      context.recordToolFailure?.({ reason: 'unknown-endpoint' });
       const suggestions = suggestKeys(args.key);
       return errorResult(
         `Unknown endpoint key: ${args.key}`,

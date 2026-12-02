@@ -6,7 +6,7 @@ import type { Request, Response as ExpressResponse } from 'express';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { HttpClient, HttpRequest, HttpResponse } from '@xyteai/mcp/http/client.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '@xyteai/mcp/http/errors.js';
-import { TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidGrantError, TemporarilyUnavailableError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { authenticateClient } from '@modelcontextprotocol/sdk/server/auth/middleware/clientAuth.js';
 import { createHubOAuth, HubUnreachableError } from '../src/oauth/hub-oauth.js';
 import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../src/oauth/provider.js';
@@ -1509,7 +1509,10 @@ describe('XyteOAuthProvider: our tokens', () => {
       accessToken: 'xoat_1'
     });
 
-    await expect(provider.exchangeAuthorizationCode(client, code)).rejects.toThrow(/invalid/);
+    // A replay gets the one answer every refused code gets.
+    await expect(provider.exchangeAuthorizationCode(client, code)).rejects.toThrow(
+      'authorization code is invalid, expired, already used, or not issued to this client'
+    );
   });
 
   it('refuses a code issued to another client, or a mismatched redirect_uri', async () => {
@@ -1518,10 +1521,28 @@ describe('XyteOAuthProvider: our tokens', () => {
     const other = await registeredClient(provider, 'client-2');
     const { code } = await signIn(provider, client);
 
-    await expect(provider.exchangeAuthorizationCode(other, code)).rejects.toThrow(/another client/);
+    // RFC 6749 5.2: the client authenticated fine; the grant is what does not belong to it.
+    let refused: Promise<unknown> | undefined;
+    const stderr = await captureStderr(async () => {
+      refused = provider.exchangeAuthorizationCode(other, code);
+      await refused.catch(() => undefined);
+    });
+    await expect(refused).rejects.toBeInstanceOf(InvalidGrantError);
+    await expect(refused).rejects.toThrow(
+      'authorization code is invalid, expired, already used, or not issued to this client'
+    );
+    // One operator line naming the presenting client, never the code or the grant.
+    expect(stderr).toBe(
+      `[xyte-mcp] error: token: authorization code presented by another client (client ${other.client_id})\n`
+    );
+    expect(stderr).not.toContain(code);
     await expect(
       provider.exchangeAuthorizationCode(client, code, undefined, 'https://client.test/other')
     ).rejects.toThrow(/redirect_uri/);
+
+    // Neither refusal used the code up: its owner still redeems it.
+    const tokens = await provider.exchangeAuthorizationCode(client, code, undefined, REDIRECT);
+    expect(tokens.access_token).toMatch(/^xmcp_at_/);
   });
 
   it('lets only one of two concurrent exchanges of a code or refresh token mint', async () => {

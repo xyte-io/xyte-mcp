@@ -388,11 +388,11 @@ describe('/oauth/callback rate limit', () => {
       });
 
     // A rotating spoofed left-most entry does not open new buckets.
-    expect(await burst(30, (i) => from(`10.0.0.${i}, 1.1.1.1`))).toEqual(Array(30).fill(400));
-    expect((await from('1.1.1.1')).status).toBe(429);
-    expect((await from('10.9.9.9, 1.1.1.1')).status).toBe(429);
+    expect(await burst(30, (i) => from(`10.0.0.${i}, 203.0.113.1`))).toEqual(Array(30).fill(400));
+    expect((await from('203.0.113.1')).status).toBe(429);
+    expect((await from('10.9.9.9, 203.0.113.1')).status).toBe(429);
     // Another appended client address has its own 30.
-    expect(await burst(30, () => from('2.2.2.2'))).toEqual(Array(30).fill(400));
-    expect((await from('2.2.2.2')).status).toBe(429);
+    expect(await burst(30, () => from('203.0.113.2'))).toEqual(Array(30).fill(400));
+    expect((await from('203.0.113.2')).status).toBe(429);
   });
 });

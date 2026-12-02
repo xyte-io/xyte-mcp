@@ -110,11 +110,18 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
-      const errorCode = error instanceof XyteHttpError ? hubErrorCode(error) : undefined;
+      // Hub's error_code, or a foreign error's own code (a SQLSTATE, an errno) so an
+      // `exception` line tells a database outage from a bug; never a message.
+      const errorCode =
+        error instanceof XyteHttpError
+          ? hubErrorCode(error)
+          : isXyteError(error)
+            ? undefined
+            : nativeErrorCode(error);
       context.recordToolFailure?.({
         reason: isXyteError(error) ? error.kind : 'exception',
         endpoint: endpoint.key,
-        ...(errorCode && /^[a-z0-9_]{1,64}$/.test(errorCode) ? { errorCode } : {})
+        ...(errorCode && /^[A-Za-z0-9_]{1,64}$/.test(errorCode) ? { errorCode } : {})
       });
       return toErrorResult(
         error,
@@ -231,4 +238,10 @@ function hubErrorCode(error: XyteHttpError): string | undefined {
       ? (error.body as { error_code?: unknown }).error_code
       : undefined;
   return typeof errorCode === 'string' ? errorCode : undefined;
+}
+
+/** The `code` a Node or database error carries (`ECONNRESET`, `28P01`), when it is a string. */
+function nativeErrorCode(error: unknown): string | undefined {
+  const code = error instanceof Error ? (error as { code?: unknown }).code : undefined;
+  return typeof code === 'string' ? code : undefined;
 }

@@ -295,6 +295,24 @@ describe('createServer onToolCall: failure reasons', () => {
     ]);
   });
 
+  it("adds a non-Xyte error's own code (a SQLSTATE, an errno), never its message", async () => {
+    const withCode = (code: unknown) => Object.assign(new Error('password for role x failed'), { code });
+    for (const [code, expected] of [
+      ['28P01', '28P01'],
+      ['ECONNRESET', 'ECONNRESET'],
+      ['not a code!', undefined],
+      [42, undefined]
+    ] as const) {
+      const http = stubHttp(() => withCode(code));
+      const [record] = await callWithHook(testContext({ http }), 'xyte_api_call', {
+        key: 'organization.devices.getDevices'
+      });
+      expect(record).toMatchObject({ reason: 'exception' });
+      expect(record!.errorCode).toBe(expected);
+      expect(JSON.stringify(record)).not.toContain('password');
+    }
+  });
+
   it("keeps the endpoint of the hub request the wrapper saw over the one a tool reports", async () => {
     const records = await withTestTool(
       async (_args, context) => {

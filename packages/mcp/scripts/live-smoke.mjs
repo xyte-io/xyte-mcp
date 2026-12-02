@@ -163,6 +163,7 @@ async function main() {
 
     const tools = await client.rpc(2, 'tools/list');
     const names = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
+    // Read-only: the write tool is not listed.
     check('three tools advertised', names.length === 3, names.join(', '));
 
     // Catalog only — no network yet. Isolates wiring from connectivity.
@@ -174,7 +175,7 @@ async function main() {
     );
 
     // The real test: cheapest authenticated production read.
-    const info = await client.call(4, 'xyte_api_call', {
+    const info = await client.call(4, 'xyte_api_read', {
       key: 'organization.getOrganizationInfo'
     });
     const infoOk = info.result?.isError !== true;
@@ -187,7 +188,7 @@ async function main() {
     );
 
     if (infoOk) {
-      const devices = await client.call(5, 'xyte_api_call', {
+      const devices = await client.call(5, 'xyte_api_read', {
         key: 'organization.devices.getDevices',
         query: { per_page: 3 }
       });
@@ -207,11 +208,10 @@ async function main() {
       );
     }
 
-    // Guard still holds against production.
-    const blocked = await client.call(6, 'xyte_api_call', {
+    // Guard still holds against production: the read tool refuses a write key.
+    const blocked = await client.call(6, 'xyte_api_read', {
       key: 'organization.commands.sendCommand',
-      path: { device_id: 'smoke-test-never-real' },
-      body: { name: 'reboot' }
+      path: { device_id: 'smoke-test-never-real' }
     });
     check(
       'write refused (guard holds)',

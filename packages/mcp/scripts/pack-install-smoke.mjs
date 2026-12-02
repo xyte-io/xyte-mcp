@@ -258,7 +258,7 @@ async function main() {
 
     const tools = await client.rpc(2, 'tools/list');
     const names = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
-    check('three tools advertised', names.length === 3, names.join(', '));
+    check('four tools advertised', names.length === 4, names.join(', '));
 
     const list = await client.call(3, 'xyte_endpoints_list', { readOnly: true });
     check(
@@ -269,7 +269,7 @@ async function main() {
 
     // Both guard checks refuse before a request is built, so neither touches the
     // network — which is what lets this run with a placeholder key.
-    const unconfirmed = await client.call(4, 'xyte_api_call', {
+    const unconfirmed = await client.call(4, 'xyte_api_write', {
       key: 'organization.devices.deleteDevice',
       path: { device_id: 'pack-install-smoke-never-real' }
     });
@@ -290,10 +290,16 @@ async function main() {
       'read-only mode is advertised',
       String(readOnlyInit.result?.instructions ?? '').includes('READ-ONLY')
     );
-    const blocked = await readOnlyClient.call(2, 'xyte_api_call', {
+    const readOnlyTools = await readOnlyClient.rpc(2, 'tools/list');
+    const readOnlyNames = (readOnlyTools.result?.tools ?? []).map((tool) => tool.name).sort();
+    check(
+      'read-only mode advertises three tools',
+      readOnlyNames.length === 3 && !readOnlyNames.includes('xyte_api_write'),
+      readOnlyNames.join(', ')
+    );
+    const blocked = await readOnlyClient.call(3, 'xyte_api_read', {
       key: 'organization.commands.sendCommand',
-      path: { device_id: 'pack-install-smoke-never-real' },
-      body: { name: 'reboot' }
+      path: { device_id: 'pack-install-smoke-never-real' }
     });
     check(
       'read-only mode refuses a write',

@@ -309,11 +309,13 @@ check(
 );
 
 check(
-  'tools/list returns the three tools',
+  'tools/list returns three tools (four with --expect-writes)',
   async (ctx) => {
     const { tools } = await call(ctx.base, ctx.token, 'tools/list');
     const names = tools.map((tool) => tool.name).sort();
-    const expected = ['xyte_api_call', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
+    const expected = ctx.expectWrites
+      ? ['xyte_api_read', 'xyte_api_write', 'xyte_endpoint_describe', 'xyte_endpoints_list']
+      : ['xyte_api_read', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
     if (names.join(',') !== expected.join(',')) throw new Error(`got ${names.join(', ')}`);
     return names.join(', ');
   },
@@ -326,13 +328,13 @@ check(
     // Organization first; a partner-only deploy has no org key, so fall back.
     let scope = 'organization';
     let result = await call(ctx.base, ctx.token, 'tools/call', {
-      name: 'xyte_api_call',
+      name: 'xyte_api_read',
       arguments: { key: 'organization.devices.getDevices', query: { page: 1, per_page: 1 } }
     });
     if (result.isError && /needs a organization API key/.test(result.content?.[0]?.text ?? '')) {
       scope = 'partner';
       result = await call(ctx.base, ctx.token, 'tools/call', {
-        name: 'xyte_api_call',
+        name: 'xyte_api_read',
         arguments: { key: 'partner.devices.getDevices' }
       });
     }
@@ -345,14 +347,13 @@ check(
 );
 
 check(
-  'a mutating endpoint is refused',
+  'the read tool refuses a mutating endpoint',
   async (ctx) => {
     const result = await call(ctx.base, ctx.token, 'tools/call', {
-      name: 'xyte_api_call',
+      name: 'xyte_api_read',
       arguments: {
         key: 'organization.commands.sendCommand',
-        path: { device_id: 'smoke-test-no-such-device' },
-        body: { name: 'reboot' }
+        path: { device_id: 'smoke-test-no-such-device' }
       }
     });
     const text = result.content?.[0]?.text ?? '';

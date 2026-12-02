@@ -66,7 +66,7 @@ describe('createServer tools and instructions', () => {
   const LOOKUPS = listEndpoints({ includeMutating: false }).length;
   const ALL = allEndpoints().length;
 
-  it('lists the three lookup tools on a read-only server, and no xyte_api_call', async () => {
+  it('lists only the three lookup tools on a read-only server', async () => {
     const tools = await withClient(createServer(testContext({ allowWrites: false })), (client) => client.listTools());
     expect(tools.tools.map((tool) => tool.name)).toEqual([
       'xyte_endpoints_list',
@@ -114,7 +114,6 @@ describe('createServer tools and instructions', () => {
     );
     expect(instructions).toContain('set up to look only');
     expect(instructions).not.toContain('xyte_api_write');
-    expect(instructions).not.toContain('xyte_api_call');
   });
 
   it('names both tools and counts every endpoint in the write-enabled instructions', async () => {
@@ -125,7 +124,6 @@ describe('createServer tools and instructions', () => {
     expect(instructions).toContain(
       'then xyte_api_read to look something up, or xyte_api_write to make a change.'
     );
-    expect(instructions).not.toContain('xyte_api_call');
   });
 });
 

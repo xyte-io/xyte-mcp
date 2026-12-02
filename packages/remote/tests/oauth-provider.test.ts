@@ -1509,7 +1509,10 @@ describe('XyteOAuthProvider: our tokens', () => {
       accessToken: 'xoat_1'
     });
 
-    await expect(provider.exchangeAuthorizationCode(client, code)).rejects.toThrow(/invalid/);
+    // A replay gets the one answer every refused code gets.
+    await expect(provider.exchangeAuthorizationCode(client, code)).rejects.toThrow(
+      'authorization code is invalid, expired, already used, or not issued to this client'
+    );
   });
 
   it('refuses a code issued to another client, or a mismatched redirect_uri', async () => {
@@ -1519,9 +1522,20 @@ describe('XyteOAuthProvider: our tokens', () => {
     const { code } = await signIn(provider, client);
 
     // RFC 6749 5.2: the client authenticated fine; the grant is what does not belong to it.
-    const refused = provider.exchangeAuthorizationCode(other, code);
+    let refused: Promise<unknown> | undefined;
+    const stderr = await captureStderr(async () => {
+      refused = provider.exchangeAuthorizationCode(other, code);
+      await refused.catch(() => undefined);
+    });
     await expect(refused).rejects.toBeInstanceOf(InvalidGrantError);
-    await expect(refused).rejects.toThrow('authorization code is invalid, expired, or was issued to another client');
+    await expect(refused).rejects.toThrow(
+      'authorization code is invalid, expired, already used, or not issued to this client'
+    );
+    // One operator line naming the presenting client, never the code or the grant.
+    expect(stderr).toBe(
+      `[xyte-mcp] error: token: authorization code presented by another client (client ${other.client_id})\n`
+    );
+    expect(stderr).not.toContain(code);
     await expect(
       provider.exchangeAuthorizationCode(client, code, undefined, 'https://client.test/other')
     ).rejects.toThrow(/redirect_uri/);

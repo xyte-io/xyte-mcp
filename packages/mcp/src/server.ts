@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { endpointCount, getEndpoint } from './catalog/catalog.js';
-import { XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
+import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
 import { apiCallTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
@@ -27,7 +27,10 @@ export interface ToolCallRecord {
   /** Final HTTP status of the last hub request; absent if it made none or got no answer. */
   status?: number;
   isError: boolean;
-  /** Why a failed call failed, as the tool reported it; 'exception' when the handler threw something else. */
+  /**
+   * Why a failed call failed, as the tool reported it; 'exception' when the handler threw
+   * something else, or returned an error without reporting why.
+   */
   reason?: ToolFailure['reason'];
   /**
    * On `http`: hub's `error_code` from the error body; on `exception`: the error's own code (a
@@ -39,8 +42,6 @@ export interface ToolCallRecord {
 
 /** Hub's `error_code` shape (lowercase snake). */
 const HUB_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
-/** A foreign error's own code or class name (`28P01`, `ECONNRESET`, `TypeError`). */
-const NATIVE_ERROR_CODE = /^[A-Za-z0-9_]{1,64}$/;
 
 /** The code a log line may carry for this reason: never free text, so never a message. */
 function loggableErrorCode(reason: ToolFailure['reason'], errorCode: string | undefined): string | undefined {
@@ -160,14 +161,20 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
             recordToolFailure
           });
           isError = result.isError === true;
-          if (isError) reason = failure?.reason;
+          // A tool that reported nothing still gets a reason on its error line.
+          if (isError) reason = failure?.reason ?? 'exception';
           else failure = undefined;
           return result;
         } catch (error) {
-          // A throw wins over anything the tool reported before it.
+          // A throw wins over the reason and code the tool reported before it; a reported
+          // (checked) endpoint stays, for a call that made no hub request.
           reason = isXyteError(error) ? error.kind : 'exception';
           const errorCode = loggableErrorCode(reason, errorCodeOf(error));
-          failure = errorCode ? { reason, errorCode } : undefined;
+          failure = {
+            reason,
+            ...(failure?.endpoint ? { endpoint: failure.endpoint } : {}),
+            ...(errorCode ? { errorCode } : {})
+          };
           throw error;
         } finally {
           onToolCall({

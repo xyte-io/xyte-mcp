@@ -165,28 +165,70 @@ describe('createServer onToolCall', () => {
     expect(records).toMatchObject([{ tool: 'test_tool', isError: true, reason: 'config' }]);
   });
 
-  it('drops what a handler reported before it threw a plain Error: exception, its class name, no endpoint', async () => {
+  it('keeps the endpoint a handler reported before it threw, but takes the reason and code from the throw', async () => {
     const records = await withTestTool(
       async (_args, context) => {
-        context.recordToolFailure?.({ reason: 'http', endpoint: 'some.key', errorCode: 'x_y' });
+        context.recordToolFailure?.({ reason: 'http', endpoint: 'organization.devices.getDevice', errorCode: 'x_y' });
         throw new Error('boom');
       },
       () => callWithHook(testContext(), 'test_tool', {})
     );
     expect(records).toEqual([
-      { tool: 'test_tool', isError: true, reason: 'exception', errorCode: 'Error', durationMs: expect.any(Number) }
+      {
+        tool: 'test_tool',
+        endpoint: 'organization.devices.getDevice',
+        isError: true,
+        reason: 'exception',
+        errorCode: 'Error',
+        durationMs: expect.any(Number)
+      }
+    ]);
+  });
+
+  it('reports a thrown non-Error value as exception, with no error code', async () => {
+    const records = await withTestTool(
+      async () => {
+        throw 'boom';
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', isError: true, reason: 'exception', durationMs: expect.any(Number) }
     ]);
   });
 
   it('drops what a handler reported before it returned a success result', async () => {
     const records = await withTestTool(
       async (_args, context) => {
-        context.recordToolFailure?.({ reason: 'http', endpoint: 'some.key', errorCode: 'x_y' });
+        context.recordToolFailure?.({ reason: 'http', endpoint: 'organization.devices.getDevice', errorCode: 'x_y' });
         return textResult('ok');
       },
       () => callWithHook(testContext(), 'test_tool', {})
     );
     expect(records).toEqual([{ tool: 'test_tool', isError: false, durationMs: expect.any(Number) }]);
+  });
+
+  it('gives an error result with no reported failure the reason exception', async () => {
+    const records = await withTestTool(
+      async () => ({ content: [{ type: 'text', text: 'no' }], isError: true }),
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', isError: true, reason: 'exception', durationMs: expect.any(Number) }
+    ]);
+  });
+
+  it('leaves out a well-formed error code reported with a reason other than http or exception', async () => {
+    const records = await withTestTool(
+      async (_args, context) => {
+        context.recordToolFailure?.({ reason: 'validation', errorCode: 'well_formed' });
+        return { content: [{ type: 'text', text: 'no' }], isError: true };
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', isError: true, reason: 'validation', durationMs: expect.any(Number) }
+    ]);
   });
 
   it('derives the error code of a thrown error the same way as a reported one', async () => {
@@ -224,14 +266,6 @@ describe('createServer onToolCall', () => {
     expect(records).toEqual([
       { tool: 'test_tool', isError: true, reason: 'http', durationMs: expect.any(Number) }
     ]);
-  });
-
-  it('reports a successful call with no reason or error code', async () => {
-    const records = await callWithHook(testContext(), 'xyte_api_call', {
-      key: 'organization.devices.getDevices'
-    });
-    expect(records[0]!.reason).toBeUndefined();
-    expect(records[0]!.errorCode).toBeUndefined();
   });
 });
 
@@ -328,6 +362,26 @@ describe('createServer onToolCall: failure reasons', () => {
     expect(records[0]!.errorCode).toBeUndefined();
   });
 
+  it('reports a hub 502 with an HTML body as http, with no error code and no body text', async () => {
+    const http = stubHttp(
+      () => new XyteHttpError(502, 'Bad Gateway', '<html><body>upstream-body-text</body></html>', 'k')
+    );
+    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+      key: 'organization.devices.getDevices'
+    });
+    expect(records).toEqual([
+      {
+        tool: 'xyte_api_call',
+        endpoint: 'organization.devices.getDevices',
+        status: 502,
+        isError: true,
+        reason: 'http',
+        durationMs: expect.any(Number)
+      }
+    ]);
+    expect(JSON.stringify(records)).not.toContain('upstream-body-text');
+  });
+
   it('reports a hub call that timed out as timeout, with no status', async () => {
     const http = stubHttp(() => new XyteError('timeout', 'timed out'));
     const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
@@ -359,8 +413,11 @@ describe('createServer onToolCall: failure reasons', () => {
     for (const [code, expected] of [
       ['28P01', '28P01'],
       ['ECONNRESET', 'ECONNRESET'],
-      ['not a code!', undefined],
-      // No string code: the class name, so a bug is visible.
+      // A code that is not an identifier, or none at all: the class name, so a bug is visible.
+      ['not a code!', 'Error'],
+      ['ERR-SOMETHING', 'Error'],
+      ['some.code', 'Error'],
+      ['A'.repeat(65), 'Error'],
       [42, 'Error']
     ] as const) {
       const http = stubHttp(() => withCode(code));
@@ -393,13 +450,15 @@ describe('createServer onToolCall: failure reasons', () => {
   it("keeps the endpoint of the hub request the wrapper saw over the one a tool reports", async () => {
     const records = await withTestTool(
       async (_args, context) => {
-        await context.http.request(hubRequest('first'));
-        context.recordToolFailure?.({ reason: 'validation', endpoint: 'other' });
+        await context.http.request(hubRequest('organization.devices.getDevices'));
+        context.recordToolFailure?.({ reason: 'validation', endpoint: 'organization.devices.getDevice' });
         return { content: [{ type: 'text', text: 'no' }], isError: true };
       },
       () => callWithHook(testContext(), 'test_tool', {})
     );
-    expect(records).toMatchObject([{ endpoint: 'first', status: 200, reason: 'validation' }]);
+    expect(records).toMatchObject([
+      { endpoint: 'organization.devices.getDevices', status: 200, reason: 'validation' }
+    ]);
   });
 });
 

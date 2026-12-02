@@ -60,7 +60,8 @@ const CODE_TTL_SECONDS = 10 * 60;
  * One answer for every refused code (unknown, expired, used, revoked, another client's), per
  * RFC 6749 5.2, so the answer tells nothing about which.
  */
-const INVALID_CODE_DESCRIPTION = 'authorization code is invalid, expired, or was issued to another client';
+const INVALID_CODE_DESCRIPTION =
+  'authorization code is invalid, expired, already used, or not issued to this client';
 const ACCESS_TTL_SECONDS = 60 * 60;
 const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
 /** Refresh a hub access token this close to its expiry rather than risk a 401. */
@@ -1041,6 +1042,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }
     if (grant.clientId !== client.client_id) {
+      // The answer hides which refusal this is; the operator line says it. Never the code or grant.
+      logError(`token: authorization code presented by another client (client ${client.client_id})`);
       // RFC 6749 5.2: the grant, not the client's authentication, is what is wrong.
       throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }

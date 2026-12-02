@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { endpointCount, getEndpoint } from './catalog/catalog.js';
+import { getEndpoint, usableEndpointCount } from './catalog/catalog.js';
 import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
-import { apiCallTool } from './tools/api-call.js';
+import { apiReadTool, apiWriteTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
 import { eraseTool } from './tools/types.js';
@@ -12,11 +12,15 @@ import type { AnyToolDefinition } from './tools/types.js';
 
 export const SERVER_NAME = 'xyte-mcp';
 
-/** Every tool this server exposes, in the order hosts will display them. */
+/**
+ * Every tool this server can expose, in the order hosts will display them. A tool marked
+ * `requiresWrites` is listed only when writes are enabled.
+ */
 export const TOOLS: AnyToolDefinition[] = [
   eraseTool(endpointsListTool),
   eraseTool(endpointDescribeTool),
-  eraseTool(apiCallTool)
+  eraseTool(apiReadTool),
+  eraseTool(apiWriteTool)
 ];
 
 /** One finished tool call, for the hosted server's logs. */
@@ -67,9 +71,12 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
     { name: SERVER_NAME, version: VERSION },
     {
       instructions:
-        `Xyte platform API access over ${endpointCount()} public endpoints.\n\n` +
+        `Xyte platform API access over ${usableEndpointCount(context.allowWrites)} public endpoints.\n\n` +
         'Start with xyte_endpoints_list to find an endpoint, then ' +
-        'xyte_endpoint_describe to check its parameters, then xyte_api_call to run it. ' +
+        'xyte_endpoint_describe to check its parameters, then ' +
+        (context.allowWrites
+          ? 'xyte_api_read to look something up, or xyte_api_write to make a change. '
+          : 'xyte_api_read to look something up. ') +
         'Endpoint keys are stable identifiers — never guess one, and never guess a ' +
         'path or parameter name that describe did not report.\n\n' +
         'Answer the user in plain words: names and dates such as "Dec 1, 2026", with no ids, ' +
@@ -108,6 +115,8 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
   );
 
   for (const tool of TOOLS) {
+    // Not listed at all, so a call to it is an unknown tool.
+    if (tool.requiresWrites && !context.allowWrites) continue;
     server.registerTool(
       tool.name,
       {

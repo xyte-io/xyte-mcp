@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { listEndpoints, listGroups } from '../catalog/catalog.js';
+import { listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
@@ -22,7 +22,7 @@ const inputSchema = {
   readOnly: z
     .boolean()
     .optional()
-    .describe('When true, list only non-mutating (GET) endpoints.')
+    .describe('When true, list only endpoints that only read data.')
 };
 
 const outputSchema = {
@@ -53,13 +53,17 @@ export const endpointsListTool = defineTool({
     idempotentHint: true,
     openWorldHint: false
   }),
-  handler: (args) => {
-    const matches = listEndpoints({
+  handler: (args, context) => {
+    const filter = {
       ...(args.namespace ? { namespace: args.namespace } : {}),
       ...(args.group ? { group: args.group } : {}),
       ...(args.method ? { method: args.method } : {}),
-      ...(args.search ? { search: args.search } : {}),
-      ...(args.readOnly ? { includeMutating: false } : {})
+      ...(args.search ? { search: args.search } : {})
+    };
+    // A read-only server never lists what it would refuse.
+    const matches = listEndpoints({
+      ...filter,
+      ...(args.readOnly || !context.allowWrites ? { includeMutating: false } : {})
     });
 
     const rows = matches.map((endpoint) => ({
@@ -72,13 +76,19 @@ export const endpointsListTool = defineTool({
 
     const structured = {
       count: rows.length,
-      totalAvailable: listEndpoints().length,
+      totalAvailable: usableEndpointCount(context.allowWrites),
       endpoints: rows
     };
 
     if (rows.length === 0) {
+      const onlyChangesMatched = !context.allowWrites && listEndpoints(filter).length > 0;
       return textResult(
-        `No endpoints matched.\n\nAvailable groups: ${listGroups().join(', ')}`,
+        'No endpoints matched.\n\n' +
+          (onlyChangesMatched
+            ? 'Endpoints that make a change are not available on this connection. ' +
+              'Look for an endpoint that only reads data instead.\n\n'
+            : '') +
+          `Available groups: ${listGroups().join(', ')}`,
         structured
       );
     }

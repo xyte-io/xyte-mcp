@@ -14,24 +14,33 @@ import {
 import { log } from '../log.js';
 import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
-import { defineTool, errorResult, textResult } from './types.js';
+import { defineTool, errorResult, textResult, type ToolResult } from './types.js';
 
-const inputSchema = {
+const pathSchema = z
+  .record(z.string(), z.union([z.string(), z.number()]))
+  .optional()
+  .describe('Path parameter values, e.g. { "device_id": "abc" }. All are required.');
+
+const querySchema = z
+  .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+  .optional()
+  .describe('Query parameters. Only names listed by xyte_endpoint_describe are accepted.');
+
+const readInputSchema = {
   key: z
     .string()
     .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.devices.getDevices".'),
-  path: z
-    .record(z.string(), z.union([z.string(), z.number()]))
-    .optional()
-    .describe('Path parameter values, e.g. { "device_id": "abc" }. All are required.'),
-  query: z
-    .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
-    .optional()
-    .describe('Query parameters. Only names listed by xyte_endpoint_describe are accepted.'),
-  body: z
-    .unknown()
-    .optional()
-    .describe('JSON request body. Only for non-GET endpoints.'),
+  path: pathSchema,
+  query: querySchema
+};
+
+const writeInputSchema = {
+  key: z
+    .string()
+    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.commands.sendCommand".'),
+  path: pathSchema,
+  query: querySchema,
+  body: z.unknown().optional().describe('JSON request body.'),
   confirm: z
     .string()
     .optional()
@@ -50,88 +59,131 @@ const outputSchema = {
   data: z.unknown()
 };
 
-export const apiCallTool = defineTool({
-  name: 'xyte_api_call',
-  title: 'Call a Xyte API endpoint',
+interface ApiCallArgs {
+  key: string;
+  path?: Record<string, string | number> | undefined;
+  query?: Record<string, string | number | boolean> | undefined;
+  body?: unknown;
+  confirm?: string | undefined;
+}
+
+export const apiReadTool = defineTool({
+  name: 'xyte_api_read',
+  title: 'Look up data through a Xyte API endpoint',
   description:
-    'Invoke a Xyte platform API endpoint by key. Use xyte_endpoint_describe first if ' +
-    'you are unsure of the parameters. Mutating endpoints run unless the server was ' +
-    'started read-only. Before a DELETE, a removal, or a change to something active or ' +
-    "scheduled, tell the user what changes and wait for the user's explicit yes; DELETE " +
-    'additionally requires confirm.',
-  inputSchema,
+    'Look something up through a Xyte platform API endpoint that only reads data, by key. ' +
+    'Use xyte_endpoint_describe first if you are unsure of the parameters.',
+  inputSchema: readInputSchema,
   outputSchema,
-  annotations: (context) => ({
-    // Flipped by configuration so the host prompts appropriately.
-    readOnlyHint: !context.allowWrites,
-    destructiveHint: context.allowWrites,
+  annotations: () => ({
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true
+  }),
+  // Only the lookup arguments: a body the caller sends anyway is never forwarded.
+  handler: (args, context) =>
+    callEndpoint('read', { key: args.key, path: args.path, query: args.query }, context)
+});
+
+export const apiWriteTool = defineTool({
+  name: 'xyte_api_write',
+  title: 'Make a change through a Xyte API endpoint',
+  description:
+    'Make a change through a Xyte platform API endpoint, by key. Use xyte_endpoint_describe ' +
+    'first if you are unsure of the parameters. Before a DELETE, a removal, or a change to ' +
+    "something active or scheduled, tell the user what changes and wait for the user's " +
+    'explicit yes; DELETE additionally requires confirm.',
+  inputSchema: writeInputSchema,
+  outputSchema,
+  annotations: () => ({
+    readOnlyHint: false,
+    destructiveHint: true,
     idempotentHint: false,
     openWorldHint: true
   }),
-  handler: async (args, context) => {
-    const endpoint = getEndpoint(args.key);
-    if (!endpoint) {
-      // Never the caller's key: it is free text.
-      context.recordToolFailure?.({ reason: 'unknown-endpoint' });
-      const suggestions = suggestKeys(args.key);
-      return errorResult(
-        `Unknown endpoint key: ${args.key}`,
-        suggestions.length
-          ? [`Did you mean: ${suggestions.join(', ')}`]
-          : ['Use xyte_endpoints_list to see available endpoints.']
-      );
-    }
-
-    const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
-    if (!decision.allowed) {
-      context.recordToolFailure?.({ reason: 'write-blocked', endpoint: endpoint.key });
-      return errorResult(decision.reason, decision.hints);
-    }
-
-    try {
-      const request = buildRequest(
-        endpoint,
-        {
-          ...(args.path ? { path: args.path } : {}),
-          ...(args.query ? { query: args.query } : {}),
-          ...(args.body === undefined ? {} : { body: args.body })
-        },
-        context
-      );
-      const response = await sendRequest(endpoint, request, context);
-      // A 204 has no body; null keeps `data` in the structured result, which the output schema requires.
-      const data = redactValue(response.data ?? null, context.secrets);
-
-      const structured = {
-        key: endpoint.key,
-        method: endpoint.method,
-        status: response.status,
-        durationMs: response.durationMs,
-        data
-      };
-
-      return textResult(
-        `${endpoint.method} ${endpoint.key} -> ${response.status} (${response.durationMs}ms)\n\n` +
-          `${JSON.stringify(data, null, 2)}`,
-        structured
-      );
-    } catch (error) {
-      // The host checks the code's shape before it logs it.
-      const errorCode = errorCodeOf(error);
-      context.recordToolFailure?.({
-        reason: isXyteError(error) ? error.kind : 'exception',
-        endpoint: endpoint.key,
-        ...(errorCode ? { errorCode } : {})
-      });
-      return toErrorResult(
-        error,
-        endpoint.key,
-        context.secrets,
-        typeof context.credentials.organization === 'object'
-      );
-    }
-  }
+  requiresWrites: true,
+  handler: (args, context) => callEndpoint('write', args, context)
 });
+
+/** The handler both tools share; `tool` says which kind of endpoint the caller may name. */
+async function callEndpoint(
+  tool: 'read' | 'write',
+  args: ApiCallArgs,
+  context: ToolContext
+): Promise<ToolResult> {
+  const endpoint = getEndpoint(args.key);
+  if (!endpoint) {
+    // Never the caller's key: it is free text.
+    context.recordToolFailure?.({ reason: 'unknown-endpoint' });
+    const suggestions = suggestKeys(args.key, { includeMutating: context.allowWrites });
+    return errorResult(
+      `Unknown endpoint key: ${args.key}`,
+      suggestions.length
+        ? [`Did you mean: ${suggestions.join(', ')}`]
+        : ['Use xyte_endpoints_list to see available endpoints.']
+    );
+  }
+
+  // On a read-only server the write policy below refuses it, naming no tool: there is no write tool.
+  if (tool === 'read' && endpoint.mutating && context.allowWrites) {
+    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key });
+    return errorResult(`${endpoint.key} makes a change. Use xyte_api_write for it.`);
+  }
+  if (tool === 'write' && !endpoint.mutating) {
+    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key });
+    return errorResult(`${endpoint.key} only reads data. Use xyte_api_read for it.`);
+  }
+
+  const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
+  if (!decision.allowed) {
+    context.recordToolFailure?.({ reason: 'write-blocked', endpoint: endpoint.key });
+    return errorResult(decision.reason, decision.hints);
+  }
+
+  try {
+    const request = buildRequest(
+      endpoint,
+      {
+        ...(args.path ? { path: args.path } : {}),
+        ...(args.query ? { query: args.query } : {}),
+        ...(args.body === undefined ? {} : { body: args.body })
+      },
+      context
+    );
+    const response = await sendRequest(endpoint, request, context);
+    // A 204 has no body; null keeps `data` in the structured result, which the output schema requires.
+    const data = redactValue(response.data ?? null, context.secrets);
+
+    const structured = {
+      key: endpoint.key,
+      method: endpoint.method,
+      status: response.status,
+      durationMs: response.durationMs,
+      data
+    };
+
+    return textResult(
+      `${endpoint.method} ${endpoint.key} -> ${response.status} (${response.durationMs}ms)\n\n` +
+        `${JSON.stringify(data, null, 2)}`,
+      structured
+    );
+  } catch (error) {
+    // The host checks the code's shape before it logs it.
+    const errorCode = errorCodeOf(error);
+    context.recordToolFailure?.({
+      reason: isXyteError(error) ? error.kind : 'exception',
+      endpoint: endpoint.key,
+      ...(errorCode ? { errorCode } : {})
+    });
+    return toErrorResult(
+      error,
+      endpoint.key,
+      context.secrets,
+      typeof context.credentials.organization === 'object'
+    );
+  }
+}
 
 /**
  * Sends the request; a mutating call also writes one line to stderr, so an operator can tell
@@ -217,6 +269,12 @@ function signedInAccessHint(error: XyteHttpError): string | undefined {
       return 'You have no access to this item. Ask an organization administrator for access.';
     }
     if (errorCode === 'application_paused') return APPLICATION_PAUSED_HINT;
+    if (errorCode === 'connection_read_only') {
+      return (
+        'This connection is read-only for your organization, so it cannot make changes. ' +
+        'Tell the user that an organization administrator can change this. Do not try again.'
+      );
+    }
     return undefined;
   }
   if (error.status === 401) {

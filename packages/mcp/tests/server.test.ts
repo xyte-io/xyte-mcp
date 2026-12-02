@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
 import { XyteError, XyteHttpError } from '../src/http/errors.js';
 import { createServer, TOOLS, type ToolCallRecord } from '../src/server.js';
 import { textResult, type AnyToolDefinition } from '../src/tools/types.js';
@@ -11,14 +12,7 @@ import type { HttpRequest } from '../src/http/client.js';
 
 /** One tool call over an in-memory MCP connection. */
 async function callTool(server: McpServer, name: string, args: Record<string, unknown>): Promise<void> {
-  const client = new Client({ name: 'test', version: '0.0.0' });
-  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
-  try {
-    await client.callTool({ name, arguments: args });
-  } finally {
-    await client.close();
-  }
+  await withClient(server, (client) => client.callTool({ name, arguments: args }));
 }
 
 /** One tool call; returns what the hook saw. */
@@ -52,18 +46,95 @@ async function withTestTool<T>(
   }
 }
 
+/** Connects a client and hands it to `run`. */
+async function withClient<T>(server: McpServer, run: (client: Client) => Promise<T>): Promise<T> {
+  const client = new Client({ name: 'test', version: '0.0.0' });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+  try {
+    return await run(client);
+  } finally {
+    await client.close();
+  }
+}
+
 function hubRequest(endpointKey: string): HttpRequest {
   return { method: 'GET', url: 'https://hub.invalid/x', headers: {}, endpointKey };
 }
 
+describe('createServer tools and instructions', () => {
+  const LOOKUPS = listEndpoints({ includeMutating: false }).length;
+  const ALL = allEndpoints().length;
+
+  it('lists only the three lookup tools on a read-only server', async () => {
+    const tools = await withClient(createServer(testContext({ allowWrites: false })), (client) => client.listTools());
+    expect(tools.tools.map((tool) => tool.name)).toEqual([
+      'xyte_endpoints_list',
+      'xyte_endpoint_describe',
+      'xyte_api_read'
+    ]);
+  });
+
+  it('lists the four tools on a write-enabled server', async () => {
+    const tools = await withClient(createServer(testContext({ allowWrites: true })), (client) => client.listTools());
+    expect(tools.tools.map((tool) => tool.name)).toEqual([
+      'xyte_endpoints_list',
+      'xyte_endpoint_describe',
+      'xyte_api_read',
+      'xyte_api_write'
+    ]);
+  });
+
+  it('answers xyte_api_write on a read-only server as an unknown tool, with no hub call and no log record', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records: ToolCallRecord[] = [];
+    const server = createServer(testContext({ http, allowWrites: false }), {
+      onToolCall: (record) => records.push(record)
+    });
+    const result = await withClient(server, (client) =>
+      client.callTool({
+        name: 'xyte_api_write',
+        arguments: { key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: {} }
+      })
+    );
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Tool xyte_api_write not found');
+    expect(http.calls).toHaveLength(0);
+    expect(records).toEqual([]);
+  });
+
+  it('names only the read tool and counts only lookups in the read-only instructions', async () => {
+    const instructions = await withClient(createServer(testContext({ allowWrites: false })), async (client) =>
+      client.getInstructions()
+    );
+    expect(instructions).toContain(`Xyte platform API access over ${LOOKUPS} public endpoints.`);
+    expect(instructions).toContain(
+      'Start with xyte_endpoints_list to find an endpoint, then xyte_endpoint_describe to check its ' +
+        'parameters, then xyte_api_read to look something up.'
+    );
+    expect(instructions).toContain('set up to look only');
+    expect(instructions).not.toContain('xyte_api_write');
+  });
+
+  it('names both tools and counts every endpoint in the write-enabled instructions', async () => {
+    const instructions = await withClient(createServer(testContext({ allowWrites: true })), async (client) =>
+      client.getInstructions()
+    );
+    expect(instructions).toContain(`Xyte platform API access over ${ALL} public endpoints.`);
+    expect(instructions).toContain(
+      'then xyte_api_read to look something up, or xyte_api_write to make a change.'
+    );
+  });
+});
+
 describe('createServer onToolCall', () => {
   it('reports the tool, the hub endpoint and its status for a successful call', async () => {
-    const records = await callWithHook(testContext(), 'xyte_api_call', {
+    const records = await callWithHook(testContext(), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevices',
         status: 200,
         isError: false,
@@ -74,12 +145,12 @@ describe('createServer onToolCall', () => {
 
   it('reports the hub status of a failed call as an error', async () => {
     const http = stubHttp(() => new XyteHttpError(429, 'Too Many Requests', {}, 'k'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevices',
         status: 429,
         isError: true,
@@ -99,12 +170,12 @@ describe('createServer onToolCall', () => {
 
   it('reports a network error as an error with the endpoint and no status', async () => {
     const http = stubHttp(() => new XyteError('network', 'connection reset'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
-      tool: 'xyte_api_call',
+      tool: 'xyte_api_read',
       endpoint: 'organization.devices.getDevices',
       isError: true,
       reason: 'network'
@@ -270,7 +341,7 @@ describe('createServer onToolCall', () => {
 });
 
 describe('createServer onToolCall: failure reasons', () => {
-  it.each(['xyte_api_call', 'xyte_endpoint_describe'])(
+  it.each(['xyte_api_read', 'xyte_api_write', 'xyte_endpoint_describe'])(
     'reports an unknown key from %s as unknown-endpoint, never echoing the key',
     async (tool) => {
       const records = await callWithHook(testContext(), tool, { key: 'organization.devices.secret-ish-typo' });
@@ -283,15 +354,14 @@ describe('createServer onToolCall: failure reasons', () => {
 
   it('reports a write-policy refusal as write-blocked, with the refused endpoint', async () => {
     const http = stubHttp(() => ({ data: {} }));
-    const records = await callWithHook(testContext({ http, allowWrites: false }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http, allowWrites: false }), 'xyte_api_read', {
       key: 'organization.devices.deleteDevice',
-      path: { device_id: 'd1' },
-      confirm: 'organization.devices.deleteDevice'
+      path: { device_id: 'd1' }
     });
     expect(http.calls).toHaveLength(0);
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.deleteDevice',
         isError: true,
         reason: 'write-blocked',
@@ -300,16 +370,55 @@ describe('createServer onToolCall: failure reasons', () => {
     ]);
   });
 
+  it.each([
+    ['xyte_api_read', 'organization.commands.sendCommand'],
+    ['xyte_api_write', 'organization.devices.getDevices']
+  ])('reports a key sent to the wrong tool (%s, %s) as validation, with the endpoint', async (tool, key) => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records = await callWithHook(testContext({ http }), tool, { key, path: { device_id: 'd1' } });
+    expect(http.calls).toHaveLength(0);
+    expect(records).toEqual([
+      { tool, endpoint: key, isError: true, reason: 'validation', durationMs: expect.any(Number) }
+    ]);
+  });
+
+  it('reports describe of a mutating key on a read-only server as validation (nothing was attempted), with the endpoint', async () => {
+    const records = await callWithHook(testContext({ allowWrites: false }), 'xyte_endpoint_describe', {
+      key: 'organization.commands.sendCommand'
+    });
+    expect(records).toEqual([
+      {
+        tool: 'xyte_endpoint_describe',
+        endpoint: 'organization.commands.sendCommand',
+        isError: true,
+        reason: 'validation',
+        durationMs: expect.any(Number)
+      }
+    ]);
+  });
+
+  it('reports a DELETE without confirm through xyte_api_write as write-blocked', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_write', {
+      key: 'organization.devices.deleteDevice',
+      path: { device_id: 'd1' }
+    });
+    expect(http.calls).toHaveLength(0);
+    expect(records).toMatchObject([
+      { tool: 'xyte_api_write', endpoint: 'organization.devices.deleteDevice', reason: 'write-blocked' }
+    ]);
+  });
+
   it('reports an argument refused before any hub call as validation, with the endpoint', async () => {
     const http = stubHttp(() => ({ data: {} }));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevice',
       path: { device_id: '../users' }
     });
     expect(http.calls).toHaveLength(0);
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevice',
         isError: true,
         reason: 'validation',
@@ -322,12 +431,12 @@ describe('createServer onToolCall: failure reasons', () => {
     const http = stubHttp(
       () => new XyteHttpError(403, 'Forbidden', { error_code: 'no_access_to_resource', message: 'nope' }, 'k')
     );
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevices',
         status: 403,
         isError: true,
@@ -341,7 +450,7 @@ describe('createServer onToolCall: failure reasons', () => {
   it('keeps a hub error_code of exactly 64 characters', async () => {
     const errorCode = 'a'.repeat(64);
     const http = stubHttp(() => new XyteHttpError(400, 'Bad Request', { error_code: errorCode }, 'k'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toMatchObject([{ status: 400, reason: 'http', errorCode }]);
@@ -355,7 +464,7 @@ describe('createServer onToolCall: failure reasons', () => {
     ['not a string', 42]
   ])('leaves out an error_code that is not an identifier (%s)', async (_label, errorCode) => {
     const http = stubHttp(() => new XyteHttpError(400, 'Bad Request', { error_code: errorCode }, 'k'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toMatchObject([{ status: 400, reason: 'http' }]);
@@ -366,12 +475,12 @@ describe('createServer onToolCall: failure reasons', () => {
     const http = stubHttp(
       () => new XyteHttpError(502, 'Bad Gateway', '<html><body>upstream-body-text</body></html>', 'k')
     );
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevices',
         status: 502,
         isError: true,
@@ -384,12 +493,12 @@ describe('createServer onToolCall: failure reasons', () => {
 
   it('reports a hub call that timed out as timeout, with no status', async () => {
     const http = stubHttp(() => new XyteError('timeout', 'timed out'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'organization.devices.getDevices',
         isError: true,
         reason: 'timeout',
@@ -400,7 +509,7 @@ describe('createServer onToolCall: failure reasons', () => {
 
   it('reports a non-Xyte error from the hub client as exception', async () => {
     const http = stubHttp(() => new Error('socket hang up'));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'organization.devices.getDevices'
     });
     expect(records).toMatchObject([
@@ -421,7 +530,7 @@ describe('createServer onToolCall: failure reasons', () => {
       [42, 'Error']
     ] as const) {
       const http = stubHttp(() => withCode(code));
-      const [record] = await callWithHook(testContext({ http }), 'xyte_api_call', {
+      const [record] = await callWithHook(testContext({ http }), 'xyte_api_read', {
         key: 'organization.devices.getDevices'
       });
       expect(record).toMatchObject({ reason: 'exception' });
@@ -432,13 +541,13 @@ describe('createServer onToolCall: failure reasons', () => {
 
   it('reports a partner endpoint with no partner key as config, with the endpoint', async () => {
     const http = stubHttp(() => ({ data: {} }));
-    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
       key: 'partner.coupons.getCoupons'
     });
     expect(http.calls).toHaveLength(0);
     expect(records).toEqual([
       {
-        tool: 'xyte_api_call',
+        tool: 'xyte_api_read',
         endpoint: 'partner.coupons.getCoupons',
         isError: true,
         reason: 'config',
@@ -474,7 +583,7 @@ describe('createServer write log line', () => {
     try {
       const context = testContext({ http: stubHttp(() => ({ status: 201, data: {} })) });
       const server = hooks ? createServer(context, { onToolCall: () => undefined }) : createServer(context);
-      await callTool(server, 'xyte_api_call', WRITE);
+      await callTool(server, 'xyte_api_write', WRITE);
     } finally {
       spy.mockRestore();
     }

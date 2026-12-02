@@ -6,7 +6,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
-import { endpointCount } from '@xyteai/mcp/catalog/catalog.js';
+import { usableEndpointCount } from '@xyteai/mcp/catalog/catalog.js';
 import {
   DEFAULT_HUB_URL,
   resolveConfig,
@@ -449,7 +449,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
 
   const auth = oauth ? `oauth (${oauth.issuerUrl}, sign-in: hub oauth)` : 'static bearer';
   log(
-    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${endpointCount()} endpoints, ` +
+    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${usableEndpointCount(config.allowWrites)} endpoints, ` +
       `auth: ${auth}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
   );
   if (config.baseUrls.hub !== DEFAULT_HUB_URL) {

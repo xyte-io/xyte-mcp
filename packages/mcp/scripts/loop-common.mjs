@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { URL } from 'node:url';
+import { URL, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -75,6 +75,7 @@ export function startLoop(loopName) {
   // Checked here, after the caller's own env checks, so those run without a build.
   async function startMcpServerClient(partnerApiKey, extraEnv = {}) {
     if (!existsSync(ENTRY)) fail(`not built; run npm run build (missing ${ENTRY}).`);
+    const { getEndpoint } = await import(pathToFileURL(path.join(path.dirname(ENTRY), 'catalog', 'catalog.js')).href);
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [ENTRY],
@@ -85,12 +86,16 @@ export function startLoop(loopName) {
     transport.stderr?.on('data', (chunk) => stderr.push(String(chunk)));
     const client = new Client({ name: `xyte-mcp-${loopName.replaceAll(' ', '-')}`, version: '0' });
     await client.connect(transport);
+    // A read-only server does not list the write tool; its read tool then refuses write keys.
+    const { tools } = await client.listTools();
+    const writeToolListed = tools.some((tool) => tool.name === 'xyte_api_write');
     const server = { client, stderr, call, writes: 0 };
     servers.push(server);
 
     async function call(endpointKey, args = {}) {
-      const isWrite = !endpointKey.split('.').pop().startsWith('get');
-      const result = await client.callTool({ name: 'xyte_api_call', arguments: { key: endpointKey, ...args } });
+      const isWrite = getEndpoint(endpointKey)?.mutating === true;
+      const name = isWrite && writeToolListed ? 'xyte_api_write' : 'xyte_api_read';
+      const result = await client.callTool({ name, arguments: { key: endpointKey, ...args } });
       const text = result.content?.[0]?.text ?? '';
       const status = result.isError ? Number(/failed: (\d{3})/.exec(text)?.[1] ?? 0) : result.structuredContent?.status;
       // Status 0 = no HTTP status: refused, invalid or a network failure (logged as status=error, not counted).

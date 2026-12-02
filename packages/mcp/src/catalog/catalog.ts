@@ -29,8 +29,9 @@ export function allEndpoints(): readonly EndpointSpec[] {
   return ENDPOINTS;
 }
 
-export function endpointCount(): number {
-  return ENDPOINTS.length;
+/** Endpoints this server can call: every one when writes are on, else only the lookups. */
+export function usableEndpointCount(allowWrites: boolean): number {
+  return allowWrites ? ENDPOINTS.length : ENDPOINTS.filter((endpoint) => !endpoint.mutating).length;
 }
 
 export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
@@ -63,13 +64,17 @@ export function listGroups(namespace?: Namespace): string[] {
 
 /**
  * Keys closest to `key` by simple token overlap — used to make an
- * unknown-endpoint error actionable instead of a dead end.
+ * unknown-endpoint error actionable instead of a dead end. A read-only server
+ * passes `includeMutating: false`, so it never suggests a key it refuses.
  */
-export function suggestKeys(key: string, limit = 5): string[] {
+export function suggestKeys(
+  key: string,
+  { includeMutating = true, limit = 5 }: { includeMutating?: boolean; limit?: number } = {}
+): string[] {
   const needle = key.toLowerCase();
   const tokens = needle.split('.').filter(Boolean);
 
-  return ENDPOINTS.map((endpoint) => {
+  return listEndpoints({ includeMutating }).map((endpoint) => {
     const candidate = endpoint.key.toLowerCase();
     let score = 0;
     if (candidate.includes(needle)) score += 10;

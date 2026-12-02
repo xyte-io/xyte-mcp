@@ -7,6 +7,7 @@ import { XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { MemoryOAuthStore } from '../src/oauth/store.js';
 import { startHttpServer } from '../src/transports/http.js';
+import { allEndpoints, listEndpoints } from '@xyteai/mcp/catalog/catalog.js';
 import { createTestSchema, listDevices, newTokenKey, serverEnv, signIn, startFakeHub } from './support/two-process.js';
 
 /**
@@ -331,10 +332,42 @@ describe('http transport', () => {
 
     const tools = ((await raw.json()) as JsonRpcResponse).result?.tools as Array<{ name: string }>;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
-      'xyte_api_call',
+      'xyte_api_read',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);
+  });
+
+  it('lists the write tool too when writes are enabled', async () => {
+    const server = await start({ XYTE_MCP_ALLOW_WRITES: '1' });
+    const response = await server.call(1, 'tools/list');
+    const tools = response.result?.tools as Array<{ name: string }>;
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'xyte_api_read',
+      'xyte_api_write',
+      'xyte_endpoint_describe',
+      'xyte_endpoints_list'
+    ]);
+  });
+
+  it('answers xyte_api_write as an unknown tool by default, and logs no tool call', async () => {
+    const server = await start();
+    const response = await server.call(1, 'tools/call', {
+      name: 'xyte_api_write',
+      arguments: { key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: {} }
+    });
+    const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('Tool xyte_api_write not found');
+    expect(server.stderr.join('')).not.toContain('"event":"tool_call"');
+  });
+
+  it.each([
+    [{}, listEndpoints({ includeMutating: false }).length],
+    [{ XYTE_MCP_ALLOW_WRITES: '1' }, allEndpoints().length]
+  ])('prints the usable endpoint count at boot (%j)', async (env, count) => {
+    const server = await start(env);
+    expect(server.stderr.join('')).toContain(`/mcp — ${count} endpoints,`);
   });
 
   it('runs a discovery tool end to end', async () => {
@@ -366,17 +399,46 @@ describe('http transport', () => {
   it('refuses a mutating endpoint by default', async () => {
     const server = await start();
     const response = await server.call(3, 'tools/call', {
-      name: 'xyte_api_call',
+      name: 'xyte_api_read',
       arguments: {
         key: 'organization.commands.sendCommand',
-        path: { device_id: 'd1' },
-        body: { name: 'reboot' }
+        path: { device_id: 'd1' }
       }
     });
 
     const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('read-only');
+    expect(result.content[0]?.text).not.toContain('xyte_api_write');
+    expect(result.content[0]?.text).toContain(
+      'Tell the user that this connection is set up to look only and cannot make changes'
+    );
+  });
+
+  it('refuses a change key in xyte_api_read when writes are enabled, naming the write tool, and logs validation', async () => {
+    const server = await start({ XYTE_MCP_ALLOW_WRITES: '1' });
+    const response = await server.call(3, 'tools/call', {
+      name: 'xyte_api_read',
+      arguments: { key: 'organization.commands.sendCommand', path: { device_id: 'd1' } }
+    });
+
+    const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(
+      'organization.commands.sendCommand makes a change. Use xyte_api_write for it.'
+    );
+    await server.waitForStderr('"event":"tool_call"');
+    const line = server.stderr
+      .join('')
+      .split('\n')
+      .find((entry) => entry.includes('"event":"tool_call"'))!;
+    expect(JSON.parse(line)).toMatchObject({
+      event: 'tool_call',
+      tool: 'xyte_api_read',
+      endpoint: 'organization.commands.sendCommand',
+      outcome: 'error',
+      reason: 'validation'
+    });
   });
 
   it('enables writes only on an explicit XYTE_MCP_ALLOW_WRITES=1, and warns', async () => {
@@ -632,7 +694,7 @@ describe('http transport: rate bucket secret', () => {
     try {
       const server = await start({ XYTE_HUB_URL: hub.url, XYTE_MCP_RATE_BUCKET_SECRET: secret });
       const response = await server.call(1, 'tools/call', {
-        name: 'xyte_api_call',
+        name: 'xyte_api_read',
         arguments: { key: 'organization.devices.getDevices' }
       });
       expect((response.result as { isError?: boolean }).isError).toBeFalsy();

@@ -365,7 +365,7 @@ export function listDevices(base: string, accessToken: string): Promise<Response
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+      params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
     })
   });
 }

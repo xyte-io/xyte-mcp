@@ -15,8 +15,7 @@ const WRITE_KEY = 'organization.commands.sendCommand';
 const READ_ONLY = testContext({ allowWrites: false });
 const LOOK_ONLY_HINT =
   'Tell the user that this connection is set up to look only and cannot make changes, ' +
-  'without naming any setting or variable. Only whoever set up the connection can ' +
-  'change that — do not ask for the same call again.';
+  'without naming any setting or variable. Do not try again.';
 const CONNECTION_READ_ONLY_HINT =
   'This connection is read-only for your organization, so it cannot make changes. ' +
   'Tell the user that an organization administrator can change this. Do not try again.';
@@ -54,6 +53,12 @@ describe('xyte_endpoints_list', () => {
     expect(result.content[0]?.text).toContain('devices');
   });
 
+  it('describes its readOnly filter in plain words', () => {
+    expect(endpointsListTool.inputSchema.readOnly.description).toBe(
+      'When true, list only endpoints that only read data.'
+    );
+  });
+
   it('is annotated read-only', () => {
     expect(endpointsListTool.annotations(testContext()).readOnlyHint).toBe(true);
   });
@@ -75,15 +80,15 @@ describe('xyte_endpoints_list', () => {
     expect((posts.structuredContent as { count: number }).count).toBe(0);
   });
 
-  const NO_CHANGES_LINE = 'Endpoints that make a change are not available on this connection.';
+  const NO_CHANGES_LINE = `Endpoints that make a change are not available on this connection. ${LOOK_ONLY_HINT}`;
 
   it.each([{ method: 'POST' as const }, { search: 'deleteDevice' }])(
     'says changes are not available when only write endpoints match on a read-only server (%j)',
     async (filter) => {
       const result = await endpointsListTool.handler(filter, READ_ONLY);
-      expect(result.content[0]?.text).toMatch(
-        new RegExp(`^No endpoints matched\\.\\n\\n${NO_CHANGES_LINE}\\n\\nAvailable groups: `)
-      );
+      expect(result.content[0]?.text?.startsWith(
+        `No endpoints matched.\n\n${NO_CHANGES_LINE}\n\nAvailable groups: `
+      )).toBe(true);
     }
   );
 
@@ -192,9 +197,18 @@ describe('xyte_endpoint_describe', () => {
     expect(readOnly.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
   });
 
-  it('names xyte_api_read and xyte_api_write in its description', () => {
-    expect(endpointDescribeTool.description).toContain('xyte_api_read');
-    expect(endpointDescribeTool.description).toContain('xyte_api_write');
+  it('names no run tool in its description, so it holds on a read-only server too', () => {
+    expect(endpointDescribeTool.description).toBe(
+      'Show the full contract for one endpoint: required path parameters, accepted query parameters, ' +
+        'body shape and which credential it needs. Call this before you run an endpoint when you are ' +
+        'unsure of its arguments.'
+    );
+  });
+
+  it.each([true, false])('names the read tool for a lookup, never the write tool (writes: %s)', async (allowWrites) => {
+    const result = await endpointDescribeTool.handler({ key: READ_KEY }, testContext({ allowWrites }));
+    expect(result.content[0]?.text).toContain('\nRun it with xyte_api_read.');
+    expect(result.content[0]?.text).not.toContain('xyte_api_write');
   });
 
   it('tells the caller to pass confirm for a DELETE when writes are on', async () => {
@@ -265,6 +279,10 @@ describe('xyte_api_read and xyte_api_write: the split', () => {
     const decision = evaluateWritePolicy(getEndpoint(WRITE_KEY)!, undefined, false);
     if (decision.allowed) throw new Error('expected a refusal');
     expect(result).toEqual(errorResult(decision.reason, decision.hints));
+    expect(decision.hints).toEqual([
+      LOOK_ONLY_HINT,
+      'Endpoints that only read data remain available — find one with xyte_endpoints_list.'
+    ]);
     expect(result.content[0]?.text).not.toContain('xyte_api_write');
     expect(http.calls).toHaveLength(0);
   });

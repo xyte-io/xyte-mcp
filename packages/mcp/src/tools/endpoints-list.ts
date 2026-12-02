@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
+import { LOOK_ONLY_HINT } from '../write-policy.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
@@ -22,7 +23,7 @@ const inputSchema = {
   readOnly: z
     .boolean()
     .optional()
-    .describe('When true, list only non-mutating (GET) endpoints.')
+    .describe('When true, list only endpoints that only read data.')
 };
 
 const outputSchema = {
@@ -84,7 +85,9 @@ export const endpointsListTool = defineTool({
       const onlyChangesMatched = !context.allowWrites && listEndpoints(filter).length > 0;
       return textResult(
         'No endpoints matched.\n\n' +
-          (onlyChangesMatched ? 'Endpoints that make a change are not available on this connection.\n\n' : '') +
+          (onlyChangesMatched
+            ? `Endpoints that make a change are not available on this connection. ${LOOK_ONLY_HINT}\n\n`
+            : '') +
           `Available groups: ${listGroups().join(', ')}`,
         structured
       );

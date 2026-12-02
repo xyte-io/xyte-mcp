@@ -248,7 +248,7 @@ nothing, the problem is the host registration, not the server.
 built server and checks each result: percent, fixed-amount and code coupons, tagging customers,
 changing, deactivating and deleting coupons, removing a tag, and the lists. It also checks that
 another partner sees and changes nothing, that coupon calls return 403 without store coupons,
-that read-only mode lists no write tool and refuses every write, and that the write log holds no key or body.
+that read-only mode refuses every write, and that the write log holds no key or body.
 
 It **writes** (every name it creates carries a run id), so it refuses to start without an
 explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.

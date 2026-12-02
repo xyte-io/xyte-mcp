@@ -3,8 +3,7 @@ import type { EndpointSpec } from './catalog/types.js';
 /** The model repeats hints to the user, so no setting names here. */
 export const LOOK_ONLY_HINT =
   'Tell the user that this connection is set up to look only and cannot make changes, ' +
-  'without naming any setting or variable. Only whoever set up the connection can ' +
-  'change that — do not ask for the same call again.';
+  'without naming any setting or variable. Do not try again.';
 
 export type WriteDecision =
   | { allowed: true }
@@ -36,7 +35,7 @@ export function evaluateWritePolicy(
         'and this server is running read-only.',
       hints: [
         LOOK_ONLY_HINT,
-        'Read-only endpoints remain available — use xyte_endpoints_list with readOnly: true.'
+        'Endpoints that only read data remain available — find one with xyte_endpoints_list.'
       ]
     };
   }

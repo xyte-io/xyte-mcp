@@ -31,7 +31,7 @@ export const endpointDescribeTool = defineTool({
   description:
     'Show the full contract for one endpoint: required path parameters, accepted ' +
     'query parameters, body shape and which credential it needs. Call this before ' +
-    'xyte_api_read or xyte_api_write when you are unsure of an endpoint\'s arguments.',
+    'you run an endpoint when you are unsure of its arguments.',
   inputSchema,
   outputSchema,
   annotations: () => ({
@@ -101,7 +101,7 @@ export const endpointDescribeTool = defineTool({
         ? `\nThis endpoint mutates data. Writes are enabled; run it with xyte_api_write${
             requiresConfirm ? ` and pass confirm: "${endpoint.key}".` : '.'
           }`
-        : ''
+        : '\nRun it with xyte_api_read.'
     ].filter(Boolean);
 
     return textResult(lines.join('\n'), structured);

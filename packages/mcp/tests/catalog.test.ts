@@ -1,16 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   allEndpoints,
-  endpointCount,
   getEndpoint,
   listEndpoints,
   listGroups,
-  suggestKeys
+  suggestKeys,
+  usableEndpointCount
 } from '../src/catalog/catalog.js';
 
 describe('generated catalog', () => {
   it('loads a non-trivial number of endpoints', () => {
-    expect(endpointCount()).toBeGreaterThan(50);
+    expect(usableEndpointCount(true)).toBeGreaterThan(50);
+  });
+
+  it('counts every endpoint on a write-enabled server and only the lookups on a read-only one', () => {
+    expect(usableEndpointCount(true)).toBe(allEndpoints().length);
+    expect(usableEndpointCount(false)).toBe(allEndpoints().filter((endpoint) => !endpoint.mutating).length);
+    expect(usableEndpointCount(false)).toBeLessThan(usableEndpointCount(true));
   });
 
   it('marks exactly the non-get actions as mutating, which the live loops count writes by', () => {
@@ -120,7 +126,7 @@ describe('listEndpoints', () => {
   });
 
   it('returns everything when unfiltered', () => {
-    expect(listEndpoints()).toHaveLength(endpointCount());
+    expect(listEndpoints()).toHaveLength(usableEndpointCount(true));
   });
 });
 
@@ -133,6 +139,14 @@ describe('discovery helpers', () => {
     expect(suggestKeys('organization.devices.getDevice')).toContain(
       'organization.devices.getDevices'
     );
+  });
+
+  it('leaves mutating keys out of its suggestions when asked', () => {
+    const typo = 'organization.devices.deleteDevicez';
+    expect(suggestKeys(typo)).toContain('organization.devices.deleteDevice');
+    const lookups = suggestKeys(typo, { includeMutating: false });
+    expect(lookups.length).toBeGreaterThan(0);
+    expect(lookups.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
   });
 
   it('returns no suggestions for nonsense', () => {

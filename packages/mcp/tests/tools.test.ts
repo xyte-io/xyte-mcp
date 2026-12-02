@@ -1,14 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { apiCallTool } from '../src/tools/api-call.js';
+import { apiReadTool, apiWriteTool } from '../src/tools/api-call.js';
+import { evaluateWritePolicy } from '../src/write-policy.js';
+import { errorResult } from '../src/tools/types.js';
 import { endpointDescribeTool } from '../src/tools/endpoint-describe.js';
 import { endpointsListTool } from '../src/tools/endpoints-list.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '../src/http/errors.js';
 import { REDACTED } from '../src/redact.js';
+import { allEndpoints, getEndpoint, listEndpoints } from '../src/catalog/catalog.js';
 import { stubHttp, testContext } from './support/context.js';
 
 const READ_KEY = 'organization.devices.getDevices';
 const WRITE_KEY = 'organization.commands.sendCommand';
+const READ_ONLY = testContext({ allowWrites: false });
+const LOOK_ONLY_HINT =
+  'Tell the user that this connection is set up to look only and cannot make changes, ' +
+  'without naming any setting or variable. Only whoever set up the connection can ' +
+  'change that — do not ask for the same call again.';
+const CONNECTION_READ_ONLY_HINT =
+  'This connection is read-only for your organization, so it cannot make changes. ' +
+  'Tell the user that an organization administrator can change this. Do not try again.';
+
+/** The keys of a "Did you mean" line, or none. */
+function suggestedKeys(text: string | undefined): string[] {
+  const line = text?.split('\n').find((entry) => entry.includes('Did you mean: '));
+  return line ? line.split('Did you mean: ')[1]!.split(', ') : [];
+}
 
 describe('xyte_endpoints_list', () => {
   it('returns compact rows and a total', async () => {
@@ -39,6 +56,31 @@ describe('xyte_endpoints_list', () => {
 
   it('is annotated read-only', () => {
     expect(endpointsListTool.annotations(testContext()).readOnlyHint).toBe(true);
+  });
+
+  it('lists and counts only lookups on a read-only server', async () => {
+    const lookups = listEndpoints({ includeMutating: false }).length;
+    const result = await endpointsListTool.handler({}, READ_ONLY);
+    const structured = result.structuredContent as {
+      count: number;
+      totalAvailable: number;
+      endpoints: Array<{ mutating: boolean }>;
+    };
+    expect(structured.endpoints.filter((row) => row.mutating)).toEqual([]);
+    expect(structured.count).toBe(lookups);
+    expect(structured.totalAvailable).toBe(lookups);
+    expect(result.content[0]?.text).not.toContain(' write]');
+
+    const posts = await endpointsListTool.handler({ method: 'POST' }, READ_ONLY);
+    expect((posts.structuredContent as { count: number }).count).toBe(0);
+  });
+
+  it('lists and counts every endpoint, marking writes, on a write-enabled server', async () => {
+    const result = await endpointsListTool.handler({}, testContext());
+    const structured = result.structuredContent as { count: number; totalAvailable: number };
+    expect(structured.count).toBe(allEndpoints().length);
+    expect(structured.totalAvailable).toBe(allEndpoints().length);
+    expect(result.content[0]?.text).toContain(`${WRITE_KEY}  [POST write]`);
   });
 });
 
@@ -74,17 +116,53 @@ describe('xyte_endpoint_describe', () => {
     expect(result.content[0]?.text).toContain('organization.devices.');
   });
 
-  it('says a mutating endpoint will be refused when read-only', async () => {
-    const result = await endpointDescribeTool.handler(
-      { key: WRITE_KEY },
-      testContext({ allowWrites: false })
+  it('answers that changes are not available for a mutating key on a read-only server, with no contract', async () => {
+    const result = await endpointDescribeTool.handler({ key: WRITE_KEY }, READ_ONLY);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(result.content[0]?.text).toBe(
+      `${WRITE_KEY} makes a change. Changes are not available on this connection.\n\n- ${LOOK_ONLY_HINT}`
     );
-    expect(result.content[0]?.text).toContain('running read-only');
   });
 
-  it('says writes are enabled for a mutating endpoint under the default posture', async () => {
+  it('still describes a lookup on a read-only server', async () => {
+    const result = await endpointDescribeTool.handler({ key: READ_KEY }, READ_ONLY);
+    expect(result.isError).toBeUndefined();
+    expect((result.structuredContent as { key: string }).key).toBe(READ_KEY);
+  });
+
+  it('shows no example body for a lookup, even when the catalog has one', async () => {
+    const key = 'organization.getOrganizationInfo';
+    expect(getEndpoint(key)?.bodyExample).toBeTruthy();
+    const result = await endpointDescribeTool.handler({ key }, testContext());
+    expect(result.content[0]?.text).not.toContain('example body');
+    expect(result.structuredContent).not.toHaveProperty('bodyExample');
+  });
+
+  it('keeps the example body of a mutating endpoint', async () => {
     const result = await endpointDescribeTool.handler({ key: WRITE_KEY }, testContext());
-    expect(result.content[0]?.text).toContain('Writes are enabled');
+    expect(result.content[0]?.text).toContain('example body');
+    expect(result.structuredContent).toHaveProperty('bodyExample');
+  });
+
+  it('names the write tool for a mutating endpoint under the default posture', async () => {
+    const result = await endpointDescribeTool.handler({ key: WRITE_KEY }, testContext());
+    expect(result.content[0]?.text).toContain('Writes are enabled; run it with xyte_api_write.');
+  });
+
+  it('leaves write keys out of its suggestions on a read-only server', async () => {
+    const typo = 'organization.devices.deleteDevicez';
+    const writeEnabled = suggestedKeys((await endpointDescribeTool.handler({ key: typo }, testContext())).content[0]?.text);
+    expect(writeEnabled.some((key) => getEndpoint(key)?.mutating)).toBe(true);
+
+    const readOnly = suggestedKeys((await endpointDescribeTool.handler({ key: typo }, READ_ONLY)).content[0]?.text);
+    expect(readOnly.length).toBeGreaterThan(0);
+    expect(readOnly.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
+  });
+
+  it('names xyte_api_read and xyte_api_write in its description', () => {
+    expect(endpointDescribeTool.description).toContain('xyte_api_read');
+    expect(endpointDescribeTool.description).toContain('xyte_api_write');
   });
 
   it('tells the caller to pass confirm for a DELETE when writes are on', async () => {
@@ -95,14 +173,113 @@ describe('xyte_endpoint_describe', () => {
     );
     const structured = result.structuredContent as { requiresConfirm: boolean };
     expect(structured.requiresConfirm).toBe(true);
-    expect(result.content[0]?.text).toContain('confirm:');
+    expect(result.content[0]?.text).toContain(
+      'Writes are enabled; run it with xyte_api_write and pass confirm: "organization.devices.deleteDevice".'
+    );
   });
 });
 
-describe('xyte_api_call', () => {
+describe('xyte_api_read and xyte_api_write: the split', () => {
+  it('gives the read tool no body and no confirm', () => {
+    expect(Object.keys(apiReadTool.inputSchema).sort()).toEqual(['key', 'path', 'query']);
+    expect(Object.keys(apiWriteTool.inputSchema).sort()).toEqual(['body', 'confirm', 'key', 'path', 'query']);
+  });
+
+  it('describes the read tool as a lookup, with no word on bodies, confirm or DELETE', () => {
+    for (const text of [apiReadTool.title, apiReadTool.description]) {
+      expect(text).not.toMatch(/body|confirm|DELETE/i);
+    }
+    expect(apiWriteTool.description).toContain("explicit yes");
+    expect(apiWriteTool.description).toContain('DELETE additionally requires confirm');
+    expect(apiWriteTool.description).not.toContain('read-only');
+    expect(apiWriteTool.inputSchema.body.description).toBe('JSON request body.');
+  });
+
+  it.each([true, false])('annotates each tool the same whatever the write posture (writes: %s)', (allowWrites) => {
+    const context = testContext({ allowWrites });
+    expect(apiReadTool.annotations(context)).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    });
+    expect(apiWriteTool.annotations(context)).toEqual({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    });
+  });
+
+  it('registers only the write tool as needing writes', () => {
+    expect(apiWriteTool.requiresWrites).toBe(true);
+    expect(apiReadTool.requiresWrites).toBeUndefined();
+  });
+
+  it('refuses a mutating key in the read tool on a write-enabled server, naming the write tool, without calling out', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiReadTool.handler({ key: WRITE_KEY, path: { device_id: 'd1' } }, testContext({ http }));
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(`${WRITE_KEY} makes a change. Use xyte_api_write for it.`);
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('refuses a mutating key in the read tool on a read-only server with the look-only refusal, naming no tool', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiReadTool.handler(
+      { key: WRITE_KEY, path: { device_id: 'd1' } },
+      testContext({ http, allowWrites: false })
+    );
+    const decision = evaluateWritePolicy(getEndpoint(WRITE_KEY)!, undefined, false);
+    if (decision.allowed) throw new Error('expected a refusal');
+    expect(result).toEqual(errorResult(decision.reason, decision.hints));
+    expect(result.content[0]?.text).not.toContain('xyte_api_write');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('refuses a lookup key in the write tool, naming the read tool, without calling out', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiWriteTool.handler({ key: READ_KEY }, testContext({ http }));
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(`${READ_KEY} only reads data. Use xyte_api_read for it.`);
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('never forwards a body sent to the read tool', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const args = { key: READ_KEY, body: { name: 'sneaky' } } as Parameters<typeof apiReadTool.handler>[0];
+    const result = await apiReadTool.handler(args, testContext({ http }));
+    expect(result.isError).toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+    expect(http.calls[0]?.body).toBeUndefined();
+  });
+
+  it('refuses a DELETE without confirm through the write tool', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiWriteTool.handler(
+      { key: 'organization.devices.deleteDevice', path: { device_id: 'd1' } },
+      testContext({ http })
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('deletes require explicit confirmation');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('leaves write keys out of the read tool suggestions on a read-only server', async () => {
+    const typo = 'organization.devices.deleteDevicez';
+    const writeEnabled = suggestedKeys((await apiReadTool.handler({ key: typo }, testContext())).content[0]?.text);
+    expect(writeEnabled.some((key) => getEndpoint(key)?.mutating)).toBe(true);
+
+    const readOnly = suggestedKeys((await apiReadTool.handler({ key: typo }, READ_ONLY)).content[0]?.text);
+    expect(readOnly.length).toBeGreaterThan(0);
+    expect(readOnly.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
+  });
+});
+
+describe('xyte_api_read and xyte_api_write: calls', () => {
   it('calls a read endpoint and returns the payload', async () => {
     const http = stubHttp(() => ({ status: 200, data: { devices: [{ id: 'd1' }] } }));
-    const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
 
     expect(result.isError).toBeUndefined();
     expect(http.calls).toHaveLength(1);
@@ -114,8 +291,8 @@ describe('xyte_api_call', () => {
 
   it('refuses a mutating endpoint in read-only mode, without calling out', async () => {
     const http = stubHttp(() => ({ data: {} }));
-    const result = await apiCallTool.handler(
-      { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
+    const result = await apiReadTool.handler(
+      { key: WRITE_KEY, path: { device_id: 'd1' } },
       testContext({ http, allowWrites: false })
     );
 
@@ -126,7 +303,7 @@ describe('xyte_api_call', () => {
 
   it('performs the mutating call under the default write posture', async () => {
     const http = stubHttp(() => ({ status: 201, data: { id: 'cmd1' } }));
-    const result = await apiCallTool.handler(
+    const result = await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http })
     );
@@ -139,7 +316,7 @@ describe('xyte_api_call', () => {
 
   it('returns data: null for a 204 with no body, so the result matches the output schema', async () => {
     const http = stubHttp(() => ({ status: 204, statusText: 'No Content', data: undefined }));
-    const result = await apiCallTool.handler(
+    const result = await apiWriteTool.handler(
       { key: 'partner.coupons.deleteCoupon', path: { id: 'c1' }, confirm: 'partner.coupons.deleteCoupon' },
       testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } })
     );
@@ -147,14 +324,14 @@ describe('xyte_api_call', () => {
     expect(result.isError).toBeUndefined();
     const structured = JSON.parse(JSON.stringify(result.structuredContent)) as Record<string, unknown>;
     expect(structured).toHaveProperty('data', null);
-    expect(z.object(apiCallTool.outputSchema ?? {}).safeParse(structured).success).toBe(true);
+    expect(z.object(apiWriteTool.outputSchema ?? {}).safeParse(structured).success).toBe(true);
   });
 
   it('hints that the endpoint is missing on this hub when the hub does not know the path', async () => {
     const http = stubHttp(
       () => new XyteHttpError(404, 'Not Found', { error: 'Requested path /core/v1/partner/coupons does not exist' }, 'partner.coupons.getCoupons')
     );
-    const result = await apiCallTool.handler(
+    const result = await apiReadTool.handler(
       { key: 'partner.coupons.getCoupons' },
       testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } })
     );
@@ -165,14 +342,14 @@ describe('xyte_api_call', () => {
   });
 
   it('refuses an unknown endpoint with suggestions', async () => {
-    const result = await apiCallTool.handler({ key: 'organization.devices.list' }, testContext());
+    const result = await apiReadTool.handler({ key: 'organization.devices.list' }, testContext());
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('Unknown endpoint key');
   });
 
   it('surfaces a validation failure without calling out', async () => {
     const http = stubHttp(() => ({ data: {} }));
-    const result = await apiCallTool.handler(
+    const result = await apiReadTool.handler(
       { key: READ_KEY, query: { not_a_param: 1 } },
       testContext({ http })
     );
@@ -185,7 +362,7 @@ describe('xyte_api_call', () => {
     const http = stubHttp(
       () => new XyteHttpError(401, 'Unauthorized', { error: 'bad key' }, READ_KEY)
     );
-    const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('401');
     expect(result.content[0]?.text).toContain('revoked');
@@ -200,17 +377,25 @@ describe('xyte_api_call', () => {
     'You have no access to this item. Ask an organization administrator for access.';
   const SIGN_IN_HINT =
     'The Xyte sign-in behind this connection has ended. Reconnect the Xyte connector to sign in again.';
-  const SIGNED_IN_HINTS = [IDS_HINT, ADMIN_HINT, NO_ACCESS_HINT, SIGN_IN_HINT, APPLICATION_PAUSED_HINT];
+  const SIGNED_IN_HINTS = [
+    IDS_HINT,
+    ADMIN_HINT,
+    NO_ACCESS_HINT,
+    SIGN_IN_HINT,
+    APPLICATION_PAUSED_HINT,
+    CONNECTION_READ_ONLY_HINT
+  ];
 
   it.each([401, 403])('keeps the API-key hint on %i in API-key mode', async (status) => {
     const http = stubHttp(() => new XyteHttpError(status, 'Denied', { error: 'nope' }, READ_KEY));
-    const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
     expect(result.content[0]?.text).toContain(API_KEY_HINT);
   });
 
   it.each([
     [403, { error_code: 'organization_administrator_required', error: 'x' }, undefined],
     [403, { error_code: 'application_paused', error: 'x' }, undefined],
+    [403, { error_code: 'connection_read_only', error: 'x' }, undefined],
     [401, { error: 'x' }, 'Bearer error="invalid_token"']
   ])(
     'gives only the API-key hint on %i %j %s in API-key mode',
@@ -218,7 +403,7 @@ describe('xyte_api_call', () => {
       const http = stubHttp(
         () => new XyteHttpError(status, 'Denied', body, READ_KEY, wwwAuthenticate)
       );
-      const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+      const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
       const text = result.content[0]?.text;
       expect(text).toContain(API_KEY_HINT);
       for (const hint of SIGNED_IN_HINTS) expect(text).not.toContain(hint);
@@ -230,7 +415,7 @@ describe('xyte_api_call', () => {
     ['signed in', { organization: { accessToken: 'xoat_abcdef123456' } }]
   ])('tells the model to wait on a hub 429 (%s)', async (_mode, credentials) => {
     const http = stubHttp(() => new XyteHttpError(429, 'Too Many Requests', {}, READ_KEY));
-    const result = await apiCallTool.handler(
+    const result = await apiReadTool.handler(
       { key: READ_KEY },
       testContext({ http, ...(credentials ? { credentials } : {}) })
     );
@@ -247,7 +432,7 @@ describe('xyte_api_call', () => {
     ['signed in', { organization: { accessToken: 'xoat_abcdef123456' } }]
   ])('gives a hub 302 no hint (%s)', async (_mode, credentials) => {
     const http = stubHttp(() => new XyteHttpError(302, 'Found', {}, READ_KEY));
-    const result = await apiCallTool.handler(
+    const result = await apiReadTool.handler(
       { key: READ_KEY },
       testContext({ http, ...(credentials ? { credentials } : {}) })
     );
@@ -283,11 +468,24 @@ describe('xyte_api_call', () => {
       [401, { error: 'x' }, '', IDS_HINT]
     ])('%i %j %s gives its own hint', async (status, body, wwwAuthenticate, hint) => {
       const error = new XyteHttpError(status, 'Denied', body, READ_KEY, wwwAuthenticate);
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       const text = result.content[0]?.text;
       expect(text).toContain(hint);
       expect(text).toContain(JSON.stringify(body, null, 2));
       expect(text).not.toContain(API_KEY_HINT);
+    });
+
+    it('tells the model a write on a read-only connection needs an organization administrator', async () => {
+      const http = stubHttp(
+        () => new XyteHttpError(403, 'Forbidden', { error_code: 'connection_read_only', error: 'x' }, WRITE_KEY)
+      );
+      const result = await apiWriteTool.handler(
+        { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
+        testContext({ http, credentials: { organization: { accessToken: 'xoat_abcdef123456' } } })
+      );
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain(`\n\n- ${CONNECTION_READ_ONLY_HINT}`);
+      expect(result.content[0]?.text).not.toContain(API_KEY_HINT);
     });
 
     it('gives no hint on a 401 with another challenge', async () => {
@@ -298,28 +496,28 @@ describe('xyte_api_call', () => {
         READ_KEY,
         'Bearer error="insufficient_scope"'
       );
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       expect(result.isError).toBe(true);
       expectNoHint(result.content[0]?.text);
     });
 
     it('gives no hint on another 403', async () => {
       const error = new XyteHttpError(403, 'Forbidden', { error_code: 'other' }, READ_KEY);
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       expect(result.isError).toBe(true);
       expectNoHint(result.content[0]?.text);
     });
 
     it.each(['Forbidden', null])('gives no hint on a 403 with body %j', async (body) => {
       const error = new XyteHttpError(403, 'Forbidden', body, READ_KEY);
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       expect(result.isError).toBe(true);
       expectNoHint(result.content[0]?.text);
     });
 
     it('keeps the endpoint-describe hint on 422', async () => {
       const error = new XyteHttpError(422, 'Unprocessable', { error: 'x' }, READ_KEY);
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       const text = result.content[0]?.text;
       expect(text).toContain(`Run xyte_endpoint_describe on ${READ_KEY} to check the expected arguments.`);
       expect(text).not.toContain(API_KEY_HINT);
@@ -332,7 +530,7 @@ describe('xyte_api_call', () => {
         { error: 'Requested path /core/v1/organization/x does not exist' },
         READ_KEY
       );
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       const text = result.content[0]?.text;
       expect(text).toContain('This endpoint is not available on this hub yet.');
       expect(text).not.toContain('Check the path parameter values');
@@ -341,7 +539,7 @@ describe('xyte_api_call', () => {
 
     it('keeps the path-parameter hint on 404', async () => {
       const error = new XyteHttpError(404, 'Not Found', { error: 'x' }, READ_KEY);
-      const result = await apiCallTool.handler({ key: READ_KEY }, signedIn(error));
+      const result = await apiReadTool.handler({ key: READ_KEY }, signedIn(error));
       expect(result.content[0]?.text).toContain(
         'Check the path parameter values — the resource may not exist.'
       );
@@ -351,7 +549,7 @@ describe('xyte_api_call', () => {
   it('never echoes the API key back, even if the API returns it', async () => {
     const secret = 'org-key-abcdef123456';
     const http = stubHttp(() => ({ data: { echoed: secret, api_key: 'something' } }));
-    const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
 
     const text = JSON.stringify(result);
     expect(text).not.toContain(secret);
@@ -360,19 +558,9 @@ describe('xyte_api_call', () => {
     expect(structured.data.api_key).toBe(REDACTED);
   });
 
-  it('flips its annotations with the write policy', () => {
-    expect(apiCallTool.annotations(testContext({ allowWrites: false }))).toMatchObject({
-      readOnlyHint: true,
-      destructiveHint: false
-    });
-    expect(apiCallTool.annotations(testContext({ allowWrites: true }))).toMatchObject({
-      readOnlyHint: false,
-      destructiveHint: true
-    });
-  });
 });
 
-describe('xyte_api_call write log line', () => {
+describe('xyte_api_write log line', () => {
   const SECRET = 'org-key-abcdef123456';
   let stderr: string[];
 
@@ -390,7 +578,7 @@ describe('xyte_api_call write log line', () => {
 
   it('writes one line with key, method, status and duration for a successful write', async () => {
     const http = stubHttp(() => ({ status: 201, data: { id: 'cmd1', secret_note: 'body-xyz' } }));
-    await apiCallTool.handler(
+    await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot-body-abc' } },
       testContext({ http })
     );
@@ -408,7 +596,7 @@ describe('xyte_api_call write log line', () => {
     const http = stubHttp(
       () => new XyteHttpError(422, 'Unprocessable', { error: 'body-xyz', key: SECRET }, WRITE_KEY)
     );
-    await apiCallTool.handler(
+    await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http })
     );
@@ -421,7 +609,7 @@ describe('xyte_api_call write log line', () => {
 
   it('logs status=error when a write fails without an HTTP status (it may have landed)', async () => {
     const http = stubHttp(() => new XyteError('timeout', 'request timed out'));
-    await apiCallTool.handler(
+    await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http })
     );
@@ -432,7 +620,7 @@ describe('xyte_api_call write log line', () => {
 
   it('logs a 204 DELETE with its status', async () => {
     const http = stubHttp(() => ({ status: 204, statusText: 'No Content', data: undefined }));
-    await apiCallTool.handler(
+    await apiWriteTool.handler(
       { key: 'partner.coupons.deleteCoupon', path: { id: 'c1' }, confirm: 'partner.coupons.deleteCoupon' },
       testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } })
     );
@@ -444,7 +632,7 @@ describe('xyte_api_call write log line', () => {
   it('keeps the sign-in token out of the line for a signed-in write', async () => {
     const token = 'xoat_abcdef123456';
     const http = stubHttp(() => ({ status: 201, data: { id: 'cmd1' } }));
-    await apiCallTool.handler(
+    await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http, credentials: { organization: { accessToken: token } } })
     );
@@ -456,7 +644,7 @@ describe('xyte_api_call write log line', () => {
 
   it('logs status=429 for a rate-limited write and still gives the wait hint', async () => {
     const http = stubHttp(() => new XyteHttpError(429, 'Too Many Requests', { error: 'x' }, WRITE_KEY));
-    const result = await apiCallTool.handler(
+    const result = await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http })
     );
@@ -468,7 +656,7 @@ describe('xyte_api_call write log line', () => {
 
   it('writes nothing when the host logs every tool call itself', async () => {
     const http = stubHttp(() => ({ status: 201, data: { id: 'cmd1' } }));
-    const result = await apiCallTool.handler(
+    const result = await apiWriteTool.handler(
       { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
       testContext({ http, toolCallsLoggedByHost: true })
     );
@@ -479,16 +667,16 @@ describe('xyte_api_call write log line', () => {
   });
 
   it('writes nothing for a read, a refused write or a write that fails validation', async () => {
-    const read = await apiCallTool.handler({ key: READ_KEY }, testContext());
-    const readOnlyRefusal = await apiCallTool.handler(
-      { key: WRITE_KEY, path: { device_id: 'd1' }, body: {} },
+    const read = await apiReadTool.handler({ key: READ_KEY }, testContext());
+    const readOnlyRefusal = await apiReadTool.handler(
+      { key: WRITE_KEY, path: { device_id: 'd1' } },
       testContext({ allowWrites: false })
     );
-    const deleteWithoutConfirm = await apiCallTool.handler(
+    const deleteWithoutConfirm = await apiWriteTool.handler(
       { key: 'partner.coupons.deleteCoupon', path: { id: 'c1' } },
       testContext({ credentials: { partner: 'partner-key-abcdef123456' } })
     );
-    const invalid = await apiCallTool.handler({ key: WRITE_KEY, body: {} }, testContext());
+    const invalid = await apiWriteTool.handler({ key: WRITE_KEY, body: {} }, testContext());
 
     expect(read.isError).toBeUndefined();
     expect(readOnlyRefusal.isError).toBe(true);

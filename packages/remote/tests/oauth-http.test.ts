@@ -558,7 +558,7 @@ describe('oauth over http, in order', () => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+      params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
     });
     expect(response.status).toBe(200);
     const result = (await response.json()) as { result?: { isError?: boolean } };
@@ -579,7 +579,7 @@ describe('oauth over http, in order', () => {
       connection: expect.any(String),
       organization: 'org-1',
       user: 'user-1',
-      tool: 'xyte_api_call',
+      tool: 'xyte_api_read',
       endpoint: 'organization.devices.getDevices',
       status: 200,
       outcome: 'ok',
@@ -594,7 +594,7 @@ describe('oauth over http, in order', () => {
       id: 5,
       method: 'tools/call',
       params: {
-        name: 'xyte_api_call',
+        name: 'xyte_api_read',
         arguments: { key: 'organization.devices.getDevice', path: { device_id: 'missing' } }
       }
     });
@@ -605,7 +605,7 @@ describe('oauth over http, in order', () => {
 
     await vi.waitFor(() => expect(events('tool_call')).toHaveLength(2));
     expect(events('tool_call')[1]).toMatchObject({
-      tool: 'xyte_api_call',
+      tool: 'xyte_api_read',
       endpoint: 'organization.devices.getDevice',
       status: 404,
       outcome: 'error',
@@ -614,7 +614,7 @@ describe('oauth over http, in order', () => {
     expect(events('tool_call')[1]!.error_code).toBeUndefined();
   });
 
-  /** One xyte_api_call; returns the tool_call line it wrote. */
+  /** One xyte_api_read; returns the tool_call line it wrote. */
   async function loggedToolCall(
     args: Record<string, unknown>,
     token = accessToken
@@ -624,7 +624,7 @@ describe('oauth over http, in order', () => {
       jsonrpc: '2.0',
       id: 6,
       method: 'tools/call',
-      params: { name: 'xyte_api_call', arguments: args }
+      params: { name: 'xyte_api_read', arguments: args }
     });
     expect(response.status).toBe(200);
     await vi.waitFor(() => expect(events('tool_call')).toHaveLength(before + 1));
@@ -653,7 +653,7 @@ describe('oauth over http, in order', () => {
 
   it('logs an unknown key as unknown-endpoint, without the key the caller sent', async () => {
     const line = await loggedToolCall({ key: 'organization.devices.caller-typed-key' });
-    expect(line).toMatchObject({ tool: 'xyte_api_call', outcome: 'error', reason: 'unknown-endpoint' });
+    expect(line).toMatchObject({ tool: 'xyte_api_read', outcome: 'error', reason: 'unknown-endpoint' });
     expect(line.endpoint).toBeUndefined();
     expect(JSON.stringify(line)).not.toContain('caller-typed-key');
   });
@@ -685,7 +685,7 @@ describe('oauth over http, in order', () => {
         jsonrpc: '2.0',
         id: 7,
         method: 'tools/call',
-        params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
       });
       expect(response.status).toBe(200);
       const result = (await response.json()) as { result?: { isError?: boolean } };
@@ -714,7 +714,7 @@ describe('oauth over http, in order', () => {
         jsonrpc: '2.0',
         id: 8,
         method: 'tools/call',
-        params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
       });
       expect(response.status).toBe(200);
       const result = (await response.json()) as { result?: { isError?: boolean } };
@@ -967,7 +967,7 @@ describe('oauth over http, in order', () => {
         jsonrpc: '2.0',
         id: 6,
         method: 'tools/call',
-        params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
       });
     expect((await listDevices()).status).toBe(200);
     expect((hub.requests.at(-1)!.headers as Record<string, string>).authorization).toBe('Bearer xoat_1');
@@ -1204,7 +1204,7 @@ describe('oauth over http, in order', () => {
         jsonrpc: '2.0',
         id: 5,
         method: 'tools/call',
-        params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
       })
     );
     await vi.waitFor(() => expect(heldRefreshes).toHaveLength(1));

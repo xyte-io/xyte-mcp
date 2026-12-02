@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
 
 /**
  * Drives a real server process over stdio, exercising the actual protocol
@@ -141,7 +142,7 @@ describe('stdio protocol', () => {
     expect(response.result?.instructions).not.toContain('XYTE_');
   });
 
-  it('advertises exactly the three tools, with schemas', async () => {
+  it('advertises exactly the four tools by default, with schemas', async () => {
     const server = start();
     await server.handshake();
     const response = await server.request(2, 'tools/list');
@@ -152,7 +153,8 @@ describe('stdio protocol', () => {
       annotations?: Record<string, unknown>;
     }>;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
-      'xyte_api_call',
+      'xyte_api_read',
+      'xyte_api_write',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);
@@ -161,13 +163,51 @@ describe('stdio protocol', () => {
       expect(tool.inputSchema.type, tool.name).toBe('object');
     }
 
-    const apiCall = tools.find((tool) => tool.name === 'xyte_api_call');
-    expect(apiCall?.inputSchema.properties).toHaveProperty('key');
-    // Default server: the host should be told the tool can mutate, so it prompts.
-    expect(apiCall?.annotations?.readOnlyHint).toBe(false);
-    expect(apiCall?.annotations?.destructiveHint).toBe(true);
-    const confirm = apiCall?.inputSchema.properties?.confirm as { description?: string };
+    const read = tools.find((tool) => tool.name === 'xyte_api_read');
+    expect(Object.keys(read?.inputSchema.properties ?? {}).sort()).toEqual(['key', 'path', 'query']);
+    expect(read?.annotations?.readOnlyHint).toBe(true);
+    expect(read?.annotations?.destructiveHint).toBe(false);
+
+    const write = tools.find((tool) => tool.name === 'xyte_api_write');
+    expect(write?.inputSchema.properties).toHaveProperty('key');
+    // The host should be told the tool can mutate, so it prompts.
+    expect(write?.annotations?.readOnlyHint).toBe(false);
+    expect(write?.annotations?.destructiveHint).toBe(true);
+    const confirm = write?.inputSchema.properties?.confirm as { description?: string };
     expect(confirm.description).toContain('explicit yes');
+  });
+
+  it('advertises only the three lookup tools when read-only', async () => {
+    const server = start({ XYTE_MCP_READ_ONLY: '1' });
+    await server.handshake();
+    const response = await server.request(2, 'tools/list');
+    const tools = response.result?.tools as Array<{ name: string }>;
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'xyte_api_read',
+      'xyte_endpoint_describe',
+      'xyte_endpoints_list'
+    ]);
+  });
+
+  it('answers xyte_api_write as an unknown tool when read-only', async () => {
+    const server = start({ XYTE_MCP_READ_ONLY: '1' });
+    await server.handshake();
+    const response = await server.request(3, 'tools/call', {
+      name: 'xyte_api_write',
+      arguments: { key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: {} }
+    });
+    const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('Tool xyte_api_write not found');
+  });
+
+  it.each([
+    [{}, allEndpoints().length],
+    [{ XYTE_MCP_READ_ONLY: '1' }, listEndpoints({ includeMutating: false }).length]
+  ])('prints the usable endpoint count at boot (%j)', async (env, count) => {
+    const server = start(env);
+    await server.handshake();
+    expect(server.stderr.join('')).toContain(`xyte-mcp ready over stdio — ${count} endpoints,`);
   });
 
   it('runs a discovery tool end to end', async () => {
@@ -192,11 +232,10 @@ describe('stdio protocol', () => {
     const server = start({ XYTE_MCP_READ_ONLY: '1' });
     await server.handshake();
     const response = await server.request(4, 'tools/call', {
-      name: 'xyte_api_call',
+      name: 'xyte_api_read',
       arguments: {
         key: 'organization.commands.sendCommand',
-        path: { device_id: 'd1' },
-        body: { name: 'reboot' }
+        path: { device_id: 'd1' }
       }
     });
 
@@ -238,7 +277,7 @@ describe('stdio protocol', () => {
     const server = start();
     await server.handshake();
     const response = await server.request(6, 'tools/call', {
-      name: 'xyte_api_call',
+      name: 'xyte_api_write',
       arguments: { key: 'organization.devices.deleteDevice', path: { device_id: 'd1' } }
     });
 

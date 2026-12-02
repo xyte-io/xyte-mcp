@@ -327,7 +327,7 @@ describe('/mcp JSON-RPC batches', () => {
       jsonrpc: '2.0',
       id,
       method: 'tools/call',
-      params: { name: 'xyte_api_call', arguments: { key: 'organization.devices.getDevices' } }
+      params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
     });
 
     const batch = await mcp(STATIC_TOKEN, [getDevices(1), getDevices(2)]);

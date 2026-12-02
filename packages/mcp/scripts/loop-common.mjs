@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { URL } from 'node:url';
+import { URL, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -75,6 +75,7 @@ export function startLoop(loopName) {
   // Checked here, after the caller's own env checks, so those run without a build.
   async function startMcpServerClient(partnerApiKey, extraEnv = {}) {
     if (!existsSync(ENTRY)) fail(`not built; run npm run build (missing ${ENTRY}).`);
+    const { getEndpoint } = await import(pathToFileURL(path.join(path.dirname(ENTRY), 'catalog', 'catalog.js')).href);
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [ENTRY],
@@ -92,7 +93,7 @@ export function startLoop(loopName) {
     servers.push(server);
 
     async function call(endpointKey, args = {}) {
-      const isWrite = !endpointKey.split('.').pop().startsWith('get');
+      const isWrite = getEndpoint(endpointKey)?.mutating === true;
       const name = isWrite && writeToolListed ? 'xyte_api_write' : 'xyte_api_read';
       const result = await client.callTool({ name, arguments: { key: endpointKey, ...args } });
       const text = result.content?.[0]?.text ?? '';

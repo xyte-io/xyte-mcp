@@ -382,7 +382,7 @@ describe('createServer onToolCall: failure reasons', () => {
     ]);
   });
 
-  it('reports describe of a mutating key on a read-only server as write-blocked, with the endpoint', async () => {
+  it('reports describe of a mutating key on a read-only server as validation (nothing was attempted), with the endpoint', async () => {
     const records = await callWithHook(testContext({ allowWrites: false }), 'xyte_endpoint_describe', {
       key: 'organization.commands.sendCommand'
     });
@@ -391,7 +391,7 @@ describe('createServer onToolCall: failure reasons', () => {
         tool: 'xyte_endpoint_describe',
         endpoint: 'organization.commands.sendCommand',
         isError: true,
-        reason: 'write-blocked',
+        reason: 'validation',
         durationMs: expect.any(Number)
       }
     ]);

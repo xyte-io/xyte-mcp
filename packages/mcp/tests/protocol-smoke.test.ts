@@ -242,6 +242,10 @@ describe('stdio protocol', () => {
     const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('read-only');
+    expect(result.content[0]?.text).not.toContain('xyte_api_write');
+    expect(result.content[0]?.text).toContain(
+      'Tell the user that this connection is set up to look only and cannot make changes'
+    );
   });
 
   it('reports invalid tool arguments as an error result', async () => {

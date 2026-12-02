@@ -80,7 +80,9 @@ describe('xyte_endpoints_list', () => {
     expect((posts.structuredContent as { count: number }).count).toBe(0);
   });
 
-  const NO_CHANGES_LINE = `Endpoints that make a change are not available on this connection. ${LOOK_ONLY_HINT}`;
+  const NO_CHANGES_LINE =
+    'Endpoints that make a change are not available on this connection. ' +
+    'Look for an endpoint that only reads data instead.';
 
   it.each([{ method: 'POST' as const }, { search: 'deleteDevice' }])(
     'says changes are not available when only write endpoints match on a read-only server (%j)',
@@ -108,6 +110,18 @@ describe('xyte_endpoints_list', () => {
     expect(structured.count).toBe(allEndpoints().length);
     expect(structured.totalAvailable).toBe(allEndpoints().length);
     expect(result.content[0]?.text).toContain(`${WRITE_KEY}  [POST write]`);
+  });
+
+  it('lists only lookups for readOnly: true on a write-enabled server, and still counts every endpoint', async () => {
+    const result = await endpointsListTool.handler({ readOnly: true }, testContext());
+    const structured = result.structuredContent as {
+      count: number;
+      totalAvailable: number;
+      endpoints: Array<{ mutating: boolean }>;
+    };
+    expect(structured.endpoints.every((row) => !row.mutating)).toBe(true);
+    expect(structured.count).toBe(listEndpoints({ includeMutating: false }).length);
+    expect(structured.totalAvailable).toBe(allEndpoints().length);
   });
 });
 

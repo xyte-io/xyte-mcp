@@ -75,7 +75,7 @@ Everything below is about running the server itself.
 | --- | --- |
 | `XYTE_ORG_API_KEY` | Organization-scoped API key. |
 | `XYTE_PARTNER_API_KEY` | Partner-scoped API key. Set either or both. |
-| `XYTE_MCP_READ_ONLY` | Set to `1` to refuse every mutating endpoint. Writes are permitted by default over stdio; this always wins. |
+| `XYTE_MCP_READ_ONLY` | Set to `1` to refuse every mutating endpoint and hide the write tool (`xyte_api_write`). Writes are permitted by default over stdio; this always wins. |
 | `XYTE_MCP_ALLOW_WRITES` | **Hosted server:** set to `1` to permit writes; a hosted server is read-only otherwise. Over stdio, see below. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
@@ -147,7 +147,7 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 - **Answers:** the model answers in plain words — names and dates, no ids, endpoint keys,
   field names or setting names unless you ask. API times are UTC, so it shows dates in your
   time zone, asks for it, or names the zone next to the date.
-- **`XYTE_MCP_READ_ONLY=1`:** only `GET`/`HEAD` can be called. The server lists no
+- **Read-only server (`XYTE_MCP_READ_ONLY=1`, `XYTE_MCP_ALLOW_WRITES=0`, or the hosted default):** only `GET`/`HEAD` can be called. The server lists no
   `xyte_api_write` and lists and counts only the endpoints that read data; a key that makes a
   change, sent to `xyte_api_read`, is refused before a request is built, and the model tells
   the user the connection is set up to look only.

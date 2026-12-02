@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
-import { LOOK_ONLY_HINT } from '../write-policy.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
@@ -86,7 +85,8 @@ export const endpointsListTool = defineTool({
       return textResult(
         'No endpoints matched.\n\n' +
           (onlyChangesMatched
-            ? `Endpoints that make a change are not available on this connection. ${LOOK_ONLY_HINT}\n\n`
+            ? 'Endpoints that make a change are not available on this connection. ' +
+              'Look for an endpoint that only reads data instead.\n\n'
             : '') +
           `Available groups: ${listGroups().join(', ')}`,
         structured

@@ -409,6 +409,36 @@ describe('http transport', () => {
     const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('read-only');
+    expect(result.content[0]?.text).not.toContain('xyte_api_write');
+    expect(result.content[0]?.text).toContain(
+      'Tell the user that this connection is set up to look only and cannot make changes'
+    );
+  });
+
+  it('refuses a change key in xyte_api_read when writes are enabled, naming the write tool, and logs validation', async () => {
+    const server = await start({ XYTE_MCP_ALLOW_WRITES: '1' });
+    const response = await server.call(3, 'tools/call', {
+      name: 'xyte_api_read',
+      arguments: { key: 'organization.commands.sendCommand', path: { device_id: 'd1' } }
+    });
+
+    const result = response.result as { isError?: boolean; content: Array<{ text: string }> };
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(
+      'organization.commands.sendCommand makes a change. Use xyte_api_write for it.'
+    );
+    await server.waitForStderr('"event":"tool_call"');
+    const line = server.stderr
+      .join('')
+      .split('\n')
+      .find((entry) => entry.includes('"event":"tool_call"'))!;
+    expect(JSON.parse(line)).toMatchObject({
+      event: 'tool_call',
+      tool: 'xyte_api_read',
+      endpoint: 'organization.commands.sendCommand',
+      outcome: 'error',
+      reason: 'validation'
+    });
   });
 
   it('enables writes only on an explicit XYTE_MCP_ALLOW_WRITES=1, and warns', async () => {

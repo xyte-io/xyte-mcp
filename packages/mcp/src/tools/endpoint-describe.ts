@@ -75,7 +75,8 @@ export const endpointDescribeTool = defineTool({
       authScope: endpoint.authScope,
       pathParams: endpoint.pathParams,
       queryParams: endpoint.queryParams,
-      bodyType: endpoint.bodyType,
+      // xyte_api_read takes no body.
+      bodyType: endpoint.mutating ? endpoint.bodyType : 'none',
       ...(bodyExample ? { bodyExample } : {}),
       mutating: endpoint.mutating,
       requiresConfirm

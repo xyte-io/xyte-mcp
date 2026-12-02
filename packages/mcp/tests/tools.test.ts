@@ -75,6 +75,28 @@ describe('xyte_endpoints_list', () => {
     expect((posts.structuredContent as { count: number }).count).toBe(0);
   });
 
+  const NO_CHANGES_LINE = 'Endpoints that make a change are not available on this connection.';
+
+  it.each([{ method: 'POST' as const }, { search: 'deleteDevice' }])(
+    'says changes are not available when only write endpoints match on a read-only server (%j)',
+    async (filter) => {
+      const result = await endpointsListTool.handler(filter, READ_ONLY);
+      expect(result.content[0]?.text).toMatch(
+        new RegExp(`^No endpoints matched\\.\\n\\n${NO_CHANGES_LINE}\\n\\nAvailable groups: `)
+      );
+    }
+  );
+
+  it('adds no changes line when nothing would match anyway, or on a write-enabled server', async () => {
+    const nothing = await endpointsListTool.handler({ search: 'zzzznope' }, READ_ONLY);
+    expect(nothing.content[0]?.text).toContain('No endpoints matched');
+    expect(nothing.content[0]?.text).not.toContain(NO_CHANGES_LINE);
+
+    const writeEnabled = await endpointsListTool.handler({ method: 'POST', readOnly: true }, testContext());
+    expect(writeEnabled.content[0]?.text).toContain('No endpoints matched');
+    expect(writeEnabled.content[0]?.text).not.toContain(NO_CHANGES_LINE);
+  });
+
   it('lists and counts every endpoint, marking writes, on a write-enabled server', async () => {
     const result = await endpointsListTool.handler({}, testContext());
     const structured = result.structuredContent as { count: number; totalAvailable: number };
@@ -137,6 +159,16 @@ describe('xyte_endpoint_describe', () => {
     const result = await endpointDescribeTool.handler({ key }, testContext());
     expect(result.content[0]?.text).not.toContain('example body');
     expect(result.structuredContent).not.toHaveProperty('bodyExample');
+  });
+
+  it('reports no body type for a lookup, even when the catalog says json', async () => {
+    const key = 'organization.getOrganizationInfo';
+    expect(getEndpoint(key)?.bodyType).toBe('json');
+    const result = await endpointDescribeTool.handler({ key }, testContext());
+    expect(result.structuredContent).toHaveProperty('bodyType', 'none');
+
+    const write = await endpointDescribeTool.handler({ key: WRITE_KEY }, testContext());
+    expect(write.structuredContent).toHaveProperty('bodyType', 'json');
   });
 
   it('keeps the example body of a mutating endpoint', async () => {

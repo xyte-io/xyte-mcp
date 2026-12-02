@@ -54,12 +54,15 @@ export const endpointsListTool = defineTool({
     openWorldHint: false
   }),
   handler: (args, context) => {
-    const matches = listEndpoints({
+    const filter = {
       ...(args.namespace ? { namespace: args.namespace } : {}),
       ...(args.group ? { group: args.group } : {}),
       ...(args.method ? { method: args.method } : {}),
-      ...(args.search ? { search: args.search } : {}),
-      // A read-only server never lists what it would refuse.
+      ...(args.search ? { search: args.search } : {})
+    };
+    // A read-only server never lists what it would refuse.
+    const matches = listEndpoints({
+      ...filter,
       ...(args.readOnly || !context.allowWrites ? { includeMutating: false } : {})
     });
 
@@ -78,8 +81,11 @@ export const endpointsListTool = defineTool({
     };
 
     if (rows.length === 0) {
+      const onlyChangesMatched = !context.allowWrites && listEndpoints(filter).length > 0;
       return textResult(
-        `No endpoints matched.\n\nAvailable groups: ${listGroups().join(', ')}`,
+        'No endpoints matched.\n\n' +
+          (onlyChangesMatched ? 'Endpoints that make a change are not available on this connection.\n\n' : '') +
+          `Available groups: ${listGroups().join(', ')}`,
         structured
       );
     }

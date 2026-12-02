@@ -33,7 +33,7 @@ export interface ToolContext {
   readonly secrets: readonly string[];
   /**
    * True when the host records every tool call itself (the hosted server's `tool_call` event,
-   * which also names the connection), so xyte_api_call skips its own plain stderr write line.
+   * which also names the connection), so xyte_api_write skips its own plain stderr write line.
    */
   readonly toolCallsLoggedByHost?: boolean;
   /**

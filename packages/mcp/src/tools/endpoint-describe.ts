@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { getEndpoint, suggestKeys } from '../catalog/catalog.js';
+import { LOOK_ONLY_HINT } from '../write-policy.js';
 import { defineTool, errorResult, textResult } from './types.js';
 
 const inputSchema = {
@@ -30,7 +31,7 @@ export const endpointDescribeTool = defineTool({
   description:
     'Show the full contract for one endpoint: required path parameters, accepted ' +
     'query parameters, body shape and which credential it needs. Call this before ' +
-    'xyte_api_call when you are unsure of an endpoint\'s arguments.',
+    'xyte_api_read or xyte_api_write when you are unsure of an endpoint\'s arguments.',
   inputSchema,
   outputSchema,
   annotations: () => ({
@@ -43,7 +44,7 @@ export const endpointDescribeTool = defineTool({
     if (!endpoint) {
       // Never the caller's key: it is free text.
       context.recordToolFailure?.({ reason: 'unknown-endpoint' });
-      const suggestions = suggestKeys(args.key);
+      const suggestions = suggestKeys(args.key, { includeMutating: context.allowWrites });
       return errorResult(
         `Unknown endpoint key: ${args.key}`,
         suggestions.length
@@ -52,7 +53,16 @@ export const endpointDescribeTool = defineTool({
       );
     }
 
+    if (endpoint.mutating && !context.allowWrites) {
+      context.recordToolFailure?.({ reason: 'write-blocked', endpoint: endpoint.key });
+      return errorResult(`${endpoint.key} makes a change. Changes are not available on this connection.`, [
+        LOOK_ONLY_HINT
+      ]);
+    }
+
     const base = context.baseUrls[endpoint.base];
+    // Some lookups carry an example body in the catalog; a lookup never sends one.
+    const bodyExample = endpoint.mutating ? endpoint.bodyExample : undefined;
     const requiresConfirm = endpoint.method === 'DELETE';
 
     const structured = {
@@ -66,7 +76,7 @@ export const endpointDescribeTool = defineTool({
       pathParams: endpoint.pathParams,
       queryParams: endpoint.queryParams,
       bodyType: endpoint.bodyType,
-      ...(endpoint.bodyExample ? { bodyExample: endpoint.bodyExample } : {}),
+      ...(bodyExample ? { bodyExample } : {}),
       mutating: endpoint.mutating,
       requiresConfirm
     };
@@ -85,14 +95,10 @@ export const endpointDescribeTool = defineTool({
       endpoint.queryParams.length
         ? `query params (all optional): ${endpoint.queryParams.join(', ')}`
         : '',
-      endpoint.bodyExample ? `\nexample body:\n${endpoint.bodyExample}` : '',
+      bodyExample ? `\nexample body:\n${bodyExample}` : '',
       endpoint.mutating
-        ? `\nThis endpoint mutates data.${
-            context.allowWrites
-              ? requiresConfirm
-                ? ` Writes are enabled; pass confirm: "${endpoint.key}" to run it.`
-                : ' Writes are enabled.'
-              : ' This server is running read-only, so the call will be refused.'
+        ? `\nThis endpoint mutates data. Writes are enabled; run it with xyte_api_write${
+            requiresConfirm ? ` and pass confirm: "${endpoint.key}".` : '.'
           }`
         : ''
     ].filter(Boolean);

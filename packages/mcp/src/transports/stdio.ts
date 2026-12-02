@@ -2,7 +2,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { DEFAULT_HUB_URL, resolveConfig } from '../config.js';
 import { createToolContext } from '../context.js';
 import { createServer } from '../server.js';
-import { endpointCount } from '../catalog/catalog.js';
+import { usableEndpointCount } from '../catalog/catalog.js';
 import { log } from '../log.js';
 
 /**
@@ -21,7 +21,7 @@ export async function startStdioServer(env: NodeJS.ProcessEnv = process.env): Pr
 
   const scopes = Object.keys(config.credentials).join(', ');
   log(
-    `xyte-mcp ready over stdio — ${endpointCount()} endpoints, ` +
+    `xyte-mcp ready over stdio — ${usableEndpointCount(config.allowWrites)} endpoints, ` +
       `credentials: ${scopes}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
   );
   if (config.baseUrls.hub !== DEFAULT_HUB_URL) {

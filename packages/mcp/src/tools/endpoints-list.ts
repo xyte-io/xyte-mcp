@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { listEndpoints, listGroups } from '../catalog/catalog.js';
+import { listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
@@ -53,13 +53,14 @@ export const endpointsListTool = defineTool({
     idempotentHint: true,
     openWorldHint: false
   }),
-  handler: (args) => {
+  handler: (args, context) => {
     const matches = listEndpoints({
       ...(args.namespace ? { namespace: args.namespace } : {}),
       ...(args.group ? { group: args.group } : {}),
       ...(args.method ? { method: args.method } : {}),
       ...(args.search ? { search: args.search } : {}),
-      ...(args.readOnly ? { includeMutating: false } : {})
+      // A read-only server never lists what it would refuse.
+      ...(args.readOnly || !context.allowWrites ? { includeMutating: false } : {})
     });
 
     const rows = matches.map((endpoint) => ({
@@ -72,7 +73,7 @@ export const endpointsListTool = defineTool({
 
     const structured = {
       count: rows.length,
-      totalAvailable: listEndpoints().length,
+      totalAvailable: usableEndpointCount(context.allowWrites),
       endpoints: rows
     };
 

@@ -32,8 +32,9 @@ export interface ToolDefinition<TShape extends ZodRawShape = ZodRawShape> {
   description: string;
   inputSchema: TShape;
   outputSchema?: ZodRawShape;
-  /** Computed from context so the write policy is reflected to the host. */
   annotations: (context: ToolContext) => ToolAnnotations;
+  /** When true, the server lists this tool only when writes are enabled. */
+  requiresWrites?: boolean;
   handler: (
     args: z.infer<z.ZodObject<TShape>>,
     context: ToolContext
@@ -58,6 +59,7 @@ export interface AnyToolDefinition {
   inputSchema: ZodRawShape;
   outputSchema?: ZodRawShape;
   annotations: (context: ToolContext) => ToolAnnotations;
+  requiresWrites?: boolean;
   handler: (
     args: Record<string, unknown>,
     context: ToolContext

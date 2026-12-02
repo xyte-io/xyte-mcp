@@ -132,6 +132,16 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
         res.end(JSON.stringify({ error: 'not found' }));
         return;
       }
+      if (req.url?.endsWith('/devices/forbidden')) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
+        return;
+      }
+      if (req.url?.endsWith('/devices/odd-code')) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ devices: [] }));
     });
@@ -465,6 +475,36 @@ describe('oauth over http, in order', () => {
     expect(((await response.json()) as { error: string }).error).toBe('invalid_client');
   });
 
+  // RFC 6749 5.2: a code issued to another client is invalid_grant; the owner can still redeem it.
+  it('refuses the token exchange for a code issued to another registered client with invalid_grant', async () => {
+    const registered = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'other-connector',
+        redirect_uris: [REDIRECT],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code']
+      })
+    });
+    const otherClientId = ((await registered.json()) as { client_id: string }).client_id;
+    const response = await fetch(`${base}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        client_id: otherClientId,
+        redirect_uri: REDIRECT
+      })
+    });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toBe('invalid_grant');
+  });
+
+  // Runs after the refusals above: the code is still usable by its owner.
   it('exchanges the code with the right verifier', async () => {
     const response = await fetch(`${base}/token`, {
       method: 'POST',
@@ -542,8 +582,51 @@ describe('oauth over http, in order', () => {
       tool: 'xyte_api_call',
       endpoint: 'organization.devices.getDevice',
       status: 404,
-      outcome: 'error'
+      outcome: 'error',
+      reason: 'http'
     });
+    expect(events('tool_call')[1]!.error_code).toBeUndefined();
+  });
+
+  /** One xyte_api_call; returns the tool_call line it wrote. */
+  async function loggedToolCall(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const before = events('tool_call').length;
+    const response = await mcp(accessToken, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'xyte_api_call', arguments: args }
+    });
+    expect(response.status).toBe(200);
+    await vi.waitFor(() => expect(events('tool_call')).toHaveLength(before + 1));
+    return events('tool_call').at(-1)!;
+  }
+
+  it("logs a hub 403's error_code and the reason on the tool_call line", async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.getDevice', path: { device_id: 'forbidden' } });
+    expect(line).toMatchObject({
+      endpoint: 'organization.devices.getDevice',
+      status: 403,
+      outcome: 'error',
+      reason: 'http',
+      error_code: 'no_access_to_resource'
+    });
+    expect(JSON.stringify(line)).not.toContain('hub-body-text');
+  });
+
+  it('logs no error_code and no body text when the hub error_code is not an identifier', async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.getDevice', path: { device_id: 'odd-code' } });
+    expect(line).toMatchObject({ status: 422, outcome: 'error', reason: 'http' });
+    expect(line.error_code).toBeUndefined();
+    expect(JSON.stringify(line)).not.toContain('Hub Body Code');
+    expect(JSON.stringify(line)).not.toContain('hub-body-text');
+  });
+
+  it('logs an unknown key as unknown-endpoint, without the key the caller sent', async () => {
+    const line = await loggedToolCall({ key: 'organization.devices.caller-typed-key' });
+    expect(line).toMatchObject({ tool: 'xyte_api_call', outcome: 'error', reason: 'unknown-endpoint' });
+    expect(line.endpoint).toBeUndefined();
+    expect(JSON.stringify(line)).not.toContain('caller-typed-key');
   });
 
   it('401s a bearer that is no token of ours, with the challenge', async () => {

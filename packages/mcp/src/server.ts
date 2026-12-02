@@ -1,12 +1,12 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { endpointCount } from './catalog/catalog.js';
-import { XyteHttpError } from './http/errors.js';
+import { XyteHttpError, isXyteError } from './http/errors.js';
 import { apiCallTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
 import { eraseTool } from './tools/types.js';
 import { VERSION } from './version.js';
-import type { ToolContext } from './context.js';
+import type { ToolContext, ToolFailure } from './context.js';
 import type { HttpClient } from './http/client.js';
 import type { AnyToolDefinition } from './tools/types.js';
 
@@ -22,11 +22,15 @@ export const TOOLS: AnyToolDefinition[] = [
 /** One finished tool call, for the hosted server's logs. */
 export interface ToolCallRecord {
   tool: string;
-  /** Catalog key of the last hub request the call made; absent if it made none. */
+  /** Catalog key the call resolved to (the last hub request's, or the one a refusal named). */
   endpoint?: string;
-  /** Final HTTP status of that request; absent if it made none or got no answer. */
+  /** Final HTTP status of the last hub request; absent if it made none or got no answer. */
   status?: number;
   isError: boolean;
+  /** Why a failed call failed, as the tool reported it; 'exception' when the handler threw something else. */
+  reason?: ToolFailure['reason'];
+  /** Hub's `error_code` on a failed hub request, when the tool found a plain identifier. */
+  errorCode?: string;
   durationMs: number;
 }
 
@@ -118,18 +122,38 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
             }
           }
         };
+        // The reason comes only from the tool's own report, or from a throw.
+        let failure: ToolFailure | undefined;
+        let reason: ToolCallRecord['reason'];
+        const recordToolFailure = (reported: ToolFailure) => {
+          failure = reported;
+        };
         // A throwing handler is logged too (as an error); the SDK turns the throw into an error result.
         let isError = true;
         try {
-          const result = await tool.handler(args, { ...context, http, toolCallsLoggedByHost: true });
+          const result = await tool.handler(args, {
+            ...context,
+            http,
+            toolCallsLoggedByHost: true,
+            recordToolFailure
+          });
           isError = result.isError === true;
+          if (isError) reason = failure?.reason;
+          else failure = undefined;
           return result;
+        } catch (error) {
+          // A throw wins over anything the tool reported before it.
+          reason = isXyteError(error) ? error.kind : 'exception';
+          failure = undefined;
+          throw error;
         } finally {
           onToolCall({
             tool: tool.name,
-            endpoint,
+            endpoint: endpoint ?? failure?.endpoint,
             status,
             isError,
+            reason,
+            errorCode: failure?.errorCode,
             durationMs: Math.round(performance.now() - startedAt)
           });
         }

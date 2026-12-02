@@ -2,7 +2,6 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { ipKeyGenerator } from 'express-rate-limit';
 import {
-  InvalidClientError,
   InvalidGrantError,
   InvalidTokenError,
   TemporarilyUnavailableError
@@ -1037,7 +1036,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError('authorization code is invalid or expired');
     }
     if (grant.clientId !== client.client_id) {
-      throw new InvalidClientError('authorization code was issued to another client');
+      // RFC 6749 5.2: the grant, not the client's authentication, is what is wrong.
+      throw new InvalidGrantError('authorization code is invalid or expired');
     }
     return record;
   }

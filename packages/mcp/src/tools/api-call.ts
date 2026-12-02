@@ -65,6 +65,8 @@ export const apiCallTool = defineTool({
   handler: async (args, context) => {
     const endpoint = getEndpoint(args.key);
     if (!endpoint) {
+      // Never the caller's key: it is free text.
+      context.recordToolFailure?.({ reason: 'unknown-endpoint' });
       const suggestions = suggestKeys(args.key);
       return errorResult(
         `Unknown endpoint key: ${args.key}`,
@@ -76,6 +78,7 @@ export const apiCallTool = defineTool({
 
     const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
     if (!decision.allowed) {
+      context.recordToolFailure?.({ reason: 'write-blocked', endpoint: endpoint.key });
       return errorResult(decision.reason, decision.hints);
     }
 
@@ -107,6 +110,12 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
+      const errorCode = error instanceof XyteHttpError ? hubErrorCode(error) : undefined;
+      context.recordToolFailure?.({
+        reason: isXyteError(error) ? error.kind : 'exception',
+        endpoint: endpoint.key,
+        ...(errorCode && /^[a-z0-9_]{1,64}$/.test(errorCode) ? { errorCode } : {})
+      });
       return toErrorResult(
         error,
         endpoint.key,
@@ -192,10 +201,7 @@ function toErrorResult(
  * match its error_code, never its text.
  */
 function signedInAccessHint(error: XyteHttpError): string | undefined {
-  const errorCode =
-    typeof error.body === 'object' && error.body !== null
-      ? (error.body as { error_code?: unknown }).error_code
-      : undefined;
+  const errorCode = hubErrorCode(error);
   if (error.status === 403) {
     if (errorCode === 'organization_administrator_required') {
       return 'Only an organization administrator can do this. Ask an administrator of your organization.';
@@ -216,4 +222,13 @@ function signedInAccessHint(error: XyteHttpError): string | undefined {
     return undefined;
   }
   return undefined;
+}
+
+/** Hub's machine-readable `error_code` from an error body, when it is a string. */
+function hubErrorCode(error: XyteHttpError): string | undefined {
+  const errorCode =
+    typeof error.body === 'object' && error.body !== null
+      ? (error.body as { error_code?: unknown }).error_code
+      : undefined;
+  return typeof errorCode === 'string' ? errorCode : undefined;
 }

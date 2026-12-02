@@ -13,8 +13,8 @@ read-only server. The hosted HTTP server is read-only unless `XYTE_MCP_ALLOW_WRI
 Xyte is a device management platform: connected device fleets, the spaces they live in,
 their telemetry and incidents, service tickets, commands, models, warranties and maintenance
 schedules, and for partners the store coupons they give their customers. This server
-puts that API in front of an agent as three tools instead of one hand-written tool per
-endpoint — it can discover the right endpoint, read its exact contract, and call it with
+puts that API in front of an agent as four tools (three on a read-only server) instead of one
+hand-written tool per endpoint — it can discover the right endpoint, read its exact contract, and call it with
 arguments validated against that contract before a request goes out.
 
 Useful for asking an agent to investigate a fleet ("which devices in the Tel Aviv office
@@ -101,7 +101,7 @@ the upgrade. Where the two disagree, the restrictive one wins. New stdio configu
 use `XYTE_MCP_READ_ONLY`; on the hosted server, `XYTE_MCP_ALLOW_WRITES=1` is the one way to turn
 writes on (`XYTE_MCP_READ_ONLY=0` alone does not).
 
-From the first release after 0.5.3, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
+From 0.6.0, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 `package.json` `exports`; deep imports into `dist/` no longer resolve.
 
 ## Tools
@@ -110,9 +110,15 @@ From the first release after 0.5.3, `@xyteai/mcp` resolves only `.` and the subp
 | --- | --- |
 | `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search` (matches key, title, path and description), `readOnly`. Returns compact rows. |
 | `xyte_endpoint_describe` | Full contract for one endpoint: path params, query params, body shape, required credential. |
-| `xyte_api_call` | Invoke an endpoint by key with `path`, `query` and `body`. |
+| `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path` and `query`. |
+| `xyte_api_write` | Make a change: call an endpoint that changes data, by key, with `path`, `query`, `body` and, for a `DELETE`, `confirm`. Listed only when writes are enabled. |
 
-The intended sequence is list → describe → call. Endpoint keys are stable identifiers such
+On a read-only server the agent sees three tools, and `xyte_endpoints_list` and
+`xyte_endpoint_describe` cover only the endpoints that read data. Each of `xyte_api_read` and
+`xyte_api_write` refuses a key that belongs to the other. In 0.6.0 these two replaced
+`xyte_api_call`, so a saved allow rule for `xyte_api_call` no longer matches.
+
+The intended sequence is list → describe → read or write. Endpoint keys are stable identifiers such
 as `organization.devices.getDevices`; the server rejects unknown keys with suggestions
 rather than guessing.
 
@@ -141,22 +147,24 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 - **Answers:** the model answers in plain words — names and dates, no ids, endpoint keys,
   field names or setting names unless you ask. API times are UTC, so it shows dates in your
   time zone, asks for it, or names the zone next to the date.
-- **`XYTE_MCP_READ_ONLY=1`:** only `GET`/`HEAD` can be called. Anything else is refused
-  before a request is built, and the model tells the user the connection is set up to look
-  only.
+- **`XYTE_MCP_READ_ONLY=1`:** only `GET`/`HEAD` can be called. The server lists no
+  `xyte_api_write` and lists and counts only the endpoints that read data; a key that makes a
+  change, sent to `xyte_api_read`, is refused before a request is built, and the model tells
+  the user the connection is set up to look only.
 - **Write log:** every mutating call the server sends writes one line to stderr —
   `[xyte-mcp] write <key> <METHOD> status=<code> duration_ms=<n>` — so you can tell later
   what an agent changed. It never holds the API key or a request or response body.
   `status=error` means no HTTP status came back (timeout, network), so the write may still
   have landed.
 
-`xyte_api_call`'s MCP annotations (`readOnlyHint`, `destructiveHint`) follow the live
-configuration, so a host prompts according to what the server can actually do.
+Each tool's MCP annotations are fixed: `xyte_api_read` is marked read-only (`readOnlyHint`)
+and `xyte_api_write` destructive (`destructiveHint`), so a host can prompt for changes only.
 
 **This is guidance, not enforcement.** The ask-first rules and `confirm` are text the model
 reads; the model fills in `confirm` itself, so neither can stop a model that ignores them. The
 real stop is the write-approval prompt of your own agent host (Claude Code, Claude Desktop, …):
-keep approval on for `xyte_api_call`, and use `XYTE_MCP_READ_ONLY=1` when you only want to look.
+keep approval on for `xyte_api_write`. `xyte_api_read` only looks things up, so you can approve
+it freely. Use `XYTE_MCP_READ_ONLY=1` when you only want to look.
 
 **Worth knowing before you point it at a live fleet.** The caller is a model, and read tools
 return content a third party can influence — device names, ticket bodies, notes. Nothing
@@ -230,7 +238,7 @@ XYTE_ORG_API_KEY=<key> npm run smoke:live -w @xyteai/mcp
 
 It spawns the built server and drives real MCP requests against the live API. The child is
 started with `XYTE_MCP_READ_ONLY=1` regardless of your environment, only `GET` endpoints are
-exercised, and the key is never printed — this runs against production, so it cannot mutate
+exercised through `xyte_api_read` (which must refuse a write key), and the key is never printed — this runs against production, so it cannot mutate
 anything. A pass means the whole path works; if this passes but your host still shows
 nothing, the problem is the host registration, not the server.
 
@@ -240,7 +248,7 @@ nothing, the problem is the host registration, not the server.
 built server and checks each result: percent, fixed-amount and code coupons, tagging customers,
 changing, deactivating and deleting coupons, removing a tag, and the lists. It also checks that
 another partner sees and changes nothing, that coupon calls return 403 without store coupons,
-that read-only mode refuses every write, and that the write log holds no key or body.
+that read-only mode lists no write tool and refuses every write, and that the write log holds no key or body.
 
 It **writes** (every name it creates carries a run id), so it refuses to start without an
 explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.
@@ -294,7 +302,8 @@ The script exits 1 when any check fails.
 ## Remote HTTP transport
 
 The hosted server (`packages/remote`, private: not part of the `@xyteai/mcp` npm package,
-whose binary serves stdio only) serves the same three tools over MCP's Streamable HTTP transport, for
+whose binary serves stdio only) serves the same tools over MCP's Streamable HTTP transport (three while
+read-only, its default; four with writes enabled), for
 clients that cannot spawn a local subprocess. A deployment runs one of two authentication
 modes; setting both is a config error, so a shared bearer never sits next to the per-user
 sign-in on the same URL:
@@ -469,11 +478,11 @@ OAuth, and no token is needed or accepted.
   the consent page for a valid PKCE `/authorize`, refusal of an unregistered `redirect_uri`,
   a junk bearer, health and unknown paths. The hub sign-in needs a browser, so verify the
   rest of the flow by connecting a real client. The `401` must carry rate-limit headers.
-- **Static bearer:** health, handshake, tool list, a real read with the configured key
+- **Static bearer:** health, handshake, tool list (three tools, four with `--expect-writes`), a real read with the configured key
   (organization, or partner on a partner-only deploy), and the denials: no token (with
   rate-limit headers), wrong token, unknown path, a body over 1 MiB answered `413` by the
   server itself, and — only on a server that reported itself read-only — a mutating
-  endpoint refused. A writable server fails the handshake check unless you pass
+  endpoint refused by `xyte_api_read`. A writable server fails the handshake check unless you pass
   `--expect-writes`, and is never sent a write.
 
 The denials are the point — a server that answers everything with `200` passes a happy-path

@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
+- **Breaking:** `xyte_api_call` is replaced by two tools: `xyte_api_read` looks something up (endpoints that only read data; marked read-only) and `xyte_api_write` makes a change (marked destructive; `DELETE` still needs `confirm`). Each refuses a key that belongs to the other. Over stdio writes stay on by default, so you get 4 tools; `XYTE_MCP_READ_ONLY=1` gives 3, with no `xyte_api_write`. A saved allow rule for `xyte_api_call` no longer matches: approve `xyte_api_read`, and keep approval on for `xyte_api_write`.
+- A read-only server lists, counts, describes and suggests only the endpoints that read data; its instructions and boot line give that count.
+- `xyte_endpoint_describe` shows no example body for an endpoint that only reads data.
+- Signed-in connections: a hub answer that the connection is read-only for the organization tells the model that an organization administrator can change it.
 - **Breaking:** `@xyteai/mcp` resolves only `.` and the subpaths listed in its `package.json` `exports`; deep imports into `dist/` no longer resolve.
 - `XYTE_MCP_ALLOW_WRITES`: the hosted server is read-only unless it is set to `1`. Over stdio, writes stay permitted by default and `XYTE_MCP_READ_ONLY=1` still wins.
 - Catalog: "Signed-in user access" notes on endpoints whose results depend on the signed-in user.

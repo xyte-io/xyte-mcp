@@ -165,7 +165,7 @@ describe('createServer onToolCall', () => {
     expect(records).toMatchObject([{ tool: 'test_tool', isError: true, reason: 'config' }]);
   });
 
-  it('drops what a handler reported before it threw a plain Error: exception, no error code or endpoint', async () => {
+  it('drops what a handler reported before it threw a plain Error: exception, its class name, no endpoint', async () => {
     const records = await withTestTool(
       async (_args, context) => {
         context.recordToolFailure?.({ reason: 'http', endpoint: 'some.key', errorCode: 'x_y' });
@@ -174,7 +174,55 @@ describe('createServer onToolCall', () => {
       () => callWithHook(testContext(), 'test_tool', {})
     );
     expect(records).toEqual([
-      { tool: 'test_tool', isError: true, reason: 'exception', durationMs: expect.any(Number) }
+      { tool: 'test_tool', isError: true, reason: 'exception', errorCode: 'Error', durationMs: expect.any(Number) }
+    ]);
+  });
+
+  it('drops what a handler reported before it returned a success result', async () => {
+    const records = await withTestTool(
+      async (_args, context) => {
+        context.recordToolFailure?.({ reason: 'http', endpoint: 'some.key', errorCode: 'x_y' });
+        return textResult('ok');
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([{ tool: 'test_tool', isError: false, durationMs: expect.any(Number) }]);
+  });
+
+  it('derives the error code of a thrown error the same way as a reported one', async () => {
+    const cases: Array<[Error, Partial<ToolCallRecord>]> = [
+      [
+        new XyteHttpError(403, 'Forbidden', { error_code: 'no_access_to_resource' }, 'k'),
+        { reason: 'http', errorCode: 'no_access_to_resource' }
+      ],
+      [new XyteHttpError(400, 'Bad Request', { error_code: 'Free Text' }, 'k'), { reason: 'http' }],
+      [Object.assign(new Error('password for role x failed'), { code: '28P01' }), { reason: 'exception', errorCode: '28P01' }],
+      [new TypeError('x is undefined'), { reason: 'exception', errorCode: 'TypeError' }],
+      [new XyteError('config', 'no key'), { reason: 'config' }]
+    ];
+    for (const [thrown, expected] of cases) {
+      const records = await withTestTool(
+        async () => {
+          throw thrown;
+        },
+        () => callWithHook(testContext(), 'test_tool', {})
+      );
+      expect(records).toEqual([
+        { tool: 'test_tool', isError: true, ...expected, durationMs: expect.any(Number) }
+      ]);
+    }
+  });
+
+  it('keeps a reported endpoint only when it is a catalog key, and an error code only when it is an identifier', async () => {
+    const records = await withTestTool(
+      async (_args, context) => {
+        context.recordToolFailure?.({ reason: 'http', endpoint: 'not.a.catalog.key', errorCode: 'Device Not Found!' });
+        return { content: [{ type: 'text', text: 'no' }], isError: true };
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', isError: true, reason: 'http', durationMs: expect.any(Number) }
     ]);
   });
 
@@ -256,9 +304,20 @@ describe('createServer onToolCall: failure reasons', () => {
     ]);
   });
 
+  it('keeps a hub error_code of exactly 64 characters', async () => {
+    const errorCode = 'a'.repeat(64);
+    const http = stubHttp(() => new XyteHttpError(400, 'Bad Request', { error_code: errorCode }, 'k'));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+      key: 'organization.devices.getDevices'
+    });
+    expect(records).toMatchObject([{ status: 400, reason: 'http', errorCode }]);
+  });
+
   it.each([
     ['free text', 'Device Not Found!'],
     ['too long', 'a'.repeat(65)],
+    ['not lowercase snake', 'NoAccess'],
+    ['not starting with a letter', '1_no_access'],
     ['not a string', 42]
   ])('leaves out an error_code that is not an identifier (%s)', async (_label, errorCode) => {
     const http = stubHttp(() => new XyteHttpError(400, 'Bad Request', { error_code: errorCode }, 'k'));
@@ -301,7 +360,8 @@ describe('createServer onToolCall: failure reasons', () => {
       ['28P01', '28P01'],
       ['ECONNRESET', 'ECONNRESET'],
       ['not a code!', undefined],
-      [42, undefined]
+      // No string code: the class name, so a bug is visible.
+      [42, 'Error']
     ] as const) {
       const http = stubHttp(() => withCode(code));
       const [record] = await callWithHook(testContext({ http }), 'xyte_api_call', {
@@ -311,6 +371,23 @@ describe('createServer onToolCall: failure reasons', () => {
       expect(record!.errorCode).toBe(expected);
       expect(JSON.stringify(record)).not.toContain('password');
     }
+  });
+
+  it('reports a partner endpoint with no partner key as config, with the endpoint', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_call', {
+      key: 'partner.coupons.getCoupons'
+    });
+    expect(http.calls).toHaveLength(0);
+    expect(records).toEqual([
+      {
+        tool: 'xyte_api_call',
+        endpoint: 'partner.coupons.getCoupons',
+        isError: true,
+        reason: 'config',
+        durationMs: expect.any(Number)
+      }
+    ]);
   });
 
   it("keeps the endpoint of the hub request the wrapper saw over the one a tool reports", async () => {

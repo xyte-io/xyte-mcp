@@ -1521,7 +1521,7 @@ describe('XyteOAuthProvider: our tokens', () => {
     // RFC 6749 5.2: the client authenticated fine; the grant is what does not belong to it.
     const refused = provider.exchangeAuthorizationCode(other, code);
     await expect(refused).rejects.toBeInstanceOf(InvalidGrantError);
-    await expect(refused).rejects.toThrow('authorization code is invalid or expired');
+    await expect(refused).rejects.toThrow('authorization code is invalid, expired, or was issued to another client');
     await expect(
       provider.exchangeAuthorizationCode(client, code, undefined, 'https://client.test/other')
     ).rejects.toThrow(/redirect_uri/);

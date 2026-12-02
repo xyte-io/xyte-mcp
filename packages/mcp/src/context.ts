@@ -8,7 +8,10 @@ export interface ToolFailure {
   readonly reason: ErrorKind | 'exception';
   /** Catalog key the call was refused for; used only when the call made no hub request. */
   readonly endpoint?: string;
-  /** Hub's machine-readable `error_code`, only when it is a plain identifier. */
+  /**
+   * On `http`: hub's machine-readable `error_code`; on `exception`: the error's own code (a
+   * SQLSTATE, an errno) or else its class name. The host drops one that is not an identifier.
+   */
   readonly errorCode?: string;
 }
 

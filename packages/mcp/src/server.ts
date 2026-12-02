@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { endpointCount } from './catalog/catalog.js';
-import { XyteHttpError, isXyteError } from './http/errors.js';
+import { endpointCount, getEndpoint } from './catalog/catalog.js';
+import { XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
 import { apiCallTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
@@ -29,9 +29,25 @@ export interface ToolCallRecord {
   isError: boolean;
   /** Why a failed call failed, as the tool reported it; 'exception' when the handler threw something else. */
   reason?: ToolFailure['reason'];
-  /** Hub's `error_code` on a failed hub request, when the tool found a plain identifier. */
+  /**
+   * On `http`: hub's `error_code` from the error body; on `exception`: the error's own code (a
+   * SQLSTATE, an errno) or else its class name. Only when it has the identifier shape below.
+   */
   errorCode?: string;
   durationMs: number;
+}
+
+/** Hub's `error_code` shape (lowercase snake). */
+const HUB_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+/** A foreign error's own code or class name (`28P01`, `ECONNRESET`, `TypeError`). */
+const NATIVE_ERROR_CODE = /^[A-Za-z0-9_]{1,64}$/;
+
+/** The code a log line may carry for this reason: never free text, so never a message. */
+function loggableErrorCode(reason: ToolFailure['reason'], errorCode: string | undefined): string | undefined {
+  if (errorCode === undefined) return undefined;
+  if (reason === 'http') return HUB_ERROR_CODE.test(errorCode) ? errorCode : undefined;
+  if (reason === 'exception') return NATIVE_ERROR_CODE.test(errorCode) ? errorCode : undefined;
+  return undefined;
 }
 
 export interface ServerHooks {
@@ -125,8 +141,14 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
         // The reason comes only from the tool's own report, or from a throw.
         let failure: ToolFailure | undefined;
         let reason: ToolCallRecord['reason'];
+        // The log-field rules hold here, once, whatever a tool reports.
         const recordToolFailure = (reported: ToolFailure) => {
-          failure = reported;
+          const errorCode = loggableErrorCode(reported.reason, reported.errorCode);
+          failure = {
+            reason: reported.reason,
+            ...(reported.endpoint && getEndpoint(reported.endpoint) ? { endpoint: reported.endpoint } : {}),
+            ...(errorCode ? { errorCode } : {})
+          };
         };
         // A throwing handler is logged too (as an error); the SDK turns the throw into an error result.
         let isError = true;
@@ -144,7 +166,8 @@ export function createServer(context: ToolContext, hooks: ServerHooks = {}): Mcp
         } catch (error) {
           // A throw wins over anything the tool reported before it.
           reason = isXyteError(error) ? error.kind : 'exception';
-          failure = undefined;
+          const errorCode = loggableErrorCode(reason, errorCodeOf(error));
+          failure = errorCode ? { reason, errorCode } : undefined;
           throw error;
         } finally {
           onToolCall({

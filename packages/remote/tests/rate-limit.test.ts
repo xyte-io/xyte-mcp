@@ -376,9 +376,8 @@ describe('/oauth/callback rate limit', () => {
     expect((await mcp(null)).status).toBe(401);
   });
 
-  // Behind the hosting router, every request carries X-Forwarded-For with the client's
-  // address appended last. One client that leaves through two public addresses has two
-  // buckets on each instance, so it gets 30 per address per instance.
+  // The bucket keys on the X-Forwarded-For entry the trusted proxy appended; a spoofed
+  // left-most entry does not open a new bucket.
   it('keys the callback bucket on the X-Forwarded-For entry the one trusted proxy appended', async () => {
     await start('oauth');
     const from = (forwardedFor: string) =>

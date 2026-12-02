@@ -56,6 +56,11 @@ import {
  */
 
 const CODE_TTL_SECONDS = 10 * 60;
+/**
+ * One answer for every refused code (unknown, expired, used, revoked, another client's), per
+ * RFC 6749 5.2, so the answer tells nothing about which.
+ */
+const INVALID_CODE_DESCRIPTION = 'authorization code is invalid, expired, or was issued to another client';
 const ACCESS_TTL_SECONDS = 60 * 60;
 const REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
 /** Refresh a hub access token this close to its expiry rather than risk a 401. */
@@ -910,7 +915,7 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     // Single-use: a replayed code must fail, per OAuth 2.1 — and of two
     // concurrent exchanges, only the one whose delete took the row mints.
     if (!(await this.store.deleteToken(authorizationCode, 'code'))) {
-      throw new InvalidGrantError('authorization code is invalid or expired');
+      throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }
     return this.mintTokenPair(record.grantId, record.resource);
   }
@@ -1029,15 +1034,15 @@ export class XyteOAuthProvider implements OAuthServerProvider {
   ): Promise<TokenRecord> {
     const record = await this.store.getToken(authorizationCode, 'code');
     if (!record || record.expiresAt <= nowSeconds()) {
-      throw new InvalidGrantError('authorization code is invalid or expired');
+      throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }
     const grant = await this.store.getGrant(record.grantId);
     if (!grant || grant.revoked) {
-      throw new InvalidGrantError('authorization code is invalid or expired');
+      throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }
     if (grant.clientId !== client.client_id) {
       // RFC 6749 5.2: the grant, not the client's authentication, is what is wrong.
-      throw new InvalidGrantError('authorization code is invalid or expired');
+      throw new InvalidGrantError(INVALID_CODE_DESCRIPTION);
     }
     return record;
   }

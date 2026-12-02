@@ -56,3 +56,19 @@ export class XyteHttpError extends XyteError {
 export function isXyteError(error: unknown): error is XyteError {
   return error instanceof XyteError;
 }
+
+/**
+ * The code a failed call's log line may carry, before its shape is checked: hub's `error_code`
+ * on an XyteHttpError; for an error that is not ours, its own `code` (a SQLSTATE, an errno) or
+ * else its class name (`TypeError`), so a bug is visible. Never a message.
+ */
+export function errorCodeOf(error: unknown): string | undefined {
+  if (error instanceof XyteHttpError) {
+    const body = error.body;
+    const errorCode = typeof body === 'object' && body !== null ? (body as { error_code?: unknown }).error_code : undefined;
+    return typeof errorCode === 'string' ? errorCode : undefined;
+  }
+  if (isXyteError(error) || !(error instanceof Error)) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : error.name;
+}

@@ -4,7 +4,13 @@ import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
 import { buildRequest } from '../http/build-request.js';
 import type { HttpRequest, HttpResponse } from '../http/client.js';
-import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteHttpError, isXyteError } from '../http/errors.js';
+import {
+  APPLICATION_PAUSED_HINT,
+  RATE_LIMITED_HINT,
+  XyteHttpError,
+  errorCodeOf,
+  isXyteError
+} from '../http/errors.js';
 import { log } from '../log.js';
 import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
@@ -110,18 +116,12 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
-      // Hub's error_code, or a foreign error's own code (a SQLSTATE, an errno) so an
-      // `exception` line tells a database outage from a bug; never a message.
-      const errorCode =
-        error instanceof XyteHttpError
-          ? hubErrorCode(error)
-          : isXyteError(error)
-            ? undefined
-            : nativeErrorCode(error);
+      // The host checks the code's shape before it logs it.
+      const errorCode = errorCodeOf(error);
       context.recordToolFailure?.({
         reason: isXyteError(error) ? error.kind : 'exception',
         endpoint: endpoint.key,
-        ...(errorCode && /^[A-Za-z0-9_]{1,64}$/.test(errorCode) ? { errorCode } : {})
+        ...(errorCode ? { errorCode } : {})
       });
       return toErrorResult(
         error,
@@ -208,7 +208,7 @@ function toErrorResult(
  * match its error_code, never its text.
  */
 function signedInAccessHint(error: XyteHttpError): string | undefined {
-  const errorCode = hubErrorCode(error);
+  const errorCode = errorCodeOf(error);
   if (error.status === 403) {
     if (errorCode === 'organization_administrator_required') {
       return 'Only an organization administrator can do this. Ask an administrator of your organization.';
@@ -229,19 +229,4 @@ function signedInAccessHint(error: XyteHttpError): string | undefined {
     return undefined;
   }
   return undefined;
-}
-
-/** Hub's machine-readable `error_code` from an error body, when it is a string. */
-function hubErrorCode(error: XyteHttpError): string | undefined {
-  const errorCode =
-    typeof error.body === 'object' && error.body !== null
-      ? (error.body as { error_code?: unknown }).error_code
-      : undefined;
-  return typeof errorCode === 'string' ? errorCode : undefined;
-}
-
-/** The `code` a Node or database error carries (`ECONNRESET`, `28P01`), when it is a string. */
-function nativeErrorCode(error: unknown): string | undefined {
-  const code = error instanceof Error ? (error as { code?: unknown }).code : undefined;
-  return typeof code === 'string' ? code : undefined;
 }

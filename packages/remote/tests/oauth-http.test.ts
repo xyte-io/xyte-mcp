@@ -509,7 +509,25 @@ describe('oauth over http, in order', () => {
       })
     });
     expect(response.status).toBe(400);
-    expect(((await response.json()) as { error: string }).error).toBe('invalid_grant');
+    const refused = (await response.json()) as { error: string; error_description: string };
+    expect(refused.error).toBe('invalid_grant');
+
+    // The same answer as for a code that does not exist, so the refusal tells nothing more.
+    const unknown = await fetch(`${base}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form({
+        grant_type: 'authorization_code',
+        code: randomBytes(32).toString('base64url'),
+        code_verifier: verifier,
+        client_id: otherClientId,
+        redirect_uri: REDIRECT
+      })
+    });
+    expect(unknown.status).toBe(400);
+    expect(((await unknown.json()) as { error_description: string }).error_description).toBe(
+      refused.error_description
+    );
   });
 
   // Runs after the refusals above: the code is still usable by its owner.

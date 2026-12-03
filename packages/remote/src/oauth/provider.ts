@@ -1261,7 +1261,11 @@ function consentPage(options: {
       organization you pick next.</p>
     <p>After you sign in, you will be sent back to
       <strong>${escapeHtml(redirectTarget(options.redirectUri))}</strong>.</p>
-    <p class="uri">${escapeHtml(options.redirectUri)}</p>${
+    <p class="uri">${
+      // Normalised, as the redirect is: the real destination, ASCII only, so no look-alike
+      // or bidi-override character can disguise it.
+      escapeHtml(new URL(options.redirectUri).href)
+    }</p>${
       redirectsToThisComputer(options.redirectUri)
         ? '\n    <p class="note">This sends you back to an app running on this computer.</p>'
         : ''

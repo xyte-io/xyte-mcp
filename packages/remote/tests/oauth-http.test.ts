@@ -421,7 +421,7 @@ describe('oauth over http, in order', () => {
     const html = await response.text();
     expect(html).toContain('test-connector');
     expect(html).toContain('<strong>http://127.0.0.1:9</strong>');
-    expect(html).toContain(REDIRECT);
+    expect(html).toContain(new URL(REDIRECT).href);
     // This server runs with writes off, and REDIRECT is on this computer.
     expect(html).toContain('Read-only access: this connection can look things up but cannot make changes.');
     expect(html).toContain('This sends you back to an app running on this computer.');

@@ -334,11 +334,19 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     return out.html;
   }
 
-  it('shows the full redirect URI, escaped, below the bold host', async () => {
+  // Normalised, as the redirect itself is: the real destination, in ASCII only.
+  it('shows the full redirect URI, normalised and escaped, below the bold host', async () => {
     const html = await consentHtml('https://client.test/cb/<script>alert(1)</script>?a=1&b=2');
     expect(html).toContain('<strong>https://client.test</strong>');
-    expect(html).toContain('https://client.test/cb/&lt;script&gt;alert(1)&lt;/script&gt;?a=1&amp;b=2');
+    expect(html).toContain('https://client.test/cb/%3Cscript%3Ealert(1)%3C/script%3E?a=1&amp;b=2');
     expect(html).not.toContain('<script>');
+  });
+
+  it('shows a non-ASCII or bidi-override character in the redirect path percent-encoded', async () => {
+    const html = await consentHtml('https://client.test/cb/\u202Egnp.exe/caf\u00e9');
+    expect(html).toContain('https://client.test/cb/%E2%80%AEgnp.exe/caf%C3%A9');
+    expect(html).not.toContain('\u202E');
+    expect(html).not.toContain('caf\u00e9');
   });
 
   it('says the access is read-only only when writes are off', async () => {

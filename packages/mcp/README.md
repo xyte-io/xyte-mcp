@@ -577,9 +577,10 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
 
 - **Consent first.** `/authorize` never redirects straight away: it shows our own consent
   page naming the registering client (its `client_name` is self-declared, and labelled so)
-  and the host the code will be sent to, with the full redirect URI below it, a note when
-  that is an app on the user's own computer (`localhost`, `127.0.0.1`, `[::1]`), and a
-  read-only line when writes are off; then Approve / Deny. The page cannot be framed.
+  and the host the code will be sent to, with the full redirect URI below it (normalised:
+  percent-encoded ASCII), a note when that is an app on the user's own computer
+  (`localhost`, `127.0.0.1`, `[::1]`), and a read-only line when writes are off; then
+  Approve / Deny. The page cannot be framed.
   It binds the flow to that browser with a `__Host-` cookie, set with the page itself so a
   cross-site auto-submitted Approve (no `SameSite=Lax` cookie) fails. Approve sends the
   browser on to hub; the callback refuses any browser without the cookie, so an attacker

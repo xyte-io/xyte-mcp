@@ -119,6 +119,14 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // Heroku's router terminates TLS; without this, express-rate-limit inside the
   // SDK's auth router refuses the X-Forwarded-For it sees on every request.
   app.set('trust proxy', 1);
+  // First, so every Express answer carries them. Answers Node writes itself (a 408 request
+  // timeout, a 400 for a malformed request, a 431) never pass Express and go without.
+  app.use((_req, res, next) => {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
 
   let store: OAuthStore | undefined;
   let pgStore: PgOAuthStore | undefined;

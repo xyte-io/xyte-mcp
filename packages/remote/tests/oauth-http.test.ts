@@ -613,6 +613,39 @@ describe('oauth over http, in order', () => {
     expect(events('tool_call')[0]!.connection).toBe(events('sign_in').at(-1)!.connection);
   });
 
+  it('sends the security headers on every kind of answer', async () => {
+    const register = (body: unknown) =>
+      fetch(`${base}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    const answers: Record<string, Response> = {
+      'POST /mcp 200': await mcp(accessToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      'POST /mcp 401': await mcp(null, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      'GET /mcp 405': await fetch(`${base}/mcp`, { headers: { Authorization: `Bearer ${accessToken}` } }),
+      'authorization-server metadata': await fetch(`${base}/.well-known/oauth-authorization-server`),
+      'protected-resource metadata': await fetch(`${base}/.well-known/oauth-protected-resource/mcp`),
+      'register 201': await register({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+      'register 413': await register({ client_name: 'x'.repeat(9 * 1024), redirect_uris: [REDIRECT] }),
+      'authorize consent page': await fetch(authorizeUrl(), { redirect: 'manual' }),
+      'token 400': await postForm('/token', { grant_type: 'refresh_token', refresh_token: 'nope', client_id: clientId }),
+      'consent 400': await postForm('/oauth/consent', { pending: 'nope', csrf: 'nope', decision: 'approve' }),
+      'callback 400': await fetch(`${base}/oauth/callback?state=nope&code=nope`, { redirect: 'manual' }),
+      healthz: await fetch(`${base}/healthz`),
+      'unknown path 404': await fetch(`${base}/nope`)
+    };
+    expect(answers['POST /mcp 200']!.status).toBe(200);
+    expect(answers['GET /mcp 405']!.status).toBe(405);
+    expect(answers['register 413']!.status).toBe(413);
+    expect(answers['unknown path 404']!.status).toBe(404);
+    for (const [label, response] of Object.entries(answers)) {
+      expect(response.headers.get('strict-transport-security'), label).toBe('max-age=31536000; includeSubDomains');
+      expect(response.headers.get('x-content-type-options'), label).toBe('nosniff');
+      expect(response.headers.get('referrer-policy'), label).toBe('no-referrer');
+    }
+  });
+
   it('logs a call the hub answers with a 4xx as an error, with the hub status', async () => {
     const response = await mcp(accessToken, {
       jsonrpc: '2.0',

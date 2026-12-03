@@ -2,7 +2,10 @@
 import { isXyteError } from '@xyteai/mcp/http/errors.js';
 import { logError } from '@xyteai/mcp/log.js';
 import { VERSION } from '@xyteai/mcp/version.js';
+import { installCrashHandlers } from './crash-handler.js';
 import { startHttpServer } from './transports/http.js';
+
+installCrashHandlers();
 
 const args = process.argv.slice(2);
 const unknown = args.filter((arg) => arg.startsWith('-'));

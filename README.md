@@ -170,8 +170,8 @@ organization tag. Coupons need the Store plan feature and store coupons enabled 
 partner; the other store endpoints need only the Store plan feature.
 
 Organization endpoints also gained `organization.edges.devices.changeModel`, maintenance schedules
-(`organization.maintenanceSchedules.*`) and incident notes (`organization.notes.*IncidentNote*`), picked up from hub with this
-catalog refresh.
+(`organization.maintenanceSchedules.*`), incident notes (`organization.notes.*IncidentNote*`) and
+the device details history (`organization.devices.getDeviceDetailsHistory`), picked up from hub.
 
 Device API endpoints are deliberately excluded: they authenticate as a device with a device
 access token, not as an operator.

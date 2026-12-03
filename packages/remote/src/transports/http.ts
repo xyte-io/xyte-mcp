@@ -16,6 +16,7 @@ import {
 import { createToolContext, type ToolContext } from '@xyteai/mcp/context.js';
 import { createHttpClient } from '@xyteai/mcp/http/client.js';
 import { withRateBucketSecret } from '../hub-fetch.js';
+import { withDeadline } from '../tool-deadline.js';
 import { createHubOAuth } from '../oauth/hub-oauth.js';
 import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../oauth/provider.js';
 import { PgOAuthStore } from '../oauth/pg-store.js';
@@ -80,6 +81,11 @@ const MAX_MCP_BODY_BYTES = 1024 * 1024;
 
 /** Heroku's router gives up after 30 s, so a slower request is a dead socket. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * One tool call, counted from the request's arrival, with all its hub retries and any token
+ * refresh it waits on: answered with a timeout error before the router gives up.
+ */
+const TOOL_CALL_DEADLINE_MS = 25_000;
 /** For the headers alone; Node requires it not to exceed REQUEST_TIMEOUT_MS. */
 const HEADERS_TIMEOUT_MS = 20_000;
 
@@ -310,7 +316,12 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     inflate: false,
     type: (req) => isJsonContentType(req.headers['content-type'])
   });
-  app.post(MCP_PATH, resolveCaller, mcpIpRateLimit, mcpGrantRateLimit, (req, res) => {
+  // First, so the tool-call deadline also covers the token check and the rate limits.
+  const stampArrival = (_req: Request, res: Response, next: NextFunction) => {
+    res.locals.arrivedAt = performance.now();
+    next();
+  };
+  app.post(MCP_PATH, stampArrival, resolveCaller, mcpIpRateLimit, mcpGrantRateLimit, (req, res) => {
     const identity = identityOf(res);
     if (!identity) return respondUnauthorized(req, res, mcpAuth);
     parseMcpBody(req, res, (error?: unknown) => {
@@ -341,7 +352,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         const message = 'Invalid Request: JSON-RPC batching is not supported, send one message per request';
         return respondJsonRpcError(res, 400, -32600, message);
       }
-      void handleMcp(req, res, identity, req.body);
+      void handleMcp(req, res, identity, req.body, (res.locals.arrivedAt as number) + TOOL_CALL_DEADLINE_MS);
     });
   });
 
@@ -479,9 +490,12 @@ async function handleMcp(
   req: Request,
   res: Response,
   caller: Caller,
-  parsedBody: unknown
+  parsedBody: unknown,
+  deadlineAt: number
 ): Promise<void> {
-  const { context, who } = caller;
+  const { who } = caller;
+  // A copy per request: the static-bearer context is shared by every call.
+  const context = { ...caller.context, http: withDeadline(caller.context.http, deadlineAt) };
   const server = createServer(context, {
     onToolCall: (call) =>
       logEvent('tool_call', {

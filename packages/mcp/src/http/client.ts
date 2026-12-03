@@ -7,6 +7,11 @@ export interface HttpRequest {
   body?: string;
   /** Only used to label errors. */
   endpointKey: string;
+  /**
+   * The caller's own cancel (the hosted server's per-call deadline): once aborted, the request in
+   * flight is aborted and nothing more is sent, not even a retry.
+   */
+  signal?: AbortSignal;
 }
 
 export interface HttpResponse {
@@ -61,6 +66,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       let lastError: unknown;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (request.signal?.aborted) throw cancelled(request);
         try {
           const response = await attemptOnce(fetchImpl, request, timeoutMs);
           return { ...response, durationMs: elapsed(startedAt), attempts: attempt };
@@ -70,7 +76,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
             (error instanceof XyteHttpError && error.retriable) ||
             (error instanceof XyteError &&
               (error.kind === 'network' || error.kind === 'timeout'));
-          if (!retriable || attempt === maxAttempts) break;
+          if (!retriable || attempt === maxAttempts || request.signal?.aborted) break;
           await sleepImpl(retryBackoffMs * attempt);
         }
       }
@@ -78,6 +84,10 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       throw lastError;
     }
   };
+}
+
+function cancelled(request: HttpRequest): XyteError {
+  return new XyteError('timeout', `Request to ${request.endpointKey} was cancelled`);
 }
 
 function elapsed(startedAt: number): number {
@@ -98,9 +108,11 @@ async function attemptOnce(
       method: request.method,
       headers: request.headers,
       ...(request.body === undefined ? {} : { body: request.body }),
-      signal: controller.signal
+      signal: request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal
     });
   } catch (error) {
+    // The caller's cancel first: it is not this attempt's timeout.
+    if (request.signal?.aborted) throw cancelled(request);
     if (controller.signal.aborted) {
       throw new XyteError('timeout', `Request to ${request.endpointKey} timed out after ${timeoutMs}ms`);
     }

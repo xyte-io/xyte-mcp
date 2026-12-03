@@ -72,6 +72,12 @@ let heldRefreshes: Array<() => void> | undefined;
 let rateLimitNextRefresh = false;
 /** While set, the fake hub answers the next refresh invalid_grant, as for a dead hub chain. */
 let invalidGrantNextRefresh = false;
+/** Per hub access token: the fake hub answers that token's API calls only after this many ms. */
+const hubCallDelays = new Map<string, number>();
+/** Hub access tokens whose API calls the fake hub rejects, as hub does an expired one. */
+const expiredHubTokens = new Set<string>();
+/** While set, the fake hub answers refreshes only after this many ms. */
+let refreshDelayMs = 0;
 /** The server sends it on every hub call; it must never reach the log. */
 const RATE_BUCKET_SECRET = 'rate-bucket-test-secret-0123456789';
 
@@ -119,6 +125,8 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
         }
         if (tokenForm.get('grant_type') === 'refresh_token' && heldRefreshes) {
           heldRefreshes.push(answer);
+        } else if (tokenForm.get('grant_type') === 'refresh_token' && refreshDelayMs) {
+          setTimeout(answer, refreshDelayMs);
         } else {
           answer();
         }
@@ -129,32 +137,49 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
         res.end();
         return;
       }
-      if (rejectNextHubCall && req.url?.startsWith('/core/')) {
-        rejectNextHubCall = false;
-        res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
-        res.end();
+      const bearer = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
+      const delayMs = hubCallDelays.get(bearer);
+      if (delayMs) {
+        const timer = setTimeout(() => answerApiCall(req, res, bearer), delayMs);
+        res.on('close', () => clearTimeout(timer));
         return;
       }
-      if (req.url?.endsWith('/devices/missing')) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'not found' }));
-        return;
-      }
-      if (req.url?.endsWith('/devices/forbidden')) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
-        return;
-      }
-      if (req.url?.endsWith('/devices/odd-code')) {
-        res.writeHead(422, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ devices: [] }));
+      answerApiCall(req, res, bearer);
     });
   });
   return { server, requests };
+}
+
+/** The fake hub's answer to an org API call. */
+function answerApiCall(req: IncomingMessage, res: ServerResponse, bearer: string): void {
+  if (expiredHubTokens.has(bearer) && req.url?.startsWith('/core/')) {
+    res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
+    res.end();
+    return;
+  }
+  if (rejectNextHubCall && req.url?.startsWith('/core/')) {
+    rejectNextHubCall = false;
+    res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
+    res.end();
+    return;
+  }
+  if (req.url?.endsWith('/devices/missing')) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+    return;
+  }
+  if (req.url?.endsWith('/devices/forbidden')) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
+    return;
+  }
+  if (req.url?.endsWith('/devices/odd-code')) {
+    res.writeHead(422, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ devices: [] }));
 }
 
 let child: ChildProcess | undefined;
@@ -1136,6 +1161,81 @@ describe('oauth over http, in order', () => {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
     }
   });
+
+  // The platform router drops a request after 30 s. Two connections with their own hub tokens,
+  // so both cases share one ~25 s wait: a hub that answers after 40 s, and a 401 at 13 s whose
+  // refresh answers 13 s later (the deadline fires during the refresh, which must still land).
+  it('answers a slow tool call with a timeout under 30 s, keeping the connection, even mid-refresh', async () => {
+    const signIn = async (pair: number) => {
+      hubPairNumber = pair;
+      const token = await connectAgain();
+      return { token, connection: events('sign_in').at(-1)!.connection };
+    };
+    const slow = await signIn(20);
+    const refreshing = await signIn(21);
+    hubPairNumber = 22; // the pair the refresh hands out
+    hubCallDelays.set('xoat_20', 40_000);
+    hubCallDelays.set('xoat_21', 13_000);
+    expiredHubTokens.add('xoat_21');
+    refreshDelayMs = 13_000;
+    const listDevices = (token: string) =>
+      mcp(token, {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
+      });
+    const timedCall = async (token: string) => {
+      const startedAt = performance.now();
+      const response = await listDevices(token);
+      const body = (await response.json()) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+      return { status: response.status, body, ms: Math.round(performance.now() - startedAt) };
+    };
+    try {
+      const results = await Promise.all([timedCall(slow.token), timedCall(refreshing.token)]);
+      for (const { status, body, ms } of results) {
+        expect(status).toBe(200);
+        expect(body.result?.isError).toBe(true);
+        expect(body.result?.content?.[0]?.text).toContain('did not finish within the time limit');
+        expect(ms).toBeGreaterThan(24_000);
+        expect(ms).toBeLessThan(30_000);
+      }
+      // The refresh lands after the timeout answer and is saved: no outcome unknown, no revoke.
+      await vi.waitFor(
+        () =>
+          expect(events('hub_refresh').filter((line) => line.connection === refreshing.connection)).toEqual([
+            expect.objectContaining({ outcome: 'ok' })
+          ]),
+        { timeout: 5_000 }
+      );
+    } finally {
+      hubCallDelays.clear();
+      expiredHubTokens.clear();
+      refreshDelayMs = 0;
+      hubPairNumber = 1;
+    }
+    const sentWith = (token: string) =>
+      hub.requests.filter(
+        (request) => (request.headers as Record<string, string>).authorization === `Bearer ${token}`
+      ).length;
+    // A retry with the new token would follow the refresh at once; the timed-out call sends none.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(sentWith('xoat_22')).toBe(0);
+    expect(events('tool_call').slice(-2)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ connection: slow.connection, outcome: 'error', reason: 'timeout' }),
+        expect.objectContaining({ connection: refreshing.connection, outcome: 'error', reason: 'timeout' })
+      ])
+    );
+
+    for (const { token } of [slow, refreshing]) {
+      const response = await listDevices(token);
+      expect(((await response.json()) as { result?: { isError?: boolean } }).result?.isError).toBeFalsy();
+    }
+    expect(sentWith('xoat_22')).toBe(1);
+    const ended = [slow.connection, refreshing.connection];
+    expect(events('revoke').filter((line) => ended.includes(line.connection))).toEqual([]);
+  }, 45_000);
 
   // OPERATIONS.md: a tool call whose hub token refresh fails logs reason auth or network, no status.
   it('logs a tool call whose hub refresh gets invalid_grant as reason auth, with no status', async () => {

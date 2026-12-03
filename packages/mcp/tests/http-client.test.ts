@@ -135,3 +135,68 @@ describe('createHttpClient', () => {
     expect((error as XyteError).kind).toBe('timeout');
   });
 });
+
+// The hosted server's per-call deadline aborts through request.signal; stdio never sets one.
+describe('createHttpClient with a caller signal', () => {
+  /** A fetch that answers only when its signal aborts. */
+  const hangingFetch = () =>
+    vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        })
+    );
+
+  it('sends nothing when the signal is already aborted', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, { ok: true }));
+    const client = createHttpClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    const error = await client.request({ ...request(), signal: AbortSignal.abort() }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(XyteError);
+    expect((error as XyteError).message).toBe('Request to organization.devices.getDevices was cancelled');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('does not retry after the caller aborts during the backoff', async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn().mockImplementation(() => jsonResponse(503, { error: 'busy' }));
+    const client = createHttpClient({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => controller.abort()
+    });
+
+    await expect(client.request({ ...request(), signal: controller.signal })).rejects.toThrow('was cancelled');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts the request in flight, says it was cancelled (not timed out), and does not retry', async () => {
+    const controller = new AbortController();
+    const fetchImpl = hangingFetch();
+    const client = createHttpClient({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => undefined
+    });
+
+    const pending = client.request({ ...request(), signal: controller.signal }).catch((e: unknown) => e);
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1));
+    controller.abort();
+    const error = (await pending) as XyteError;
+    expect(error.message).toBe('Request to organization.devices.getDevices was cancelled');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('still times out each attempt on its own timer', async () => {
+    const fetchImpl = hangingFetch();
+    const client = createHttpClient({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      timeoutMs: 10,
+      retryAttempts: 0
+    });
+
+    const error = await client
+      .request({ ...request(), signal: new AbortController().signal })
+      .catch((e: unknown) => e);
+    expect((error as XyteError).kind).toBe('timeout');
+    expect((error as XyteError).message).toBe('Request to organization.devices.getDevices timed out after 10ms');
+  });
+});

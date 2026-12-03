@@ -815,6 +815,77 @@ describe('oauth over http, in order', () => {
     }
   });
 
+  // Registration is open, so its body is capped: a real client's metadata is well under 1 KB.
+  it('refuses a registration body over 8 KB with a JSON 413, storing no client', async () => {
+    const clientRows = async () =>
+      (await admin?.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`))?.rows[0]?.count;
+    const rowsBefore = await clientRows();
+    const oversized = JSON.stringify({
+      client_name: 'x'.repeat(9 * 1024),
+      redirect_uris: [REDIRECT],
+      token_endpoint_auth_method: 'none'
+    });
+    const withLength = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversized
+    });
+    // Chunked, with no Content-Length: refused once 8 KB have arrived.
+    const chunked = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const request = httpRequest(`${base}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' }
+      });
+      request.on('error', reject);
+      request.on('response', (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => (body += chunk));
+        response.on('end', () => resolve({ status: response.statusCode!, body }));
+      });
+      for (let at = 0; at < oversized.length; at += 1024) request.write(oversized.slice(at, at + 1024));
+      request.end();
+    });
+
+    for (const { status, body } of [
+      { status: withLength.status, body: await withLength.text() },
+      chunked
+    ]) {
+      expect(status).toBe(413);
+      const answer = JSON.parse(body) as Record<string, unknown>;
+      expect(answer).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+      expect(answer.error_description).toContain('8192 bytes');
+    }
+    expect(withLength.headers.get('content-type')).toMatch(/^application\/json/);
+    expect(await clientRows()).toBe(rowsBefore);
+  });
+
+  it('answers malformed registration JSON with a JSON 400', async () => {
+    const response = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"redirect_uris": ['
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+  });
+
+  it("registers a client that sends claude.ai's registration shape", async () => {
+    const response = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Claude',
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    expect(response.status).toBe(201);
+    expect(((await response.json()) as { client_id?: string }).client_id).toBeTruthy();
+  });
+
   // The SDK default is 30 days, after which /token answers invalid_client. The registration
   // answer is the only place the secret appears; the store keeps its SHA-256.
   it('gives a confidential client a secret that never expires, storing only its hash', async () => {

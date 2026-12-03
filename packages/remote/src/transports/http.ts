@@ -78,6 +78,8 @@ const MCP_UNAUTHENTICATED_CALLS_PER_IP_PER_MINUTE = 300;
 const CALLBACK_CALLS_PER_IP_PER_MINUTE = 30;
 /** No catalog endpoint takes a file or base64 body; the SDK default is 4 MiB. */
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
+/** Registration is open to anyone; a real client's metadata is well under 1 KB. The SDK allows 100 KB. */
+const MAX_REGISTER_BODY_BYTES = 8 * 1024;
 
 /** Heroku's router gives up after 30 s, so a slower request is a dead socket. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -190,6 +192,11 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     // refuses (size, charset, encoding, parameter count, an aborted body) gets
     // Express's error, without the SDK's CORS headers and before its 405 check.
     app.use(['/token', '/revoke'], express.urlencoded({ extended: false }), hashPresentedClientSecret);
+    // Capped ahead of the SDK's own JSON parser, which then passes the request over because its
+    // stream is already read (body-parser 2.x checks onFinished.isFinished). A refused body never
+    // reaches registerClient, so no client is stored. Accepted, as for /token: the refusal has
+    // no CORS headers and comes before the SDK's 405 check and its per-IP limit.
+    app.use('/register', express.json({ limit: MAX_REGISTER_BODY_BYTES }), refuseUnreadableRegistration);
     app.use(
       mcpAuthRouter({
         provider,
@@ -596,6 +603,23 @@ async function resolveIdentity(req: Request, auth: McpAuth): Promise<Caller | un
 /** The bearer joins the redaction set, so no logged error can carry it either. */
 function withSecret(context: ToolContext, secret: string): ToolContext {
   return { ...context, secrets: [...context.secrets, secret] };
+}
+
+/** body-parser's errors on /register, in RFC 7591's error shape instead of Express's HTML page. */
+function refuseUnreadableRegistration(error: unknown, _req: Request, res: Response, next: NextFunction): void {
+  const { status, type } = (error ?? {}) as { status?: number; type?: string };
+  // Every body-parser error has a type; anything else is not about the body.
+  if (type === undefined) return next(error);
+  // Fixed texts: body-parser's messages can quote the caller's charset or encoding back.
+  const [httpStatus, description] =
+    status === 413
+      ? [413, `Request body must not exceed ${MAX_REGISTER_BODY_BYTES} bytes`]
+      : status === 415
+        ? [415, 'Send the client metadata as UTF-8 JSON']
+        : type === 'entity.parse.failed'
+          ? [400, 'Invalid JSON']
+          : [400, 'Could not read the request body'];
+  res.status(httpStatus).json({ error: 'invalid_client_metadata', error_description: description });
 }
 
 /** An unexpected throw in the consent/callback flow; the message never reaches the browser. */

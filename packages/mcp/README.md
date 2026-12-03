@@ -721,8 +721,8 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   is spoofable. An `/mcp` body over 1 MiB is a 413, a compressed or non-UTF-8 body a 415, and
   a JSON-RPC batch a 400, so one request is one call. These are JSON-RPC error bodies:
   `-32000` (429, 413, 415) and `-32600` (batch). A `/register` body over 8 KB is a 413
-  (a real client's metadata is well under 1 KB), malformed JSON a 400 and a non-UTF-8 body
-  a 415, each with an RFC 7591 `invalid_client_metadata` JSON body; no client is stored.
+  (a real client's metadata is well under 1 KB), malformed JSON a 400 and a compressed or
+  non-UTF-8 body a 415, each with an RFC 7591 `invalid_client_metadata` JSON body; no client is stored.
 
 **Registering at hub.** Once per hub environment, from a hub console:
 

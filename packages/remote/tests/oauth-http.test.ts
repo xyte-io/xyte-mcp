@@ -11,6 +11,7 @@ import {
 } from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -905,6 +906,30 @@ describe('oauth over http, in order', () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+  });
+
+  // Not inflated, as on /mcp: a compressed body is refused before anything reads it, a corrupt one too.
+  it('refuses a compressed registration body with a JSON 415, storing no client', async () => {
+    const clientRows = async () =>
+      (await admin?.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`))?.rows[0]?.count;
+    const rowsBefore = await clientRows();
+    const metadata = JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' });
+    for (const [label, body] of [
+      ['gzip', gzipSync(metadata)],
+      ['corrupt gzip', Buffer.from('not gzip at all')]
+    ] as const) {
+      const response = await fetch(`${base}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+        body
+      });
+      expect(response.status, label).toBe(415);
+      expect(await response.json(), label).toEqual({
+        error: 'invalid_client_metadata',
+        error_description: 'Send the client metadata as uncompressed UTF-8 JSON'
+      });
+    }
+    expect(await clientRows()).toBe(rowsBefore);
   });
 
   it("registers a client that sends claude.ai's registration shape", async () => {

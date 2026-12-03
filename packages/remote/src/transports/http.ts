@@ -205,7 +205,11 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     // stream is already read (body-parser 2.x checks onFinished.isFinished). A refused body never
     // reaches registerClient, so no client is stored. Accepted, as for /token: the refusal has
     // no CORS headers and comes before the SDK's 405 check and its per-IP limit.
-    app.use('/register', express.json({ limit: MAX_REGISTER_BODY_BYTES }), refuseUnreadableRegistration);
+    app.use(
+      '/register',
+      express.json({ limit: MAX_REGISTER_BODY_BYTES, inflate: false }),
+      refuseUnreadableRegistration
+    );
     app.use(
       mcpAuthRouter({
         provider,
@@ -614,17 +618,21 @@ function withSecret(context: ToolContext, secret: string): ToolContext {
   return { ...context, secrets: [...context.secrets, secret] };
 }
 
-/** body-parser's errors on /register, in RFC 7591's error shape instead of Express's HTML page. */
+/**
+ * body-parser's errors on /register, in RFC 7591's error shape instead of Express's HTML page.
+ * Only the parser can fail before it, and not all of its errors carry a `type`, so every error
+ * here is a body error.
+ */
 function refuseUnreadableRegistration(error: unknown, _req: Request, res: Response, next: NextFunction): void {
+  // Express's documented rule: once an answer has started, only its own handler can end it.
+  if (res.headersSent) return next(error);
   const { status, type } = (error ?? {}) as { status?: number; type?: string };
-  // Every body-parser error has a type; anything else is not about the body.
-  if (type === undefined) return next(error);
   // Fixed texts: body-parser's messages can quote the caller's charset or encoding back.
   const [httpStatus, description] =
     status === 413
       ? [413, `Request body must not exceed ${MAX_REGISTER_BODY_BYTES} bytes`]
       : status === 415
-        ? [415, 'Send the client metadata as UTF-8 JSON']
+        ? [415, 'Send the client metadata as uncompressed UTF-8 JSON']
         : type === 'entity.parse.failed'
           ? [400, 'Invalid JSON']
           : [400, 'Could not read the request body'];

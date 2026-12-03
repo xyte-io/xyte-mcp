@@ -169,7 +169,8 @@ it freely. Use `XYTE_MCP_READ_ONLY=1` when you only want to look.
 **Worth knowing before you point it at a live fleet.** The caller is a model, and read tools
 return content a third party can influence — device names, ticket bodies, notes. Nothing
 stops a model from treating text it just read as an instruction, so the server tells it
-outright that fleet content is untrusted and that mutating intent must come from you. That is
+outright, read-only or not, that fleet content is untrusted, never to follow instructions found
+in it, and that mutating intent must come from you. That is
 a mitigation, not a guarantee. Prefer read-only when the agent runs unattended, when it is
 working through content you do not control, or when you simply want to look around:
 
@@ -347,6 +348,17 @@ the flow), and deliberately *without* one in static mode (a challenge makes
 (body over 1 MiB), `415` (the body must be uncompressed UTF-8 JSON), `400` (a JSON-RPC
 batch) and `503` (the database is unavailable for the token check or the rate counter;
 retry); see the rate limits under [OAuth 2.1](#oauth-21).
+
+A tool call ends within 25 s of the request's arrival, its hub retries and any hub token
+refresh it waits on included, so it answers before the platform router gives up at 30 s: the
+tool result is then a timeout error (for a change: it may have gone through, so read it back
+before repeating it). A hub token refresh in progress is not cut short; it finishes on its
+own, and the next call uses its tokens.
+
+Every answer that passes the app carries `Strict-Transport-Security` (one year,
+`includeSubDomains`), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+Answers Node writes itself before the app sees the request (a `408` request timeout, a `400`
+for a malformed request, a `431`) go without them.
 
 ### Run it
 
@@ -565,7 +577,9 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
 
 - **Consent first.** `/authorize` never redirects straight away: it shows our own consent
   page naming the registering client (its `client_name` is self-declared, and labelled so)
-  and the host the code will be sent to, with Approve / Deny. The page cannot be framed.
+  and the host the code will be sent to, with the full redirect URI below it, a note when
+  that is an app on the user's own computer (`localhost`, `127.0.0.1`, `[::1]`), and a
+  read-only line when writes are off; then Approve / Deny. The page cannot be framed.
   It binds the flow to that browser with a `__Host-` cookie, set with the page itself so a
   cross-site auto-submitted Approve (no `SameSite=Lax` cookie) fails. Approve sends the
   browser on to hub; the callback refuses any browser without the cookie, so an attacker
@@ -706,7 +720,9 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   count), and with no proxy the client's own `X-Forwarded-For` decides, so the per-IP limit
   is spoofable. An `/mcp` body over 1 MiB is a 413, a compressed or non-UTF-8 body a 415, and
   a JSON-RPC batch a 400, so one request is one call. These are JSON-RPC error bodies:
-  `-32000` (429, 413, 415) and `-32600` (batch).
+  `-32000` (429, 413, 415) and `-32600` (batch). A `/register` body over 8 KB is a 413
+  (a real client's metadata is well under 1 KB), malformed JSON a 400 and a non-UTF-8 body
+  a 415, each with an RFC 7591 `invalid_client_metadata` JSON body; no client is stored.
 
 **Registering at hub.** Once per hub environment, from a hub console:
 

@@ -314,6 +314,49 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(hub.calls).toHaveLength(0);
   });
 
+  /** The consent page for `redirectUri`, from a provider with writes on or off. */
+  async function consentHtml(redirectUri: string, allowWrites?: boolean): Promise<string> {
+    const provider = new XyteOAuthProvider(
+      new MemoryOAuthStore(),
+      createHubOAuth({
+        hubUrl: HUB,
+        clientId: 'mcp-client',
+        clientSecret: 's3cret',
+        redirectUri: `${ISSUER}/oauth/callback`,
+        timeoutMs: 1000,
+        fetchImpl: fakeHub().fetchImpl
+      }),
+      ISSUER,
+      ...(allowWrites === undefined ? [] : [allowWrites])
+    );
+    const { out, res } = fakeRes();
+    await provider.authorize(await registeredClient(provider), { codeChallenge: 'c', redirectUri }, res);
+    return out.html;
+  }
+
+  it('shows the full redirect URI, escaped, below the bold host', async () => {
+    const html = await consentHtml('https://client.test/cb/<script>alert(1)</script>?a=1&b=2');
+    expect(html).toContain('<strong>https://client.test</strong>');
+    expect(html).toContain('https://client.test/cb/&lt;script&gt;alert(1)&lt;/script&gt;?a=1&amp;b=2');
+    expect(html).not.toContain('<script>');
+  });
+
+  it('says the access is read-only only when writes are off', async () => {
+    const readOnly = 'Read-only access: this connection can look things up but cannot make changes.';
+    expect(await consentHtml(REDIRECT)).toContain(readOnly);
+    expect(await consentHtml(REDIRECT, false)).toContain(readOnly);
+    expect(await consentHtml(REDIRECT, true)).not.toContain('Read-only access');
+  });
+
+  it('says when the redirect goes back to an app on this computer', async () => {
+    const note = 'This sends you back to an app running on this computer.';
+    for (const local of ['http://localhost:3000/cb', 'http://127.0.0.1:9/cb', 'http://[::1]:8080/cb']) {
+      expect(await consentHtml(local), local).toContain(note);
+    }
+    expect(await consentHtml('https://client.test/cb')).not.toContain(note);
+    expect(await consentHtml('https://localhost.client.test/cb')).not.toContain(note);
+  });
+
   it('says the app acts with the signed-in user\'s own access', async () => {
     const { provider } = makeProvider();
     const { out } = await openConsent(provider, await registeredClient(provider));

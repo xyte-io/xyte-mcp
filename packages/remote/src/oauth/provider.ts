@@ -165,7 +165,9 @@ export class XyteOAuthProvider implements OAuthServerProvider {
     private readonly store: OAuthStore,
     private readonly hub: HubOAuth,
     /** e.g. https://<app>.herokuapp.com — no trailing slash. */
-    private readonly issuerUrl: string
+    private readonly issuerUrl: string,
+    /** Only for the consent page's wording; the tools enforce it. */
+    private readonly allowWrites = false
   ) {
     this.clientsStore = {
       getClient: async (clientId) => {
@@ -302,7 +304,8 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       .send(
         consentPage({
           clientName: typeof client.client_name === 'string' ? client.client_name : undefined,
-          redirectTarget: redirectTarget(params.redirectUri),
+          redirectUri: params.redirectUri,
+          allowWrites: this.allowWrites,
           pendingId,
           csrf
         })
@@ -1198,6 +1201,11 @@ function redirectTarget(uri: string): string {
   return url.host ? `${url.protocol}//${url.host}` : url.href;
 }
 
+/** The user's own machine: a desktop or CLI app, which the user should recognise as one they started. */
+function redirectsToThisComputer(uri: string): boolean {
+  return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(uri).hostname);
+}
+
 function frameDeny(res: Response): Response {
   return res
     .setHeader('Content-Security-Policy', "frame-ancestors 'none'")
@@ -1216,7 +1224,8 @@ function escapeHtml(value: string): string {
 
 function consentPage(options: {
   clientName?: string;
-  redirectTarget: string;
+  redirectUri: string;
+  allowWrites: boolean;
   pendingId: string;
   csrf: string;
 }): string {
@@ -1238,6 +1247,7 @@ function consentPage(options: {
     h1 { font-size: 1.1rem; margin: 0 0 1rem; }
     p { color: #333; font-size: .9rem; margin: 0 0 .75rem; }
     .note { color: #777; font-size: .8rem; }
+    .uri { font-family: ui-monospace, monospace; font-size: .8rem; overflow-wrap: anywhere; }
     .actions { display: flex; gap: .75rem; margin-top: 1.25rem; }
     button { flex: 1; padding: .6rem; border: 1px solid #2450ff; border-radius: 4px;
              font-size: .95rem; cursor: pointer; background: #fff; color: #2450ff; }
@@ -1250,7 +1260,16 @@ function consentPage(options: {
     <p>${name} wants to use the Xyte API on your behalf, with your own access in the
       organization you pick next.</p>
     <p>After you sign in, you will be sent back to
-      <strong>${escapeHtml(options.redirectTarget)}</strong>.</p>
+      <strong>${escapeHtml(redirectTarget(options.redirectUri))}</strong>.</p>
+    <p class="uri">${escapeHtml(options.redirectUri)}</p>${
+      redirectsToThisComputer(options.redirectUri)
+        ? '\n    <p class="note">This sends you back to an app running on this computer.</p>'
+        : ''
+    }${
+      options.allowWrites
+        ? ''
+        : '\n    <p>Read-only access: this connection can look things up but cannot make changes.</p>'
+    }
     <p class="note">Only approve if you started this connection yourself.</p>
     <input type="hidden" name="pending" value="${escapeHtml(options.pendingId)}">
     <input type="hidden" name="csrf" value="${escapeHtml(options.csrf)}">

@@ -191,7 +191,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         timeoutMs: config.timeoutMs,
         fetchImpl: hubFetch
       }),
-      oauth.issuerUrl
+      oauth.issuerUrl,
+      config.allowWrites
     );
 
     // Ahead of the SDK's client authentication there, which then compares

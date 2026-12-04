@@ -185,6 +185,41 @@ describe('createHttpClient with a caller signal', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('says cancelled when the caller aborts while the body is read', async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = new ReadableStream({
+        start(stream) {
+          init?.signal?.addEventListener('abort', () => stream.error(new DOMException('Aborted', 'AbortError')));
+        }
+      });
+      setTimeout(() => controller.abort(), 5);
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const client = createHttpClient({ fetchImpl: fetchImpl as unknown as typeof fetch });
+
+    const error = await client.request({ ...request(), signal: controller.signal }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(XyteError);
+    expect((error as XyteError).message).toBe('Request to organization.devices.getDevices was cancelled');
+  });
+
+  // The answer came after the cancel: nobody waits for it, so it is the cancel that is reported.
+  it('says cancelled, with no backoff and no retry, when a 503 lands after the caller aborted', async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      controller.abort();
+      return jsonResponse(503, { error: 'busy' });
+    });
+    const sleepImpl = vi.fn(async () => undefined);
+    const client = createHttpClient({ fetchImpl: fetchImpl as unknown as typeof fetch, sleepImpl });
+
+    await expect(client.request({ ...request(), signal: controller.signal })).rejects.toThrow(
+      'Request to organization.devices.getDevices was cancelled'
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sleepImpl).not.toHaveBeenCalled();
+  });
+
   it('still times out each attempt on its own timer', async () => {
     const fetchImpl = hangingFetch();
     const client = createHttpClient({

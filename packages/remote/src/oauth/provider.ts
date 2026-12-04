@@ -1203,7 +1203,9 @@ function redirectTarget(uri: string): string {
 
 /** The user's own machine: a desktop or CLI app, which the user should recognise as one they started. */
 function redirectsToThisComputer(uri: string): boolean {
-  return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(uri).hostname);
+  const url = new URL(uri);
+  // A custom scheme opens whatever app claims it, wherever its "host" points.
+  return ['http:', 'https:'].includes(url.protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
 }
 
 function frameDeny(res: Response): Response {
@@ -1247,6 +1249,7 @@ function consentPage(options: {
     h1 { font-size: 1.1rem; margin: 0 0 1rem; }
     p { color: #333; font-size: .9rem; margin: 0 0 .75rem; }
     .note { color: #777; font-size: .8rem; }
+    strong { overflow-wrap: anywhere; }
     .uri { font-family: ui-monospace, monospace; font-size: .8rem; overflow-wrap: anywhere; }
     .actions { display: flex; gap: .75rem; margin-top: 1.25rem; }
     button { flex: 1; padding: .6rem; border: 1px solid #2450ff; border-radius: 4px;

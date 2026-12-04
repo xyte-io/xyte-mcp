@@ -71,12 +71,14 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
           const response = await attemptOnce(fetchImpl, request, timeoutMs);
           return { ...response, durationMs: elapsed(startedAt), attempts: attempt };
         } catch (error) {
+          // Whatever failed after the caller's cancel (the body read, a late 5xx), nobody waits for it.
+          if (request.signal?.aborted) throw cancelled(request);
           lastError = error;
           const retriable =
             (error instanceof XyteHttpError && error.retriable) ||
             (error instanceof XyteError &&
               (error.kind === 'network' || error.kind === 'timeout'));
-          if (!retriable || attempt === maxAttempts || request.signal?.aborted) break;
+          if (!retriable || attempt === maxAttempts) break;
           await sleepImpl(retryBackoffMs * attempt);
         }
       }
@@ -111,8 +113,6 @@ async function attemptOnce(
       signal: request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal
     });
   } catch (error) {
-    // The caller's cancel first: it is not this attempt's timeout.
-    if (request.signal?.aborted) throw cancelled(request);
     if (controller.signal.aborted) {
       throw new XyteError('timeout', `Request to ${request.endpointKey} timed out after ${timeoutMs}ms`);
     }

@@ -1,3 +1,4 @@
+import type { ToolContext } from '@xyteai/mcp/context.js';
 import type { HttpClient, HttpRequest } from '@xyteai/mcp/http/client.js';
 import { XyteError } from '@xyteai/mcp/http/errors.js';
 
@@ -14,12 +15,12 @@ export function withDeadline(http: HttpClient, deadlineAt: number): HttpClient {
   return {
     async request(request) {
       const remainingMs = deadlineAt - performance.now();
-      if (remainingMs <= 0) throw deadlinePassed(request);
+      if (remainingMs <= 0) throw deadlinePassed(request, ['Nothing was sent, so it is safe to try again.']);
       const controller = new AbortController();
       let timer: NodeJS.Timeout | undefined;
       const deadline = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
-          reject(deadlinePassed(request));
+          reject(deadlinePassed(request, [requestInFlightHint(request)]));
           controller.abort();
         }, remainingMs);
       });
@@ -33,11 +34,18 @@ export function withDeadline(http: HttpClient, deadlineAt: number): HttpClient {
   };
 }
 
-function deadlinePassed(request: HttpRequest): XyteError {
-  const changes = !['GET', 'HEAD'].includes(request.method.toUpperCase());
-  return new XyteError('timeout', `${request.endpointKey} did not finish within the time limit.`, [
-    changes
-      ? 'The change may have gone through. Read it back before you repeat it.'
-      : 'Try again, or narrow the request (for example a filter or a smaller page).'
-  ]);
+/** One call's context: a copy, since the static-bearer context is shared by every call. */
+export function withToolCallDeadline(context: ToolContext, deadlineAt: number): ToolContext {
+  return { ...context, http: withDeadline(context.http, deadlineAt) };
+}
+
+function deadlinePassed(request: HttpRequest, hints: string[]): XyteError {
+  return new XyteError('timeout', `${request.endpointKey} did not finish within the time limit.`, hints);
+}
+
+/** The request may have reached the hub, or be waiting on a token refresh first. */
+function requestInFlightHint(request: HttpRequest): string {
+  return ['GET', 'HEAD'].includes(request.method.toUpperCase())
+    ? 'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+    : 'The change may have gone through. Read it back before you repeat it.';
 }

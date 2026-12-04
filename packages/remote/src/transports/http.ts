@@ -16,7 +16,8 @@ import {
 import { createToolContext, type ToolContext } from '@xyteai/mcp/context.js';
 import { createHttpClient } from '@xyteai/mcp/http/client.js';
 import { withRateBucketSecret } from '../hub-fetch.js';
-import { withDeadline } from '../tool-deadline.js';
+import { logProcessCrash } from '../crash-handler.js';
+import { withToolCallDeadline } from '../tool-deadline.js';
 import { createHubOAuth } from '../oauth/hub-oauth.js';
 import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../oauth/provider.js';
 import { PgOAuthStore } from '../oauth/pg-store.js';
@@ -93,7 +94,10 @@ const HEADERS_TIMEOUT_MS = 20_000;
 
 /** Under Heroku's 30 s SIGTERM-to-SIGKILL window. */
 const SHUTDOWN_DEADLINE_MS = 28_000;
-/** In-flight requests get this long before the provider drain starts regardless. */
+/**
+ * In-flight requests get this long before the provider drain starts regardless; a tool call
+ * older than this at SIGTERM is cut on a deploy, as before the 25 s tool-call limit.
+ */
 const REQUEST_GRACE_MS = 10_000;
 /** A health probe answer is reused this long after its database check ends. */
 const HEALTH_CHECK_REUSE_MS = 2_000;
@@ -336,7 +340,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     inflate: false,
     type: (req) => isJsonContentType(req.headers['content-type'])
   });
-  // First, so the tool-call deadline also covers the token check and the rate limits.
+  // First, so the tool-call deadline counts the token check and the rate limits too. Counted,
+  // not bounded: a slow token check or rate-limit store can still take a request past 30 s.
   const stampArrival = (_req: Request, res: Response, next: NextFunction) => {
     res.locals.arrivedAt = performance.now();
     next();
@@ -395,19 +400,17 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     respondJsonRpcError(res, 404, -32601, `no such path — MCP is served at ${MCP_PATH}`);
   });
 
+  // Express 5 hands a listen error (EADDRINUSE, …) to this callback, not to an 'error'
+  // listener: ignored, the process would log "ready" and serve nothing.
   const listener = await new Promise<Server>((resolve, reject) => {
-    const server = app.listen(port, () => {
-      server.off('error', reject);
-      resolve(server);
-    });
-    server.once('error', reject);
+    const server = app.listen(port, (error?: Error) => (error ? reject(error) : resolve(server)));
   });
   listener.requestTimeout = REQUEST_TIMEOUT_MS;
   listener.headersTimeout = HEADERS_TIMEOUT_MS;
   // Once listening, a server error (EMFILE on accept, …) is fatal; say so
   // rather than crash on an unhandled 'error' event, and let the platform restart us.
   listener.on('error', (error) => {
-    logError(`http listener failed: ${error.message}`);
+    logProcessCrash('listener_error', error);
     process.exit(1);
   });
   // OAuth mode: expired pending sign-ins and tokens, and grants and clients
@@ -444,12 +447,21 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // Drain before the pool goes: a rotated hub pair that never reaches the store
   // is replayed on the next refresh, and hub then ends the user's sign-in.
   // store.close() waits for a cleanup statement in flight, not the whole run.
-  let stopping: Promise<void> | undefined;
+  // Never rejects: a failed drain is one fixed line, the store still closes, and stop()
+  // answers false, so a planned restart exits 1 without a process_crash page.
+  let stopping: Promise<boolean> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
       clearInterval(oauthCleanup);
-      await provider?.drain();
-      await store?.close().catch(() => undefined);
+      try {
+        await provider?.drain();
+        return true;
+      } catch (error) {
+        logError(`shutdown failed: ${errorCodeOf(error)}`);
+        return false;
+      } finally {
+        await store?.close().catch(() => undefined);
+      }
     })());
   listener.once('close', () => void stop());
 
@@ -471,8 +483,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         // A kept-alive connection would hold close() open past the deadline.
         setTimeout(resolve, REQUEST_GRACE_MS).unref();
       });
-      await stop();
-      process.exit(0);
+      process.exit((await stop()) ? 0 : 1);
     })();
   };
   process.once('SIGTERM', shutdown);
@@ -514,8 +525,7 @@ async function handleMcp(
   deadlineAt: number
 ): Promise<void> {
   const { who } = caller;
-  // A copy per request: the static-bearer context is shared by every call.
-  const context = { ...caller.context, http: withDeadline(caller.context.http, deadlineAt) };
+  const context = withToolCallDeadline(caller.context, deadlineAt);
   const server = createServer(context, {
     onToolCall: (call) =>
       logEvent('tool_call', {
@@ -635,7 +645,7 @@ function refuseUnreadableRegistration(error: unknown, _req: Request, res: Respon
         ? [415, 'Send the client metadata as uncompressed UTF-8 JSON']
         : type === 'entity.parse.failed'
           ? [400, 'Invalid JSON']
-          : [400, 'Could not read the request body'];
+          : [status ?? 400, 'Could not read the request body'];
   res.status(httpStatus).json({ error: 'invalid_client_metadata', error_description: description });
 }
 

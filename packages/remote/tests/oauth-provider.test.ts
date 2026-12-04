@@ -363,6 +363,8 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     }
     expect(await consentHtml('https://client.test/cb')).not.toContain(note);
     expect(await consentHtml('https://localhost.client.test/cb')).not.toContain(note);
+    // Only a web address can be a loopback one; a custom scheme opens whatever app claims it.
+    expect(await consentHtml('myapp://localhost/cb')).not.toContain(note);
   });
 
   it('says the app acts with the signed-in user\'s own access', async () => {

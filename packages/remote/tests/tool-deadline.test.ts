@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHttpClient, type HttpClient, type HttpRequest } from '@xyteai/mcp/http/client.js';
 import { XyteError } from '@xyteai/mcp/http/errors.js';
-import { withDeadline } from '../src/tool-deadline.js';
+import type { ToolContext } from '@xyteai/mcp/context.js';
+import { withDeadline, withToolCallDeadline } from '../src/tool-deadline.js';
 
 const read = (): HttpRequest => ({
   method: 'GET',
@@ -35,7 +36,9 @@ describe('withDeadline', () => {
     expect(error).toBeInstanceOf(XyteError);
     expect(error.kind).toBe('timeout');
     expect(error.message).toBe('organization.devices.getDevices did not finish within the time limit.');
-    expect(error.hints).toEqual(['Try again, or narrow the request (for example a filter or a smaller page).']);
+    expect(error.hints).toEqual([
+      'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+    ]);
     expect(performance.now() - startedAt).toBeGreaterThanOrEqual(45);
     expect(upstream.signals[0]?.aborted).toBe(true);
   });
@@ -47,13 +50,29 @@ describe('withDeadline', () => {
     expect(error.hints).toEqual(['The change may have gone through. Read it back before you repeat it.']);
   });
 
-  it('refuses at once, calling nothing, when no time is left', async () => {
+  it.each(['GET', 'POST'])('refuses a %s at once, calling nothing, when no time is left', async (method) => {
     const upstream = { request: vi.fn() };
     const error = (await withDeadline(upstream, performance.now() - 1)
-      .request(read())
+      .request({ ...read(), method })
       .catch((e: unknown) => e)) as XyteError;
     expect(error.kind).toBe('timeout');
+    expect(error.hints).toEqual(['Nothing was sent, so it is safe to try again.']);
     expect(upstream.request).not.toHaveBeenCalled();
+  });
+
+  it('passes an answer that lands shortly before the deadline through, unaborted', async () => {
+    let signal: AbortSignal | undefined;
+    const upstream: HttpClient = {
+      request: async (request) => {
+        signal = request.signal;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return { status: 200, statusText: 'OK', durationMs: 40, attempts: 1, data: { late: true } };
+      }
+    };
+    const response = await withDeadline(upstream, performance.now() + 80).request(read());
+    expect(response.data).toEqual({ late: true });
+    await new Promise((resolve) => setTimeout(resolve, 60)); // past the deadline: the timer was cleared
+    expect(signal?.aborted).toBe(false);
   });
 
   it('passes an answer before the deadline through, leaving the request unaborted', async () => {
@@ -94,5 +113,19 @@ describe('withDeadline', () => {
     await vi.waitFor(() => expect(sent).toBeDefined());
     await expect(sent).rejects.toThrow('was cancelled');
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+// The static-bearer context is one object shared by every call: each call gets its own copy.
+describe('withToolCallDeadline', () => {
+  it('gives the call a deadline-bound copy, leaving the shared context untouched', async () => {
+    const http: HttpClient = { request: () => new Promise(() => undefined) };
+    const shared = { http, secrets: ['s'] } as unknown as ToolContext;
+
+    const call = withToolCallDeadline(shared, performance.now() + 10);
+    expect(shared.http).toBe(http);
+    expect(call.http).not.toBe(http);
+    expect(call.secrets).toBe(shared.secrets);
+    await expect(call.http.request(read())).rejects.toMatchObject({ kind: 'timeout' });
   });
 });

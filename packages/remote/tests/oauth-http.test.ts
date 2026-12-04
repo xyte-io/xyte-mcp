@@ -10,6 +10,7 @@ import {
   type ServerResponse
 } from 'node:http';
 import { createRequire } from 'node:module';
+import { connect } from 'node:net';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import pg from 'pg';
@@ -853,21 +854,47 @@ describe('oauth over http, in order', () => {
     }
   });
 
-  // Registration is open, so its body is capped: a real client's metadata is well under 1 KB.
-  it('refuses a registration body over 8 KB with a JSON 413, storing no client', async () => {
-    const clientRows = async () =>
-      (await admin?.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`))?.rows[0]?.count;
-    const rowsBefore = await clientRows();
-    const oversized = JSON.stringify({
-      client_name: 'x'.repeat(9 * 1024),
-      redirect_uris: [REDIRECT],
-      token_endpoint_auth_method: 'none'
-    });
-    const withLength = await fetch(`${base}/register`, {
+  /**
+   * Fails unless the client store holds `before` clients. Readable only on the Postgres store
+   * (the in-memory one lives in the server process), so without TEST_DATABASE_URL the check is
+   * skipped here and made by CI's pg-store job.
+   */
+  async function clientCount(): Promise<number | undefined> {
+    if (!admin) return undefined;
+    const { rows } = await admin.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`);
+    return Number(rows[0]!.count);
+  }
+  async function expectClientCount(before: number | undefined): Promise<void> {
+    if (!admin) return;
+    expect(before).toEqual(expect.any(Number));
+    expect(await clientCount()).toBe(before);
+  }
+  /** Registration metadata of exactly `bytes` bytes, valid but for its size. */
+  function registrationOfSize(bytes: number): string {
+    const shell = { client_name: '', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' };
+    const body = JSON.stringify({ ...shell, client_name: 'x'.repeat(bytes - JSON.stringify(shell).length) });
+    expect(Buffer.byteLength(body)).toBe(bytes);
+    return body;
+  }
+  const registerJson = (body: string | Buffer, headers: Record<string, string> = {}) =>
+    fetch(`${base}/register`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: oversized
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body
     });
+
+  // Registration is open, so its body is capped: a real client's metadata is well under 1 KB.
+  it('accepts a registration body of exactly 8 KB and refuses one byte more', async () => {
+    expect((await registerJson(registrationOfSize(8192))).status).toBe(201);
+    const before = await clientCount();
+    expect((await registerJson(registrationOfSize(8193))).status).toBe(413);
+    await expectClientCount(before);
+  });
+
+  it('refuses a registration body over 8 KB with a JSON 413, storing no client', async () => {
+    const before = await clientCount();
+    const oversized = registrationOfSize(9 * 1024);
+    const withLength = await registerJson(oversized);
     // Chunked, with no Content-Length: refused once 8 KB have arrived.
     const chunked = await new Promise<{ status: number; body: string }>((resolve, reject) => {
       const request = httpRequest(`${base}/register`, {
@@ -890,46 +917,58 @@ describe('oauth over http, in order', () => {
       chunked
     ]) {
       expect(status).toBe(413);
-      const answer = JSON.parse(body) as Record<string, unknown>;
-      expect(answer).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
-      expect(answer.error_description).toContain('8192 bytes');
+      expect(JSON.parse(body)).toEqual({
+        error: 'invalid_client_metadata',
+        error_description: 'Request body must not exceed 8192 bytes'
+      });
     }
     expect(withLength.headers.get('content-type')).toMatch(/^application\/json/);
-    expect(await clientRows()).toBe(rowsBefore);
+    await expectClientCount(before);
   });
 
   it('answers malformed registration JSON with a JSON 400', async () => {
-    const response = await fetch(`${base}/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: '{"redirect_uris": ['
-    });
+    const response = await registerJson('{"redirect_uris": [');
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+    expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: 'Invalid JSON' });
+  });
+
+  // The client stops sending before its Content-Length is reached (a half-close). Node's HTTP
+  // parser answers that 400 itself, before the app, so it is not the JSON 400 of a read error.
+  it('stores no client for a registration body cut short, which Node answers 400', async () => {
+    const before = await clientCount();
+    const { port } = new URL(base);
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connect(Number(port), '127.0.0.1');
+      let answer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => (answer += chunk));
+      socket.on('end', () => resolve(answer));
+      socket.on('error', reject);
+      socket.end(
+        'POST /register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n' +
+          'Content-Length: 100\r\nConnection: close\r\n\r\n{"redirect_uris":'
+      );
+    });
+    expect(raw).toBe('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    await expectClientCount(before);
   });
 
   // Not inflated, as on /mcp: a compressed body is refused before anything reads it, a corrupt one too.
   it('refuses a compressed registration body with a JSON 415, storing no client', async () => {
-    const clientRows = async () =>
-      (await admin?.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`))?.rows[0]?.count;
-    const rowsBefore = await clientRows();
+    const before = await clientCount();
     const metadata = JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' });
     for (const [label, body] of [
       ['gzip', gzipSync(metadata)],
       ['corrupt gzip', Buffer.from('not gzip at all')]
     ] as const) {
-      const response = await fetch(`${base}/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
-        body
-      });
+      const response = await registerJson(body, { 'Content-Encoding': 'gzip' });
       expect(response.status, label).toBe(415);
       expect(await response.json(), label).toEqual({
         error: 'invalid_client_metadata',
         error_description: 'Send the client metadata as uncompressed UTF-8 JSON'
       });
     }
-    expect(await clientRows()).toBe(rowsBefore);
+    await expectClientCount(before);
   });
 
   it("registers a client that sends claude.ai's registration shape", async () => {
@@ -1330,6 +1369,9 @@ describe('oauth over http, in order', () => {
         expect(status).toBe(200);
         expect(body.result?.isError).toBe(true);
         expect(body.result?.content?.[0]?.text).toContain('did not finish within the time limit');
+        expect(body.result?.content?.[0]?.text).toContain(
+          'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+        );
         expect(ms).toBeGreaterThan(24_000);
         expect(ms).toBeLessThan(30_000);
       }
@@ -1354,6 +1396,8 @@ describe('oauth over http, in order', () => {
     // A retry with the new token would follow the refresh at once; the timed-out call sends none.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(sentWith('xoat_22')).toBe(0);
+    // The first attempt and one retry after its 15 s timer; the deadline stops any further one.
+    expect(sentWith('xoat_20')).toBeLessThanOrEqual(2);
     expect(events('tool_call').slice(-2)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ connection: slow.connection, outcome: 'error', reason: 'timeout' }),

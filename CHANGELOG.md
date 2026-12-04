@@ -16,9 +16,9 @@
 - For code that imports the package: `HttpRequest` (`./http/client.js`) has an optional `signal`. Once it aborts, the client aborts the request in flight and sends nothing more, not even a retry; the error says the request was cancelled. stdio never sets it.
 - Hosted server (not in the npm package): a tool call ends within 25 s of the request's arrival, hub retries and any hub token refresh it waits on included, with a timeout error, before the platform router drops the request at 30 s. A hub token refresh in progress finishes on its own, so the connection is kept.
 - Hosted server (not in the npm package): a `/register` body over 8 KB is refused with 413; every body error there gets an RFC 7591 JSON error and stores no client.
-- Hosted server (not in the npm package): `Strict-Transport-Security`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every answer.
+- Hosted server (not in the npm package): `Strict-Transport-Security`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every answer the app writes (not on the `408`, `400` or `431` that Node writes itself before the app sees the request).
 - Hosted server (not in the npm package): the consent page shows the full redirect URI, a note when it goes back to an app on the user's own computer, and a read-only line when writes are off.
-- Hosted server (not in the npm package): an unhandled promise rejection or uncaught exception writes one `process_crash` event, without the error's message, and exits with code 1.
+- Hosted server (not in the npm package): an unhandled promise rejection or uncaught exception, a failed HTTP listener or a boot failure other than configuration writes one `process_crash` event, without the error's message, and exits with code 1. A port already in use at boot now ends the process instead of leaving it running without listening.
 - Hosted server (not in the npm package): the repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub).
 
 ## 0.5.3

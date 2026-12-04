@@ -79,7 +79,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_ALLOW_WRITES` | **Hosted server:** set to `1` to permit writes; a hosted server is read-only otherwise. Over stdio, see below. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. |
+| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. On the hosted server a whole tool call, retries included, is also limited to 25 s. |
 | `XYTE_MCP_HTTP_TOKEN` | **Hosted server only.** Static bearer fronting the process API key (dev/CI). At least 24 characters, not counting an `xmcp_` prefix (a grep-able marker for secret scanners). Exactly one of this and `XYTE_MCP_ISSUER_URL`: setting both refuses to start. |
 | `XYTE_MCP_ISSUER_URL` | **Hosted server only.** This deployment's public https URL; setting it enables OAuth 2.1. |
 | `XYTE_MCP_HUB_OAUTH_CLIENT_ID` | **Hosted server + OAuth, required.** This server's client id at hub's OAuth server — see [OAuth 2.1](#oauth-21) for registering it. |
@@ -352,8 +352,9 @@ retry); see the rate limits under [OAuth 2.1](#oauth-21).
 A tool call ends within 25 s of the request's arrival, its hub retries and any hub token
 refresh it waits on included, so it answers before the platform router gives up at 30 s: the
 tool result is then a timeout error (for a change: it may have gone through, so read it back
-before repeating it). A hub token refresh in progress is not cut short; it finishes on its
-own, and the next call uses its tokens.
+before repeating it). The limit caps `XYTE_MCP_TIMEOUT_MS` and its retries: with the default
+15 s, a slow read gets its first try and part of one retry. A hub token refresh in progress is
+not cut short; it finishes on its own, and the next call uses its tokens.
 
 Every answer that passes the app carries `Strict-Transport-Security` (one year,
 `includeSubDomains`), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.

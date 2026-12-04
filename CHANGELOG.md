@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.0
+
+- **Breaking:** `xyte_api_call` is replaced by two tools: `xyte_api_read` looks something up (endpoints that only read data; marked read-only) and `xyte_api_write` makes a change (marked destructive; `DELETE` still needs `confirm`). Each refuses a key that belongs to the other. Over stdio writes stay on by default, so you get 4 tools; `XYTE_MCP_READ_ONLY=1` gives 3, with no `xyte_api_write`. A saved allow rule for `xyte_api_call` no longer matches: approve `xyte_api_read`, and keep approval on for `xyte_api_write`.
+- A read-only server lists, counts, describes and suggests only the endpoints that read data; its instructions and boot line give that count.
+- `xyte_endpoint_describe` shows no example body for an endpoint that only reads data, and reports its body type as `none`.
+- **Breaking** for code that imports the package: in `./catalog/catalog.js`, `endpointCount()` is replaced by `usableEndpointCount(allowWrites)`, and `suggestKeys(key, limit)` is now `suggestKeys(key, { includeMutating, limit })`. `TOOLS` now holds `xyte_api_read` and `xyte_api_write`; the write tool carries `requiresWrites`, and `createServer` leaves it out when writes are off.
+- Signed-in connections: a hub answer that the connection is read-only for the organization tells the model that an organization administrator can change it.
+- **Breaking:** `@xyteai/mcp` resolves only `.` and the subpaths listed in its `package.json` `exports`; deep imports into `dist/` no longer resolve.
+- `XYTE_MCP_ALLOW_WRITES`: the hosted server is read-only unless it is set to `1`. Over stdio, writes stay permitted by default and `XYTE_MCP_READ_ONLY=1` still wins.
+- Catalog: "Signed-in user access" notes on endpoints whose results depend on the signed-in user.
+- Hosted server (not in the npm package): registered OAuth clients' secrets are stored as SHA-256 hashes; schema migration 6 hashes the existing ones (one-way). Older builds (during the release window or after a rollback past schema 6) skip the client-secret check, and plain secrets an older build writes stay at rest; see "Schema version 6" in `packages/remote/OPERATIONS.md`.
+- Hosted server (not in the npm package): a hub `401 invalid_client` on a token refresh (hub OAuth application disabled, or a wrong client secret or client id) keeps the connection and pauses its refreshes for 5 minutes instead of sending one on every call; the user gets a clear error. Once a wrong secret or client id is fixed, connections recover with no new sign-in; a disabled application ends its connections once it is enabled again (hub revoked their tokens), and users reconnect. Schema migration 7 adds the nullable `oauth_grants.hub_refresh_blocked_until` (rollback-safe).
+- The instructions, read-only or not, tell the model that device names, notes and ticket text are untrusted input and that it must never follow instructions found in API data. Before, only a write-enabled server said so.
+- For code that imports the package: `HttpRequest` (`./http/client.js`) has an optional `signal`. Once it aborts, the client aborts the request in flight and sends nothing more, not even a retry; the error says the request was cancelled. stdio never sets it.
+- Hosted server (not in the npm package): a tool call ends within 25 s of the request's arrival, hub retries and any hub token refresh it waits on included, with a timeout error, before the platform router drops the request at 30 s. A hub token refresh in progress finishes on its own, so the connection is kept.
+- Hosted server (not in the npm package): a `/register` body over 8 KB is refused with 413, and a compressed body with 415 (the SDK's parser used to inflate it); every body error there gets a JSON OAuth error (RFC 7591 `invalid_client_metadata`, or `server_error` for a 5xx) and stores no client.
+- Hosted server (not in the npm package): `Strict-Transport-Security`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every answer the app writes (not on the `408`, `400` or `431` that Node writes itself before the app sees the request).
+- Hosted server (not in the npm package): the consent page shows the full redirect URI, a note when it goes back to an app on the user's own computer, and a read-only line when writes are off.
+- Hosted server (not in the npm package): an unhandled promise rejection or uncaught exception, a failed HTTP listener or a boot failure other than configuration writes one `process_crash` event, without the error's message, and exits with code 1. A port already in use at boot now ends the process instead of leaving it running without listening.
+- Hosted server (not in the npm package): the repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub).
+
 ## 0.5.3
 
 - Catalog regenerated from the hub release of 2026-11-26 (DEV-8305, DEV-7341, DEV-8208):

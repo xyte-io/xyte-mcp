@@ -43,9 +43,18 @@ describe('withDeadline', () => {
     expect(upstream.signals[0]?.aborted).toBe(true);
   });
 
-  it('tells a write that the change may have gone through', async () => {
+  it('gives a HEAD the read hint', async () => {
     const error = (await withDeadline(hangingUpstream(), performance.now() + 10)
-      .request({ ...read(), method: 'POST', endpointKey: 'organization.tickets.createTicket' })
+      .request({ ...read(), method: 'HEAD' })
+      .catch((e: unknown) => e)) as XyteError;
+    expect(error.hints).toEqual([
+      'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+    ]);
+  });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])('tells a %s that the change may have gone through', async (method) => {
+    const error = (await withDeadline(hangingUpstream(), performance.now() + 10)
+      .request({ ...read(), method, endpointKey: 'organization.tickets.createTicket' })
       .catch((e: unknown) => e)) as XyteError;
     expect(error.hints).toEqual(['The change may have gone through. Read it back before you repeat it.']);
   });

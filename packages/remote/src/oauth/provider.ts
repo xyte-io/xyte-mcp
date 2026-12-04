@@ -1264,20 +1264,21 @@ function consentPage(options: {
       organization you pick next.</p>
     <p>After you sign in, you will be sent back to
       <strong>${escapeHtml(redirectTarget(options.redirectUri))}</strong>.</p>
-    <p class="uri">${
+    <p class="note">Full address: <span class="uri">${
       // Normalised, as the redirect is: the real destination, ASCII only, so no look-alike
       // or bidi-override character can disguise it.
       escapeHtml(new URL(options.redirectUri).href)
-    }</p>${
-      redirectsToThisComputer(options.redirectUri)
-        ? '\n    <p class="note">This sends you back to an app running on this computer.</p>'
-        : ''
-    }${
+    }</span></p>
+    <p>${
       options.allowWrites
-        ? ''
-        : '\n    <p>Read-only access: this connection can look things up but cannot make changes.</p>'
-    }
-    <p class="note">Only approve if you started this connection yourself.</p>
+        ? 'Read and write access: this connection can look things up and make changes with your access.'
+        : 'Read-only access: this connection can look things up but cannot make changes.'
+    }</p>
+    <p class="note">${
+      redirectsToThisComputer(options.redirectUri)
+        ? 'This goes back to an app on this computer. Approve only if you just started it.'
+        : 'Only approve if you started this connection yourself.'
+    }</p>
     <input type="hidden" name="pending" value="${escapeHtml(options.pendingId)}">
     <input type="hidden" name="csrf" value="${escapeHtml(options.csrf)}">
     <div class="actions">

@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { stackFramesOf } from '../src/crash-handler.js';
 
 /**
  * The built entry point (dist, as in oauth-http.test.ts: build first) loaded with
@@ -115,5 +116,29 @@ describe('the hosted entry point when the server cannot start', () => {
     } finally {
       await new Promise<void>((resolve) => taken.close(() => resolve()));
     }
+  });
+});
+
+describe('stackFramesOf', () => {
+  const errorWithFrames = (frames: string[]) =>
+    Object.assign(new Error('boom'), { stack: ['Error: boom', ...frames.map((frame) => `    at ${frame}`)].join('\n') });
+
+  it('falls back to the first frames when every frame is a library or Node internal', () => {
+    const error = errorWithFrames([
+      'Layer.handle (/app/node_modules/express/lib/layer.js:1:2)',
+      'process.processTicksAndRejections (node:internal/process/task_queues:95:5)',
+      '/app/node_modules/pg/lib/client.js:3:4'
+    ]);
+    expect(stackFramesOf(error)).toBe(
+      'at Layer.handle (/app/node_modules/express/lib/layer.js:1:2) | ' +
+        'at process.processTicksAndRejections (node:internal/process/task_queues:95:5) | ' +
+        'at /app/node_modules/pg/lib/client.js:3:4'
+    );
+  });
+
+  it("keeps at most 5 of the server's own frames, before library ones", () => {
+    const own = Array.from({ length: 7 }, (_, i) => `step${i} (/app/dist/file.js:${i + 1}:1)`);
+    const error = errorWithFrames(['lib (/app/node_modules/x/index.js:1:1)', ...own]);
+    expect(stackFramesOf(error)).toBe(own.slice(0, 5).map((frame) => `at ${frame}`).join(' | '));
   });
 });

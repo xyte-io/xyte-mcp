@@ -95,8 +95,9 @@ const HEADERS_TIMEOUT_MS = 20_000;
 /** Under Heroku's 30 s SIGTERM-to-SIGKILL window. */
 const SHUTDOWN_DEADLINE_MS = 28_000;
 /**
- * In-flight requests get this long before the provider drain starts regardless; a tool call
- * older than this at SIGTERM is cut on a deploy, as before the 25 s tool-call limit.
+ * In-flight requests get this long after SIGTERM before the provider drain starts regardless.
+ * A call still running then is cut (its connection dropped, no timeout answer), whatever its
+ * age, as before the 25 s tool-call limit.
  */
 const REQUEST_GRACE_MS = 10_000;
 /** A health probe answer is reused this long after its database check ends. */
@@ -447,21 +448,13 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // Drain before the pool goes: a rotated hub pair that never reaches the store
   // is replayed on the next refresh, and hub then ends the user's sign-in.
   // store.close() waits for a cleanup statement in flight, not the whole run.
-  // Never rejects: a failed drain is one fixed line, the store still closes, and stop()
-  // answers false, so a planned restart exits 1 without a process_crash page.
-  let stopping: Promise<boolean> | undefined;
+  // drain() never rejects: it waits with allSettled and catches each save itself.
+  let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
       clearInterval(oauthCleanup);
-      try {
-        await provider?.drain();
-        return true;
-      } catch (error) {
-        logError(`shutdown failed: ${errorCodeOf(error)}`);
-        return false;
-      } finally {
-        await store?.close().catch(() => undefined);
-      }
+      await provider?.drain();
+      await store?.close().catch(() => undefined);
     })());
   listener.once('close', () => void stop());
 
@@ -483,7 +476,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         // A kept-alive connection would hold close() open past the deadline.
         setTimeout(resolve, REQUEST_GRACE_MS).unref();
       });
-      process.exit((await stop()) ? 0 : 1);
+      await stop();
+      process.exit(0);
     })();
   };
   process.once('SIGTERM', shutdown);
@@ -638,6 +632,12 @@ function refuseUnreadableRegistration(error: unknown, _req: Request, res: Respon
   if (res.headersSent) return next(error);
   const { status, type } = (error ?? {}) as { status?: number; type?: string };
   // Fixed texts: body-parser's messages can quote the caller's charset or encoding back.
+  if ((status ?? 400) >= 500) {
+    // Not the caller's metadata: the type only, never body content.
+    logError(`${status} POST /register — could not read the request body (${type ?? 'unknown'})`);
+    res.status(status!).json({ error: 'server_error', error_description: 'Could not read the request body' });
+    return;
+  }
   const [httpStatus, description] =
     status === 413
       ? [413, `Request body must not exceed ${MAX_REGISTER_BODY_BYTES} bytes`]

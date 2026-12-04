@@ -425,7 +425,7 @@ describe('oauth over http, in order', () => {
     expect(html).toContain(new URL(REDIRECT).href);
     // This server runs with writes off, and REDIRECT is on this computer.
     expect(html).toContain('Read-only access: this connection can look things up but cannot make changes.');
-    expect(html).toContain('This sends you back to an app running on this computer.');
+    expect(html).toContain('This goes back to an app on this computer. Approve only if you just started it.');
   });
 
   // Errors here must be direct answers: redirecting would hand the outcome to an unvetted URI.
@@ -953,6 +953,32 @@ describe('oauth over http, in order', () => {
     await expectClientCount(before);
   });
 
+  // Neither our parser nor the SDK's reads a body that is not application/json, so it is
+  // never buffered: the SDK refuses the missing metadata.
+  it('refuses a registration body that is not JSON, storing no client', async () => {
+    const before = await clientCount();
+    for (const body of [JSON.stringify({ redirect_uris: [REDIRECT] }), 'x'.repeat(9 * 1024)]) {
+      const response = await registerJson(body, { 'Content-Type': 'text/plain' });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+    }
+    await expectClientCount(before);
+  });
+
+  it('refuses registration JSON in a charset that is not UTF with a JSON 415, storing no client', async () => {
+    const before = await clientCount();
+    const response = await registerJson(
+      JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+      { 'Content-Type': 'application/json; charset=iso-8859-1' }
+    );
+    expect(response.status).toBe(415);
+    expect(await response.json()).toEqual({
+      error: 'invalid_client_metadata',
+      error_description: 'Send the client metadata as uncompressed UTF-8 JSON'
+    });
+    await expectClientCount(before);
+  });
+
   // Not inflated, as on /mcp: a compressed body is refused before anything reads it, a corrupt one too.
   it('refuses a compressed registration body with a JSON 415, storing no client', async () => {
     const before = await clientCount();
@@ -1396,8 +1422,9 @@ describe('oauth over http, in order', () => {
     // A retry with the new token would follow the refresh at once; the timed-out call sends none.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(sentWith('xoat_22')).toBe(0);
-    // The first attempt and one retry after its 15 s timer; the deadline stops any further one.
-    expect(sentWith('xoat_20')).toBeLessThanOrEqual(2);
+    // Exactly the first attempt and one retry after its 15 s per-attempt timer; the deadline
+    // (25 s) aborts that retry and stops any further one.
+    expect(sentWith('xoat_20')).toBe(2);
     expect(events('tool_call').slice(-2)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ connection: slow.connection, outcome: 'error', reason: 'timeout' }),

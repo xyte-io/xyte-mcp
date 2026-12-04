@@ -50,7 +50,7 @@ function valueTypeOf(value: unknown): string {
  * Frames only, never the message the stack starts with: our own code's frames first (not
  * node_modules, not Node's internals), else the first ones.
  */
-function stackFramesOf(error: unknown): string | undefined {
+export function stackFramesOf(error: unknown): string | undefined {
   if (!(error instanceof Error) || typeof error.stack !== 'string') return undefined;
   const header = String(error);
   const stack = error.stack.startsWith(header) ? error.stack.slice(header.length) : error.stack;

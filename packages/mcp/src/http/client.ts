@@ -79,6 +79,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
             (error instanceof XyteError &&
               (error.kind === 'network' || error.kind === 'timeout'));
           if (!retriable || attempt === maxAttempts) break;
+          // Not interrupted by an abort (at most retryBackoffMs × attempt); checked after it.
           await sleepImpl(retryBackoffMs * attempt);
         }
       }
@@ -88,6 +89,10 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
   };
 }
 
+/**
+ * For a direct caller of the client. Under the hosted server's withDeadline the deadline's own
+ * timeout error has already won the race, so this one is never seen there.
+ */
 function cancelled(request: HttpRequest): XyteError {
   return new XyteError('timeout', `Request to ${request.endpointKey} was cancelled`);
 }

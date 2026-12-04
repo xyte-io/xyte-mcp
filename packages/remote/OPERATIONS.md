@@ -462,7 +462,10 @@ it from production data**.
   writes one `process_crash` event (its `stack` names the code that failed).
 - **Many `tool_call` timeouts:** `reason` `timeout` lines with `duration_ms` near 25000 are
   the per-call limit: the hub answers slowly. Check the hub's response times, and the
-  `hub_refresh` lines of the same connections for slow or failing refreshes.
+  `hub_refresh` lines of the same connections for slow or failing refreshes. The limit counts
+  from the request's arrival, so one hit after a slow token check or rate-limit store shows a
+  `duration_ms` well under 25000 (down to about 0 when no time was left). No field tells a
+  limit hit from a 15 s per-attempt hub timeout (`XYTE_MCP_TIMEOUT_MS`) that ended the call.
 - **Server down, boot stopped on the token key:** a missing or invalid `XYTE_MCP_TOKEN_KEY`,
   or `live grants use hub token key id(s) …` (a live connection uses a key the server has
   neither as `XYTE_MCP_TOKEN_KEY` nor as `XYTE_MCP_TOKEN_KEY_PREVIOUS`). See the key, rotation

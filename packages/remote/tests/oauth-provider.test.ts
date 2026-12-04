@@ -338,7 +338,10 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
   it('shows the full redirect URI, normalised and escaped, below the bold host', async () => {
     const html = await consentHtml('https://client.test/cb/<script>alert(1)</script>?a=1&b=2');
     expect(html).toContain('<strong>https://client.test</strong>');
-    expect(html).toContain('https://client.test/cb/%3Cscript%3Ealert(1)%3C/script%3E?a=1&amp;b=2');
+    expect(html).toContain(
+      '<p class="note">Full address: <span class="uri">' +
+        'https://client.test/cb/%3Cscript%3Ealert(1)%3C/script%3E?a=1&amp;b=2</span></p>'
+    );
     expect(html).not.toContain('<script>');
   });
 
@@ -349,22 +352,31 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(html).not.toContain('caf\u00e9');
   });
 
-  it('says the access is read-only only when writes are off', async () => {
+  it('states the access in both modes', async () => {
     const readOnly = 'Read-only access: this connection can look things up but cannot make changes.';
+    const readWrite = 'Read and write access: this connection can look things up and make changes with your access.';
     expect(await consentHtml(REDIRECT)).toContain(readOnly);
     expect(await consentHtml(REDIRECT, false)).toContain(readOnly);
-    expect(await consentHtml(REDIRECT, true)).not.toContain('Read-only access');
+    const withWrites = await consentHtml(REDIRECT, true);
+    expect(withWrites).toContain(readWrite);
+    expect(withWrites).not.toContain('Read-only access');
   });
 
-  it('says when the redirect goes back to an app on this computer', async () => {
-    const note = 'This sends you back to an app running on this computer.';
-    for (const local of ['http://localhost:3000/cb', 'http://127.0.0.1:9/cb', 'http://[::1]:8080/cb']) {
-      expect(await consentHtml(local), local).toContain(note);
+  // One closing check either way: the loopback one replaces the general one, no repetition.
+  it('asks for a check when the redirect goes back to an app on this computer', async () => {
+    const local = 'This goes back to an app on this computer. Approve only if you just started it.';
+    const general = 'Only approve if you started this connection yourself.';
+    for (const uri of ['http://localhost:3000/cb', 'http://127.0.0.1:9/cb', 'http://[::1]:8080/cb']) {
+      const html = await consentHtml(uri);
+      expect(html, uri).toContain(local);
+      expect(html, uri).not.toContain(general);
     }
-    expect(await consentHtml('https://client.test/cb')).not.toContain(note);
-    expect(await consentHtml('https://localhost.client.test/cb')).not.toContain(note);
     // Only a web address can be a loopback one; a custom scheme opens whatever app claims it.
-    expect(await consentHtml('myapp://localhost/cb')).not.toContain(note);
+    for (const uri of ['https://client.test/cb', 'https://localhost.client.test/cb', 'myapp://localhost/cb']) {
+      const html = await consentHtml(uri);
+      expect(html, uri).toContain(general);
+      expect(html, uri).not.toContain('on this computer');
+    }
   });
 
   it('says the app acts with the signed-in user\'s own access', async () => {

@@ -16,6 +16,8 @@ import {
 import { createToolContext, type ToolContext } from '@xyteai/mcp/context.js';
 import { createHttpClient } from '@xyteai/mcp/http/client.js';
 import { withRateBucketSecret } from '../hub-fetch.js';
+import { logProcessCrash } from '../crash-handler.js';
+import { withToolCallDeadline } from '../tool-deadline.js';
 import { createHubOAuth } from '../oauth/hub-oauth.js';
 import { hashPresentedClientSecret, hubIdentityOf, XyteOAuthProvider } from '../oauth/provider.js';
 import { PgOAuthStore } from '../oauth/pg-store.js';
@@ -77,15 +79,26 @@ const MCP_UNAUTHENTICATED_CALLS_PER_IP_PER_MINUTE = 300;
 const CALLBACK_CALLS_PER_IP_PER_MINUTE = 30;
 /** No catalog endpoint takes a file or base64 body; the SDK default is 4 MiB. */
 const MAX_MCP_BODY_BYTES = 1024 * 1024;
+/** Registration is open to anyone; a real client's metadata is well under 1 KB. The SDK allows 100 KB. */
+const MAX_REGISTER_BODY_BYTES = 8 * 1024;
 
 /** Heroku's router gives up after 30 s, so a slower request is a dead socket. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * One tool call, counted from the request's arrival, with all its hub retries and any token
+ * refresh it waits on: answered with a timeout error before the router gives up.
+ */
+const TOOL_CALL_DEADLINE_MS = 25_000;
 /** For the headers alone; Node requires it not to exceed REQUEST_TIMEOUT_MS. */
 const HEADERS_TIMEOUT_MS = 20_000;
 
 /** Under Heroku's 30 s SIGTERM-to-SIGKILL window. */
 const SHUTDOWN_DEADLINE_MS = 28_000;
-/** In-flight requests get this long before the provider drain starts regardless. */
+/**
+ * In-flight requests get this long after SIGTERM before the provider drain starts regardless.
+ * A call still running then is cut (its connection dropped, no timeout answer), whatever its
+ * age, as before the 25 s tool-call limit.
+ */
 const REQUEST_GRACE_MS = 10_000;
 /** A health probe answer is reused this long after its database check ends. */
 const HEALTH_CHECK_REUSE_MS = 2_000;
@@ -111,6 +124,14 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // Heroku's router terminates TLS; without this, express-rate-limit inside the
   // SDK's auth router refuses the X-Forwarded-For it sees on every request.
   app.set('trust proxy', 1);
+  // First, so every Express answer carries them. Answers Node writes itself (a 408 request
+  // timeout, a 400 for a malformed request, a 431) never pass Express and go without.
+  app.use((_req, res, next) => {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
 
   let store: OAuthStore | undefined;
   let pgStore: PgOAuthStore | undefined;
@@ -175,7 +196,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         timeoutMs: config.timeoutMs,
         fetchImpl: hubFetch
       }),
-      oauth.issuerUrl
+      oauth.issuerUrl,
+      config.allowWrites
     );
 
     // Ahead of the SDK's client authentication there, which then compares
@@ -184,6 +206,15 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     // refuses (size, charset, encoding, parameter count, an aborted body) gets
     // Express's error, without the SDK's CORS headers and before its 405 check.
     app.use(['/token', '/revoke'], express.urlencoded({ extended: false }), hashPresentedClientSecret);
+    // Capped ahead of the SDK's own JSON parser, which then passes the request over because its
+    // stream is already read (body-parser 2.x checks onFinished.isFinished). A refused body never
+    // reaches registerClient, so no client is stored. Accepted, as for /token: the refusal has
+    // no CORS headers and comes before the SDK's 405 check and its per-IP limit.
+    app.use(
+      '/register',
+      express.json({ limit: MAX_REGISTER_BODY_BYTES, inflate: false }),
+      refuseUnreadableRegistration
+    );
     app.use(
       mcpAuthRouter({
         provider,
@@ -310,7 +341,13 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     inflate: false,
     type: (req) => isJsonContentType(req.headers['content-type'])
   });
-  app.post(MCP_PATH, resolveCaller, mcpIpRateLimit, mcpGrantRateLimit, (req, res) => {
+  // First, so the tool-call deadline counts the token check and the rate limits too. Counted,
+  // not bounded: a slow token check or rate-limit store can still take a request past 30 s.
+  const stampArrival = (_req: Request, res: Response, next: NextFunction) => {
+    res.locals.arrivedAt = performance.now();
+    next();
+  };
+  app.post(MCP_PATH, stampArrival, resolveCaller, mcpIpRateLimit, mcpGrantRateLimit, (req, res) => {
     const identity = identityOf(res);
     if (!identity) return respondUnauthorized(req, res, mcpAuth);
     parseMcpBody(req, res, (error?: unknown) => {
@@ -341,7 +378,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         const message = 'Invalid Request: JSON-RPC batching is not supported, send one message per request';
         return respondJsonRpcError(res, 400, -32600, message);
       }
-      void handleMcp(req, res, identity, req.body);
+      void handleMcp(req, res, identity, req.body, (res.locals.arrivedAt as number) + TOOL_CALL_DEADLINE_MS);
     });
   });
 
@@ -364,19 +401,17 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     respondJsonRpcError(res, 404, -32601, `no such path — MCP is served at ${MCP_PATH}`);
   });
 
+  // Express 5 hands a listen error (EADDRINUSE, …) to this callback, not to an 'error'
+  // listener: ignored, the process would log "ready" and serve nothing.
   const listener = await new Promise<Server>((resolve, reject) => {
-    const server = app.listen(port, () => {
-      server.off('error', reject);
-      resolve(server);
-    });
-    server.once('error', reject);
+    const server = app.listen(port, (error?: Error) => (error ? reject(error) : resolve(server)));
   });
   listener.requestTimeout = REQUEST_TIMEOUT_MS;
   listener.headersTimeout = HEADERS_TIMEOUT_MS;
   // Once listening, a server error (EMFILE on accept, …) is fatal; say so
   // rather than crash on an unhandled 'error' event, and let the platform restart us.
   listener.on('error', (error) => {
-    logError(`http listener failed: ${error.message}`);
+    logProcessCrash('listener_error', error);
     process.exit(1);
   });
   // OAuth mode: expired pending sign-ins and tokens, and grants and clients
@@ -413,6 +448,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // Drain before the pool goes: a rotated hub pair that never reaches the store
   // is replayed on the next refresh, and hub then ends the user's sign-in.
   // store.close() waits for a cleanup statement in flight, not the whole run.
+  // drain() never rejects: it waits with allSettled and catches each save itself.
   let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
@@ -479,9 +515,11 @@ async function handleMcp(
   req: Request,
   res: Response,
   caller: Caller,
-  parsedBody: unknown
+  parsedBody: unknown,
+  deadlineAt: number
 ): Promise<void> {
-  const { context, who } = caller;
+  const { who } = caller;
+  const context = withToolCallDeadline(caller.context, deadlineAt);
   const server = createServer(context, {
     onToolCall: (call) =>
       logEvent('tool_call', {
@@ -582,6 +620,33 @@ async function resolveIdentity(req: Request, auth: McpAuth): Promise<Caller | un
 /** The bearer joins the redaction set, so no logged error can carry it either. */
 function withSecret(context: ToolContext, secret: string): ToolContext {
   return { ...context, secrets: [...context.secrets, secret] };
+}
+
+/**
+ * body-parser's errors on /register, in RFC 7591's error shape instead of Express's HTML page.
+ * Only the parser can fail before it, and not all of its errors carry a `type`, so every error
+ * here is a body error.
+ */
+function refuseUnreadableRegistration(error: unknown, _req: Request, res: Response, next: NextFunction): void {
+  // Express's documented rule: once an answer has started, only its own handler can end it.
+  if (res.headersSent) return next(error);
+  const { status, type } = (error ?? {}) as { status?: number; type?: string };
+  // Fixed texts: body-parser's messages can quote the caller's charset or encoding back.
+  if ((status ?? 400) >= 500) {
+    // Not the caller's metadata: the type only, never body content.
+    logError(`${status} POST /register — could not read the request body (${type ?? 'unknown'})`);
+    res.status(status!).json({ error: 'server_error', error_description: 'Could not read the request body' });
+    return;
+  }
+  const [httpStatus, description] =
+    status === 413
+      ? [413, `Request body must not exceed ${MAX_REGISTER_BODY_BYTES} bytes`]
+      : status === 415
+        ? [415, 'Send the client metadata as uncompressed UTF-8 JSON']
+        : type === 'entity.parse.failed'
+          ? [400, 'Invalid JSON']
+          : [status ?? 400, 'Could not read the request body'];
+  res.status(httpStatus).json({ error: 'invalid_client_metadata', error_description: description });
 }
 
 /** An unexpected throw in the consent/callback flow; the message never reaches the browser. */

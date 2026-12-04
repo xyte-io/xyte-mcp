@@ -7,6 +7,11 @@ export interface HttpRequest {
   body?: string;
   /** Only used to label errors. */
   endpointKey: string;
+  /**
+   * The caller's own cancel (the hosted server's per-call deadline): once aborted, the request in
+   * flight is aborted and nothing more is sent, not even a retry.
+   */
+  signal?: AbortSignal;
 }
 
 export interface HttpResponse {
@@ -61,16 +66,20 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       let lastError: unknown;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (request.signal?.aborted) throw cancelled(request);
         try {
           const response = await attemptOnce(fetchImpl, request, timeoutMs);
           return { ...response, durationMs: elapsed(startedAt), attempts: attempt };
         } catch (error) {
+          // Whatever failed after the caller's cancel (the body read, a late 5xx), nobody waits for it.
+          if (request.signal?.aborted) throw cancelled(request);
           lastError = error;
           const retriable =
             (error instanceof XyteHttpError && error.retriable) ||
             (error instanceof XyteError &&
               (error.kind === 'network' || error.kind === 'timeout'));
           if (!retriable || attempt === maxAttempts) break;
+          // Not interrupted by an abort (at most retryBackoffMs × attempt); checked after it.
           await sleepImpl(retryBackoffMs * attempt);
         }
       }
@@ -78,6 +87,14 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
       throw lastError;
     }
   };
+}
+
+/**
+ * For a direct caller of the client. Under the hosted server's withDeadline the deadline's own
+ * timeout error has already won the race, so this one is never seen there.
+ */
+function cancelled(request: HttpRequest): XyteError {
+  return new XyteError('timeout', `Request to ${request.endpointKey} was cancelled`);
 }
 
 function elapsed(startedAt: number): number {
@@ -98,7 +115,7 @@ async function attemptOnce(
       method: request.method,
       headers: request.headers,
       ...(request.body === undefined ? {} : { body: request.body }),
-      signal: controller.signal
+      signal: request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal
     });
   } catch (error) {
     if (controller.signal.aborted) {

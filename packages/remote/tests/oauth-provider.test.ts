@@ -314,6 +314,71 @@ describe('XyteOAuthProvider: consent and hub sign-in', () => {
     expect(hub.calls).toHaveLength(0);
   });
 
+  /** The consent page for `redirectUri`, from a provider with writes on or off. */
+  async function consentHtml(redirectUri: string, allowWrites?: boolean): Promise<string> {
+    const provider = new XyteOAuthProvider(
+      new MemoryOAuthStore(),
+      createHubOAuth({
+        hubUrl: HUB,
+        clientId: 'mcp-client',
+        clientSecret: 's3cret',
+        redirectUri: `${ISSUER}/oauth/callback`,
+        timeoutMs: 1000,
+        fetchImpl: fakeHub().fetchImpl
+      }),
+      ISSUER,
+      ...(allowWrites === undefined ? [] : [allowWrites])
+    );
+    const { out, res } = fakeRes();
+    await provider.authorize(await registeredClient(provider), { codeChallenge: 'c', redirectUri }, res);
+    return out.html;
+  }
+
+  // Normalised, as the redirect itself is: the real destination, in ASCII only.
+  it('shows the full redirect URI, normalised and escaped, below the bold host', async () => {
+    const html = await consentHtml('https://client.test/cb/<script>alert(1)</script>?a=1&b=2');
+    expect(html).toContain('<strong>https://client.test</strong>');
+    expect(html).toContain(
+      '<p class="note">Full address: <span class="uri">' +
+        'https://client.test/cb/%3Cscript%3Ealert(1)%3C/script%3E?a=1&amp;b=2</span></p>'
+    );
+    expect(html).not.toContain('<script>');
+  });
+
+  it('shows a non-ASCII or bidi-override character in the redirect path percent-encoded', async () => {
+    const html = await consentHtml('https://client.test/cb/\u202Egnp.exe/caf\u00e9');
+    expect(html).toContain('https://client.test/cb/%E2%80%AEgnp.exe/caf%C3%A9');
+    expect(html).not.toContain('\u202E');
+    expect(html).not.toContain('caf\u00e9');
+  });
+
+  it('states the access in both modes', async () => {
+    const readOnly = 'Read-only access: this connection can look things up but cannot make changes.';
+    const readWrite = 'Read and write access: this connection can look things up and make changes with your access.';
+    expect(await consentHtml(REDIRECT)).toContain(readOnly);
+    expect(await consentHtml(REDIRECT, false)).toContain(readOnly);
+    const withWrites = await consentHtml(REDIRECT, true);
+    expect(withWrites).toContain(readWrite);
+    expect(withWrites).not.toContain('Read-only access');
+  });
+
+  // One closing check either way: the loopback one replaces the general one, no repetition.
+  it('asks for a check when the redirect goes back to an app on this computer', async () => {
+    const local = 'This goes back to an app on this computer. Approve only if you just started it.';
+    const general = 'Only approve if you started this connection yourself.';
+    for (const uri of ['http://localhost:3000/cb', 'http://127.0.0.1:9/cb', 'http://[::1]:8080/cb']) {
+      const html = await consentHtml(uri);
+      expect(html, uri).toContain(local);
+      expect(html, uri).not.toContain(general);
+    }
+    // Only a web address can be a loopback one; a custom scheme opens whatever app claims it.
+    for (const uri of ['https://client.test/cb', 'https://localhost.client.test/cb', 'myapp://localhost/cb']) {
+      const html = await consentHtml(uri);
+      expect(html, uri).toContain(general);
+      expect(html, uri).not.toContain('on this computer');
+    }
+  });
+
   it('says the app acts with the signed-in user\'s own access', async () => {
     const { provider } = makeProvider();
     const { out } = await openConsent(provider, await registeredClient(provider));

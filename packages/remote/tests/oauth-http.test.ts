@@ -10,7 +10,9 @@ import {
   type ServerResponse
 } from 'node:http';
 import { createRequire } from 'node:module';
+import { connect } from 'node:net';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -72,6 +74,12 @@ let heldRefreshes: Array<() => void> | undefined;
 let rateLimitNextRefresh = false;
 /** While set, the fake hub answers the next refresh invalid_grant, as for a dead hub chain. */
 let invalidGrantNextRefresh = false;
+/** Per hub access token: the fake hub answers that token's API calls only after this many ms. */
+const hubCallDelays = new Map<string, number>();
+/** Hub access tokens whose API calls the fake hub rejects, as hub does an expired one. */
+const expiredHubTokens = new Set<string>();
+/** While set, the fake hub answers refreshes only after this many ms. */
+let refreshDelayMs = 0;
 /** The server sends it on every hub call; it must never reach the log. */
 const RATE_BUCKET_SECRET = 'rate-bucket-test-secret-0123456789';
 
@@ -119,6 +127,8 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
         }
         if (tokenForm.get('grant_type') === 'refresh_token' && heldRefreshes) {
           heldRefreshes.push(answer);
+        } else if (tokenForm.get('grant_type') === 'refresh_token' && refreshDelayMs) {
+          setTimeout(answer, refreshDelayMs);
         } else {
           answer();
         }
@@ -129,32 +139,49 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
         res.end();
         return;
       }
-      if (rejectNextHubCall && req.url?.startsWith('/core/')) {
-        rejectNextHubCall = false;
-        res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
-        res.end();
+      const bearer = req.headers.authorization?.replace(/^Bearer /, '') ?? '';
+      const delayMs = hubCallDelays.get(bearer);
+      if (delayMs) {
+        const timer = setTimeout(() => answerApiCall(req, res, bearer), delayMs);
+        res.on('close', () => clearTimeout(timer));
         return;
       }
-      if (req.url?.endsWith('/devices/missing')) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'not found' }));
-        return;
-      }
-      if (req.url?.endsWith('/devices/forbidden')) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
-        return;
-      }
-      if (req.url?.endsWith('/devices/odd-code')) {
-        res.writeHead(422, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
-        return;
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ devices: [] }));
+      answerApiCall(req, res, bearer);
     });
   });
   return { server, requests };
+}
+
+/** The fake hub's answer to an org API call. */
+function answerApiCall(req: IncomingMessage, res: ServerResponse, bearer: string): void {
+  if (expiredHubTokens.has(bearer) && req.url?.startsWith('/core/')) {
+    res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
+    res.end();
+    return;
+  }
+  if (rejectNextHubCall && req.url?.startsWith('/core/')) {
+    rejectNextHubCall = false;
+    res.writeHead(401, { 'WWW-Authenticate': 'Bearer error="invalid_token"' });
+    res.end();
+    return;
+  }
+  if (req.url?.endsWith('/devices/missing')) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+    return;
+  }
+  if (req.url?.endsWith('/devices/forbidden')) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error_code: 'no_access_to_resource', message: 'hub-body-text-forbidden' }));
+    return;
+  }
+  if (req.url?.endsWith('/devices/odd-code')) {
+    res.writeHead(422, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error_code: 'Hub Body Code!', message: 'hub-body-text-odd' }));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ devices: [] }));
 }
 
 let child: ChildProcess | undefined;
@@ -394,7 +421,11 @@ describe('oauth over http, in order', () => {
     );
     const html = await response.text();
     expect(html).toContain('test-connector');
-    expect(html).toContain('127.0.0.1:9');
+    expect(html).toContain('<strong>http://127.0.0.1:9</strong>');
+    expect(html).toContain(new URL(REDIRECT).href);
+    // This server runs with writes off, and REDIRECT is on this computer.
+    expect(html).toContain('Read-only access: this connection can look things up but cannot make changes.');
+    expect(html).toContain('This goes back to an app on this computer. Approve only if you just started it.');
   });
 
   // Errors here must be direct answers: redirecting would hand the outcome to an unvetted URI.
@@ -586,6 +617,39 @@ describe('oauth over http, in order', () => {
       duration_ms: expect.any(Number)
     });
     expect(events('tool_call')[0]!.connection).toBe(events('sign_in').at(-1)!.connection);
+  });
+
+  it('sends the security headers on every kind of answer', async () => {
+    const register = (body: unknown) =>
+      fetch(`${base}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    const answers: Record<string, Response> = {
+      'POST /mcp 200': await mcp(accessToken, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      'POST /mcp 401': await mcp(null, { jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      'GET /mcp 405': await fetch(`${base}/mcp`, { headers: { Authorization: `Bearer ${accessToken}` } }),
+      'authorization-server metadata': await fetch(`${base}/.well-known/oauth-authorization-server`),
+      'protected-resource metadata': await fetch(`${base}/.well-known/oauth-protected-resource/mcp`),
+      'register 201': await register({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+      'register 413': await register({ client_name: 'x'.repeat(9 * 1024), redirect_uris: [REDIRECT] }),
+      'authorize consent page': await fetch(authorizeUrl(), { redirect: 'manual' }),
+      'token 400': await postForm('/token', { grant_type: 'refresh_token', refresh_token: 'nope', client_id: clientId }),
+      'consent 400': await postForm('/oauth/consent', { pending: 'nope', csrf: 'nope', decision: 'approve' }),
+      'callback 400': await fetch(`${base}/oauth/callback?state=nope&code=nope`, { redirect: 'manual' }),
+      healthz: await fetch(`${base}/healthz`),
+      'unknown path 404': await fetch(`${base}/nope`)
+    };
+    expect(answers['POST /mcp 200']!.status).toBe(200);
+    expect(answers['GET /mcp 405']!.status).toBe(405);
+    expect(answers['register 413']!.status).toBe(413);
+    expect(answers['unknown path 404']!.status).toBe(404);
+    for (const [label, response] of Object.entries(answers)) {
+      expect(response.headers.get('strict-transport-security'), label).toBe('max-age=31536000; includeSubDomains');
+      expect(response.headers.get('x-content-type-options'), label).toBe('nosniff');
+      expect(response.headers.get('referrer-policy'), label).toBe('no-referrer');
+    }
   });
 
   it('logs a call the hub answers with a 4xx as an error, with the hub status', async () => {
@@ -788,6 +852,165 @@ describe('oauth over http, in order', () => {
       });
       expect(response.status).toBe(201);
     }
+  });
+
+  /**
+   * Fails unless the client store holds `before` clients. Readable only on the Postgres store
+   * (the in-memory one lives in the server process), so without TEST_DATABASE_URL the check is
+   * skipped here and made by CI's pg-store job.
+   */
+  async function clientCount(): Promise<number | undefined> {
+    if (!admin) return undefined;
+    const { rows } = await admin.query<{ count: string }>(`SELECT count(*) FROM ${PG_SCHEMA}.oauth_clients`);
+    return Number(rows[0]!.count);
+  }
+  async function expectClientCount(before: number | undefined): Promise<void> {
+    if (!admin) return;
+    expect(before).toEqual(expect.any(Number));
+    expect(await clientCount()).toBe(before);
+  }
+  /** Registration metadata of exactly `bytes` bytes, valid but for its size. */
+  function registrationOfSize(bytes: number): string {
+    const shell = { client_name: '', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' };
+    const body = JSON.stringify({ ...shell, client_name: 'x'.repeat(bytes - JSON.stringify(shell).length) });
+    expect(Buffer.byteLength(body)).toBe(bytes);
+    return body;
+  }
+  const registerJson = (body: string | Buffer, headers: Record<string, string> = {}) =>
+    fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body
+    });
+
+  // Registration is open, so its body is capped: a real client's metadata is well under 1 KB.
+  it('accepts a registration body of exactly 8 KB and refuses one byte more', async () => {
+    expect((await registerJson(registrationOfSize(8192))).status).toBe(201);
+    const before = await clientCount();
+    expect((await registerJson(registrationOfSize(8193))).status).toBe(413);
+    await expectClientCount(before);
+  });
+
+  it('refuses a registration body over 8 KB with a JSON 413, storing no client', async () => {
+    const before = await clientCount();
+    const oversized = registrationOfSize(9 * 1024);
+    const withLength = await registerJson(oversized);
+    // Chunked, with no Content-Length: refused once 8 KB have arrived.
+    const chunked = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const request = httpRequest(`${base}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' }
+      });
+      request.on('error', reject);
+      request.on('response', (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => (body += chunk));
+        response.on('end', () => resolve({ status: response.statusCode!, body }));
+      });
+      for (let at = 0; at < oversized.length; at += 1024) request.write(oversized.slice(at, at + 1024));
+      request.end();
+    });
+
+    for (const { status, body } of [
+      { status: withLength.status, body: await withLength.text() },
+      chunked
+    ]) {
+      expect(status).toBe(413);
+      expect(JSON.parse(body)).toEqual({
+        error: 'invalid_client_metadata',
+        error_description: 'Request body must not exceed 8192 bytes'
+      });
+    }
+    expect(withLength.headers.get('content-type')).toMatch(/^application\/json/);
+    await expectClientCount(before);
+  });
+
+  it('answers malformed registration JSON with a JSON 400', async () => {
+    const response = await registerJson('{"redirect_uris": [');
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: 'Invalid JSON' });
+  });
+
+  // The client stops sending before its Content-Length is reached (a half-close). Node's HTTP
+  // parser answers that 400 itself, before the app, so it is not the JSON 400 of a read error.
+  it('stores no client for a registration body cut short, which Node answers 400', async () => {
+    const before = await clientCount();
+    const { port } = new URL(base);
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connect(Number(port), '127.0.0.1');
+      let answer = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => (answer += chunk));
+      socket.on('end', () => resolve(answer));
+      socket.on('error', reject);
+      socket.end(
+        'POST /register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n' +
+          'Content-Length: 100\r\nConnection: close\r\n\r\n{"redirect_uris":'
+      );
+    });
+    expect(raw).toBe('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    await expectClientCount(before);
+  });
+
+  // Neither our parser nor the SDK's reads a body that is not application/json, so it is
+  // never buffered: the SDK refuses the missing metadata.
+  it('refuses a registration body that is not JSON, storing no client', async () => {
+    const before = await clientCount();
+    for (const body of [JSON.stringify({ redirect_uris: [REDIRECT] }), 'x'.repeat(9 * 1024)]) {
+      const response = await registerJson(body, { 'Content-Type': 'text/plain' });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: 'invalid_client_metadata', error_description: expect.any(String) });
+    }
+    await expectClientCount(before);
+  });
+
+  it('refuses registration JSON in a charset that is not UTF with a JSON 415, storing no client', async () => {
+    const before = await clientCount();
+    const response = await registerJson(
+      JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+      { 'Content-Type': 'application/json; charset=iso-8859-1' }
+    );
+    expect(response.status).toBe(415);
+    expect(await response.json()).toEqual({
+      error: 'invalid_client_metadata',
+      error_description: 'Send the client metadata as uncompressed UTF-8 JSON'
+    });
+    await expectClientCount(before);
+  });
+
+  // Not inflated, as on /mcp: a compressed body is refused before anything reads it, a corrupt one too.
+  it('refuses a compressed registration body with a JSON 415, storing no client', async () => {
+    const before = await clientCount();
+    const metadata = JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' });
+    for (const [label, body] of [
+      ['gzip', gzipSync(metadata)],
+      ['corrupt gzip', Buffer.from('not gzip at all')]
+    ] as const) {
+      const response = await registerJson(body, { 'Content-Encoding': 'gzip' });
+      expect(response.status, label).toBe(415);
+      expect(await response.json(), label).toEqual({
+        error: 'invalid_client_metadata',
+        error_description: 'Send the client metadata as uncompressed UTF-8 JSON'
+      });
+    }
+    await expectClientCount(before);
+  });
+
+  it("registers a client that sends claude.ai's registration shape", async () => {
+    const response = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Claude',
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none'
+      })
+    });
+    expect(response.status).toBe(201);
+    expect(((await response.json()) as { client_id?: string }).client_id).toBeTruthy();
   });
 
   // The SDK default is 30 days, after which /token answers invalid_client. The registration
@@ -1136,6 +1359,87 @@ describe('oauth over http, in order', () => {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
     }
   });
+
+  // The platform router drops a request after 30 s. Two connections with their own hub tokens,
+  // so both cases share one ~25 s wait: a hub that answers after 40 s, and a 401 at 13 s whose
+  // refresh answers 13 s later (the deadline fires during the refresh, which must still land).
+  it('answers a slow tool call with a timeout under 30 s, keeping the connection, even mid-refresh', async () => {
+    const signIn = async (pair: number) => {
+      hubPairNumber = pair;
+      const token = await connectAgain();
+      return { token, connection: events('sign_in').at(-1)!.connection };
+    };
+    const slow = await signIn(20);
+    const refreshing = await signIn(21);
+    hubPairNumber = 22; // the pair the refresh hands out
+    hubCallDelays.set('xoat_20', 40_000);
+    hubCallDelays.set('xoat_21', 13_000);
+    expiredHubTokens.add('xoat_21');
+    refreshDelayMs = 13_000;
+    const listDevices = (token: string) =>
+      mcp(token, {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } }
+      });
+    const timedCall = async (token: string) => {
+      const startedAt = performance.now();
+      const response = await listDevices(token);
+      const body = (await response.json()) as { result?: { isError?: boolean; content?: Array<{ text: string }> } };
+      return { status: response.status, body, ms: Math.round(performance.now() - startedAt) };
+    };
+    try {
+      const results = await Promise.all([timedCall(slow.token), timedCall(refreshing.token)]);
+      for (const { status, body, ms } of results) {
+        expect(status).toBe(200);
+        expect(body.result?.isError).toBe(true);
+        expect(body.result?.content?.[0]?.text).toContain('did not finish within the time limit');
+        expect(body.result?.content?.[0]?.text).toContain(
+          'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+        );
+        expect(ms).toBeGreaterThan(24_000);
+        expect(ms).toBeLessThan(30_000);
+      }
+      // The refresh lands after the timeout answer and is saved: no outcome unknown, no revoke.
+      await vi.waitFor(
+        () =>
+          expect(events('hub_refresh').filter((line) => line.connection === refreshing.connection)).toEqual([
+            expect.objectContaining({ outcome: 'ok' })
+          ]),
+        { timeout: 5_000 }
+      );
+    } finally {
+      hubCallDelays.clear();
+      expiredHubTokens.clear();
+      refreshDelayMs = 0;
+      hubPairNumber = 1;
+    }
+    const sentWith = (token: string) =>
+      hub.requests.filter(
+        (request) => (request.headers as Record<string, string>).authorization === `Bearer ${token}`
+      ).length;
+    // A retry with the new token would follow the refresh at once; the timed-out call sends none.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(sentWith('xoat_22')).toBe(0);
+    // Exactly the first attempt and one retry after its 15 s per-attempt timer; the deadline
+    // (25 s) aborts that retry and stops any further one.
+    expect(sentWith('xoat_20')).toBe(2);
+    expect(events('tool_call').slice(-2)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ connection: slow.connection, outcome: 'error', reason: 'timeout' }),
+        expect.objectContaining({ connection: refreshing.connection, outcome: 'error', reason: 'timeout' })
+      ])
+    );
+
+    for (const { token } of [slow, refreshing]) {
+      const response = await listDevices(token);
+      expect(((await response.json()) as { result?: { isError?: boolean } }).result?.isError).toBeFalsy();
+    }
+    expect(sentWith('xoat_22')).toBe(1);
+    const ended = [slow.connection, refreshing.connection];
+    expect(events('revoke').filter((line) => ended.includes(line.connection))).toEqual([]);
+  }, 45_000);
 
   // OPERATIONS.md: a tool call whose hub token refresh fails logs reason auth or network, no status.
   it('logs a tool call whose hub refresh gets invalid_grant as reason auth, with no status', async () => {

@@ -625,9 +625,11 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   refresh for 5 minutes, then tries again with the same refresh token (see OPERATIONS.md). Once
   a wrong secret or client id is fixed, that refresh works with no new sign-in; a disabled
   application ends its connections once it is enabled again (hub revoked their tokens), and
-  users sign in again (an organization administrator connects first, then members). The chain
-  ends 90 days after the first sign-in (hub's refresh tokens inherit the first one's expiry):
-  then the client's next request gets a `401` and the user signs in again. Hub's token response
+  users sign in again (an organization administrator connects first, then members: disabling
+  the hub application also revokes each organization's connection to it, so an administrator
+  connects again, choosing again who may sign in, before members can sign in). The chain ends
+  90 days after the first sign-in (hub's refresh tokens inherit the first one's expiry): then
+  the client's next request gets a `401` and the user signs in again. Hub's token response
   carries no chain expiry, so this cannot be announced ahead.
 - **Disconnect.** Revoking any of our tokens revokes its grant, and calls hub's revoke —
   which ends that user's sign-in on that organization for every client — only when no

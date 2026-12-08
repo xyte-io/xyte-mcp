@@ -2591,17 +2591,36 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     const { grantId, tokens } = await connected(provider, client);
     hub.onRefresh = () => json(401, { error: 'invalid_client' });
     const upstream = stubHttp(() => tokenRejected());
+    const get = () =>
+      provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' });
 
-    await captureStderr(() =>
-      expect(
-        provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' })
-      ).rejects.toMatchObject(CLIENT_REJECTED)
-    );
+    const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
 
     expect(upstream.calls.map((call) => call.headers.Authorization)).toEqual(['Bearer xoat_1']);
     expect(hub.refreshes()).toHaveLength(1);
-    expect((await store.getGrant(grantId))?.revoked).toBe(false);
+    expect(eventsIn(stderr)).toEqual([
+      {
+        event: 'hub_refresh',
+        connection: grantId,
+        organization: 'org-1',
+        user: 'user-1',
+        outcome: 'client_rejected',
+        hub_status: 401
+      }
+    ]);
+    expect(alertLines(stderr)).toHaveLength(1);
+    const grant = await store.getGrant(grantId);
+    expect(grant?.revoked).toBe(false);
+    expect(grant?.hubRefreshBlockedUntil).toBeGreaterThan(Math.floor(Date.now() / 1000));
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+
+    // During the pause the token is still not due, so the call is sent once more
+    // and its rejection meets the pause: no second refresh, no second retry.
+    const paused = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+
+    expect(upstream.calls.map((call) => call.headers.Authorization)).toEqual(['Bearer xoat_1', 'Bearer xoat_1']);
+    expect(hub.refreshes()).toHaveLength(1);
+    expect(paused).toBe('');
   });
 
   it('sends no refresh during the pause, on any instance, and fails with the same error silently', async () => {

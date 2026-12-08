@@ -266,8 +266,8 @@ line still has `outcome` `error`). Recovery depends on the cause:
   organization administrator connects first, then members. Disabling the hub application also
   revokes each organization's connection to it, so an administrator connects again (choosing
   again who may sign in) before members can sign in. A member who signs in before that is
-  refused by the hub, and the server logs it as `sign_in` with `outcome` `denied`; a burst of
-  `denied` after a re-enable means members waiting for an administrator, not users declining.
+  refused on the hub's own consent screen and never comes back to this server, so the server
+  logs no `sign_in` line for it.
 
 If the hub still refuses after a pause, a new 5-minute pause and a new line follow. If saving
 the pause fails, the line instead says `the refresh pause could not be saved (<code>), so

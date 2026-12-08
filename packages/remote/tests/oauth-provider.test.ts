@@ -2518,8 +2518,12 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
   const PAUSE_SECONDS = 300;
   const CLIENT_REJECTED = {
     kind: 'auth',
-    message: 'The Xyte connection is not available right now.',
-    hints: ['Contact your Xyte administrator, then try again in a few minutes. You are still signed in.']
+    message: 'Xyte has switched off this connection for now.',
+    hints: [
+      'Nothing is wrong on your side, and reconnecting now will not help.',
+      'Try again later. If you are then asked to sign in again, reconnect the Xyte connector.',
+      'For details, contact Xyte support.'
+    ]
   };
   const ALERT = 'hub rejected this server\'s OAuth client (401 invalid_client) on refresh';
   const alertLines = (stderr: string) => stderr.split('\n').filter((line) => line.includes(ALERT));
@@ -2581,6 +2585,45 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect(grant?.hubRefreshBlockedUntil).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + PAUSE_SECONDS);
   });
 
+  it('a hub access token not yet due, rejected by the hub API, gets the same error when the refresh is rejected', async () => {
+    const { provider, store, hub } = makeProvider(pair.stores[0]);
+    const client = await registeredClient(provider);
+    const { grantId, tokens } = await connected(provider, client);
+    hub.onRefresh = () => json(401, { error: 'invalid_client' });
+    const upstream = stubHttp(() => tokenRejected());
+    const get = () =>
+      provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' });
+
+    const stderr = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+
+    expect(upstream.calls.map((call) => call.headers.Authorization)).toEqual(['Bearer xoat_1']);
+    expect(hub.refreshes()).toHaveLength(1);
+    expect(eventsIn(stderr)).toEqual([
+      {
+        event: 'hub_refresh',
+        connection: grantId,
+        organization: 'org-1',
+        user: 'user-1',
+        outcome: 'client_rejected',
+        hub_status: 401
+      }
+    ]);
+    expect(alertLines(stderr)).toHaveLength(1);
+    const grant = await store.getGrant(grantId);
+    expect(grant?.revoked).toBe(false);
+    expect(grant?.hub?.refreshToken).toBe('xort_1');
+    expect(grant?.hubRefreshBlockedUntil).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+
+    // During the pause the token is still not due, so the call is sent once more
+    // and its rejection meets the pause: no second refresh, no second retry.
+    const paused = await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+
+    expect(upstream.calls.map((call) => call.headers.Authorization)).toEqual(['Bearer xoat_1', 'Bearer xoat_1']);
+    expect(hub.refreshes()).toHaveLength(1);
+    expect(paused).toBe('');
+  });
+
   it('sends no refresh during the pause, on any instance, and fails with the same error silently', async () => {
     const { hub, get, getOn } = await rejectedClient();
     await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
@@ -2606,6 +2649,25 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect(hub.refreshes().map((call) => call.form.get('refresh_token'))).toEqual(['xort_1', 'xort_1']);
     expect((await store.getGrant(grantId))?.hub?.refreshToken).toBe('xort_2');
     await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
+  });
+
+  it('after the pause, a hub whose application was disabled and enabled again ends the sign-in', async () => {
+    const { provider, store, hub, grantId, tokens, get } = await rejectedClient();
+    await captureStderr(() => expect(get()).rejects.toMatchObject(CLIENT_REJECTED));
+    clockAt(Date.now() + (PAUSE_SECONDS + 1) * 1000);
+    hub.onRefresh = () => json(400, { error: 'invalid_grant' });
+
+    await captureStderr(() =>
+      expect(get()).rejects.toMatchObject({
+        kind: 'auth',
+        message: 'The Xyte sign-in behind this connection has ended.',
+        hints: ['Reconnect the Xyte connector to sign in again.']
+      })
+    );
+
+    expect(hub.refreshes().map((call) => call.form.get('refresh_token'))).toEqual(['xort_1', 'xort_1']);
+    expect((await store.getGrant(grantId))?.revoked).toBe(true);
+    await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow(/invalid/);
   });
 
   it('after the pause, a hub that still rejects the client starts a new pause with a new alert', async () => {

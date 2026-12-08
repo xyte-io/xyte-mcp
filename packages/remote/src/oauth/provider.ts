@@ -1123,10 +1123,17 @@ function signInBusy(): XyteError {
   );
 }
 
-/** Hub rejects this server's OAuth client: an operator must fix it; the user's sign-in is intact. */
+/**
+ * Hub rejects this server's OAuth client and only an operator can fix it. After a wrong
+ * client secret or client id is fixed, the connection recovers with no new sign-in. Disabling
+ * the hub OAuth application revokes the hub's tokens; after it is enabled again, the next
+ * refresh gets invalid_grant and the sign-in ends (signInGone).
+ */
 function hubClientRejected(): XyteError {
-  return new XyteError('auth', 'The Xyte connection is not available right now.', [
-    'Contact your Xyte administrator, then try again in a few minutes. You are still signed in.'
+  return new XyteError('auth', 'Xyte has switched off this connection for now.', [
+    'Nothing is wrong on your side, and reconnecting now will not help.',
+    'Try again later. If you are then asked to sign in again, reconnect the Xyte connector.',
+    'For details, contact Xyte support.'
   ]);
 }
 

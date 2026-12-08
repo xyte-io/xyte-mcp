@@ -621,14 +621,16 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   the grant: the call fails with a retryable error and the next one sends the same, still
   unused, refresh token. Hub `401` `invalid_client` on a refresh (the hub OAuth application is
   disabled, or this server's client secret or client id is wrong) also keeps the grant: the call
-  fails with "The Xyte connection is not available right now", and that connection sends no
+  fails with "Xyte has switched off this connection for now.", and that connection sends no
   refresh for 5 minutes, then tries again with the same refresh token (see OPERATIONS.md). Once
   a wrong secret or client id is fixed, that refresh works with no new sign-in; a disabled
   application ends its connections once it is enabled again (hub revoked their tokens), and
-  users reconnect. The chain ends 90 days after the first sign-in (hub's refresh tokens
-  inherit the first one's expiry): then the client's next request gets a `401` and the user
-  signs in again. Hub's token response carries no chain expiry,
-  so this cannot be announced ahead.
+  users reconnect the Xyte connector, an organization administrator first: disabling the hub
+  application also revokes each organization's connection to it, so members cannot sign in
+  until an administrator connects again and chooses who may sign in. The chain ends
+  90 days after the first sign-in (hub's refresh tokens inherit the first one's expiry): then
+  the client's next request gets a `401` and the user signs in again. Hub's token response
+  carries no chain expiry, so this cannot be announced ahead.
 - **Disconnect.** Revoking any of our tokens revokes its grant, and calls hub's revoke —
   which ends that user's sign-in on that organization for every client — only when no
   other live grant rides the same sign-in.

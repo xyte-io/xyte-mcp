@@ -241,9 +241,10 @@ unchanged. That connection then sends the hub no refresh for 5 minutes (stored p
 in the database, so every instance honours it). During a rolling deploy, or after a rollback
 to a build before schema version 7, an older instance ignores the pause and still sends a
 refresh per call (logged as `rejected` with `hub_status` `401`). The tool call, and every
-call of that connection during the pause, fails with "The Xyte connection is not available
-right now" and the hint "Contact your Xyte administrator, then try again in a few minutes. You
-are still signed in." Each first refusal writes one
+call of that connection during the pause, fails with "Xyte has switched off this connection
+for now." and the hints "Nothing is wrong on your side, and reconnecting now will not help.",
+"Try again later. If you are then asked to sign in again, reconnect the Xyte connector." and
+"For details, contact Xyte support." Each first refusal writes one
 `hub_refresh` event with `outcome` `client_rejected` and one line, per connection per pause:
 
 ```
@@ -261,7 +262,16 @@ line still has `outcome` `error`). Recovery depends on the cause:
   to it, and enabling it again does not restore them. While it is disabled, connections pause
   as above. Once it is enabled again, each connection's next refresh gets `invalid_grant`, the
   connection ends (a `revoke` with reason `invalid_grant`, so expect a
-  [revoke spike](#where-to-look-first)), and every user has to sign in again.
+  [revoke spike](#where-to-look-first)), and every user has to reconnect the Xyte connector
+  (sign in again), an organization administrator first: disabling the hub application also
+  revokes each organization's connection to it, so members cannot sign in until an
+  administrator connects again and chooses who may sign in. A member who tries before that
+  sees on the hub's consent screen that the organization has not approved the application
+  yet, with only Deny offered. Deny sends the member back here with `access_denied`, logged
+  as `sign_in` with `outcome` `denied`; leaving the page instead logs nothing, and the
+  sign-in stays pending (counted toward the per-IP and pool limits) until it expires after
+  10 minutes. The same holds for a sign-in started while the application is disabled: it
+  stops on the hub's error page and leaves no `sign_in` line.
 
 If the hub still refuses after a pause, a new 5-minute pause and a new line follow. If saving
 the pause fails, the line instead says `the refresh pause could not be saved (<code>), so

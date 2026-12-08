@@ -241,9 +241,10 @@ unchanged. That connection then sends the hub no refresh for 5 minutes (stored p
 in the database, so every instance honours it). During a rolling deploy, or after a rollback
 to a build before schema version 7, an older instance ignores the pause and still sends a
 refresh per call (logged as `rejected` with `hub_status` `401`). The tool call, and every
-call of that connection during the pause, fails with "The Xyte connection is not available
-right now" and the hint "Contact your Xyte administrator, then try again in a few minutes. You
-are still signed in." Each first refusal writes one
+call of that connection during the pause, fails with "Xyte has switched off this connection
+for now." and the hints "Nothing is wrong on your side, and reconnecting now will not help.",
+"Try again later. If you are then asked to sign in again, reconnect the Xyte connector." and
+"For details, contact Xyte support." Each first refusal writes one
 `hub_refresh` event with `outcome` `client_rejected` and one line, per connection per pause:
 
 ```
@@ -261,7 +262,8 @@ line still has `outcome` `error`). Recovery depends on the cause:
   to it, and enabling it again does not restore them. While it is disabled, connections pause
   as above. Once it is enabled again, each connection's next refresh gets `invalid_grant`, the
   connection ends (a `revoke` with reason `invalid_grant`, so expect a
-  [revoke spike](#where-to-look-first)), and every user has to sign in again.
+  [revoke spike](#where-to-look-first)), and every user has to sign in again: an
+  organization administrator connects first, then members.
 
 If the hub still refuses after a pause, a new 5-minute pause and a new line follow. If saving
 the pause fails, the line instead says `the refresh pause could not be saved (<code>), so

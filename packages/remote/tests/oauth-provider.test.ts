@@ -2518,8 +2518,12 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
   const PAUSE_SECONDS = 300;
   const CLIENT_REJECTED = {
     kind: 'auth',
-    message: 'The Xyte connection is not available right now.',
-    hints: ['Contact your Xyte administrator, then try again in a few minutes. You are still signed in.']
+    message: 'Xyte has switched off this connection for now.',
+    hints: [
+      'Nothing is wrong on your side, and reconnecting now will not help.',
+      'Try again later. If you are then asked to sign in again, reconnect the Xyte connector.',
+      'For details, contact Xyte support.'
+    ]
   };
   const ALERT = 'hub rejected this server\'s OAuth client (401 invalid_client) on refresh';
   const alertLines = (stderr: string) => stderr.split('\n').filter((line) => line.includes(ALERT));
@@ -2579,6 +2583,25 @@ describe.each(storePairs)('XyteOAuthProvider: hub rejects this server\'s OAuth c
     expect(grant?.hub?.refreshToken).toBe('xort_1');
     expect(grant?.hubRefreshBlockedUntil).toBeGreaterThanOrEqual(before + PAUSE_SECONDS);
     expect(grant?.hubRefreshBlockedUntil).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + PAUSE_SECONDS);
+  });
+
+  it('a hub access token not yet due, rejected by the hub API, gets the same error when the refresh is rejected', async () => {
+    const { provider, store, hub } = makeProvider(pair.stores[0]);
+    const client = await registeredClient(provider);
+    const { grantId, tokens } = await connected(provider, client);
+    hub.onRefresh = () => json(401, { error: 'invalid_client' });
+    const upstream = stubHttp(() => tokenRejected());
+
+    await captureStderr(() =>
+      expect(
+        provider.hubHttp(grantId, upstream).request({ method: 'GET', url: `${HUB}/x`, headers: {}, endpointKey: 'k' })
+      ).rejects.toMatchObject(CLIENT_REJECTED)
+    );
+
+    expect(upstream.calls.map((call) => call.headers.Authorization)).toEqual(['Bearer xoat_1']);
+    expect(hub.refreshes()).toHaveLength(1);
+    expect((await store.getGrant(grantId))?.revoked).toBe(false);
+    await expect(provider.verifyAccessToken(tokens.access_token)).resolves.toBeTruthy();
   });
 
   it('sends no refresh during the pause, on any instance, and fails with the same error silently', async () => {

@@ -1125,8 +1125,9 @@ function signInBusy(): XyteError {
 
 /**
  * Hub rejects this server's OAuth client and only an operator can fix it. After a wrong
- * client secret or client id is fixed, the connection recovers with no new sign-in; a
- * disabled hub OAuth application ends the sign-in once it is enabled again.
+ * client secret or client id is fixed, the connection recovers with no new sign-in. Disabling
+ * the hub OAuth application revokes the hub's tokens; after it is enabled again, the next
+ * refresh gets invalid_grant and the sign-in ends (signInGone).
  */
 function hubClientRejected(): XyteError {
   return new XyteError('auth', 'Xyte has switched off this connection for now.', [

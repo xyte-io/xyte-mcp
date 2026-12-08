@@ -262,12 +262,16 @@ line still has `outcome` `error`). Recovery depends on the cause:
   to it, and enabling it again does not restore them. While it is disabled, connections pause
   as above. Once it is enabled again, each connection's next refresh gets `invalid_grant`, the
   connection ends (a `revoke` with reason `invalid_grant`, so expect a
-  [revoke spike](#where-to-look-first)), and every user has to sign in again: an
-  organization administrator connects first, then members. Disabling the hub application also
-  revokes each organization's connection to it, so an administrator connects again (choosing
-  again who may sign in) before members can sign in. A member who signs in before that is
-  refused on the hub's own consent screen and never comes back to this server, so the server
-  logs no `sign_in` line for it.
+  [revoke spike](#where-to-look-first)), and every user has to reconnect the Xyte connector
+  (sign in again), an organization administrator first: disabling the hub application also
+  revokes each organization's connection to it, so members cannot sign in until an
+  administrator connects again and chooses who may sign in. A member who tries before that
+  sees on the hub's consent screen that the organization has not approved the application
+  yet, with only Deny offered. Deny sends the member back here with `access_denied`, logged
+  as `sign_in` with `outcome` `denied`; leaving the page instead logs nothing, and the
+  sign-in stays pending (counted toward the per-IP and pool limits) until it expires after
+  10 minutes. The same holds for a sign-in started while the application is disabled: it
+  stops on the hub's error page and leaves no `sign_in` line.
 
 If the hub still refuses after a pause, a new 5-minute pause and a new line follow. If saving
 the pause fails, the line instead says `the refresh pause could not be saved (<code>), so

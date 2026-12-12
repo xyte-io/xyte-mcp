@@ -154,7 +154,7 @@ API keys are never echoed back: output is filtered both by field name (`api_key`
 
 ## The endpoint catalog
 
-`src/catalog/endpoints.generated.json` holds 112 endpoints (74 organization, 38 partner). It
+`src/catalog/endpoints.generated.json` holds 114 endpoints (76 organization, 38 partner). It
 is **generated** from hub's Bruno collection — `hub/docs/api/Xyte Public/` — which is the
 upstream source the [public API reference](https://docs.xyte.io/reference) is built from, and
 committed so this repo has no dependency on a hub checkout at runtime.
@@ -170,8 +170,8 @@ organization tag. Coupons need the Store plan feature and store coupons enabled 
 partner; the other store endpoints need only the Store plan feature.
 
 Organization endpoints also gained `organization.edges.devices.changeModel`, maintenance schedules
-(`organization.maintenanceSchedules.*`) and incident notes (`organization.notes.*IncidentNote*`), picked up from hub with this
-catalog refresh.
+(`organization.maintenanceSchedules.*`), incident notes (`organization.notes.*IncidentNote*`) and
+the device details history (`organization.devices.getDeviceDetailsHistory`), picked up from hub.
 
 Device API endpoints are deliberately excluded: they authenticate as a device with a device
 access token, not as an operator.

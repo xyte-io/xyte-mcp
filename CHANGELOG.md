@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.4
+
+- Every hub request sends `X-Xyte-Client: xyte-mcp/<version>`, so Xyte can count MCP calls per organization in the API call log (DEV-8704).
+- Catalog updates:
+  - Organization API: new Get Exports (`GET /core/v1/organization/exports`) and Get Export (`GET /core/v1/organization/exports/:date`) for the nightly data exports (PR #72, DEV-8183).
+  - Organization Get Model / Get Models: response docs, including `release_stage` (`alpha`, `beta` or `public`); Get Device / Get Devices: `model.release_stage` (PR #73, DEV-8204).
+  - Partner Get Orders / Get Products / Get Product: `store_department`; Get Store Settings notes which settings a store department can override (PR #70, DEV-7450).
+  - Scheduled-maintenance window times say (UTC) on Get Device / Get Devices, Get Space / Get Spaces and Get Space Maintenance Schedules (PR #78, DEV-8381).
+- Lockfile: cross-spawn 7.0.6 to 7.1.2 and hono 4.13.12 to 4.13.23, clearing the npm audit advisories (PR #86, DEV-8400).
+
 ## 0.5.3
 
 - Catalog regenerated from the hub release of 2026-11-26 (DEV-8305, DEV-7341, DEV-8208):

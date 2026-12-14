@@ -2,9 +2,13 @@ import { XyteError } from './errors.js';
 import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
 import type { HttpRequest } from './client.js';
+import { VERSION } from '../version.js';
 
 export type PathArgs = Record<string, string | number>;
 export type QueryArgs = Record<string, string | number | boolean>;
+
+const CLIENT_HEADER = 'X-Xyte-Client';
+const CLIENT_NAME = 'xyte-mcp';
 
 export interface CallArgs {
   path?: PathArgs;
@@ -91,6 +95,9 @@ export function buildRequest(
       Accept: 'application/json',
       // The hub expects the bare key — no "Bearer" scheme.
       Authorization: credential,
+      // Identifies the MCP server to the hub, which records it as the originating
+      // client of every API call (Settings > API Keys > Call Log).
+      [CLIENT_HEADER]: `${CLIENT_NAME}/${VERSION}`,
       ...(hasBody ? { 'Content-Type': 'application/json' } : {})
     },
     ...(hasBody ? { body: JSON.stringify(args.body) } : {}),

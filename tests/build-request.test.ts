@@ -60,7 +60,6 @@ describe('buildRequest', () => {
       {},
       testContext({ credentials: { partner: 'partner-key-abcdef123456' } })
     );
-    expect(organizationRequest.headers['X-Xyte-Client']).toMatch(/^xyte-mcp\/\d+\.\d+\.\d+(-[\w.]+)?$/);
     expect(organizationRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
     expect(partnerRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
   });

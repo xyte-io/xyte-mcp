@@ -2,7 +2,7 @@
 
 ## 0.5.4
 
-- Every API request sends `X-Xyte-Client: xyte-mcp/<version>`, so Xyte can count MCP calls per organization in the API call log (Settings > API Keys > Call Log) once the matching hub release is live; until then they show as direct calls (DEV-8704).
+- Every API request sends `X-Xyte-Client: xyte-mcp/<version>`, so Xyte can count MCP calls per organization or partner in the API call log (Settings > API Keys > Call Log, admins only) once the matching hub release is live; until then they show as direct calls (DEV-8704).
 - Catalog updates:
   - Organization API: new Get Exports (`GET /core/v1/organization/exports`) and Get Export (`GET /core/v1/organization/exports/:date`) for the nightly data exports (PR #72, DEV-8183).
   - Organization Get Model / Get Models: response docs, including `release_stage` (`alpha`, `beta` or `public`); Get Device / Get Devices: `model.release_stage` (PR #73, DEV-8204).

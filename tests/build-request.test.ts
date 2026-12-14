@@ -3,8 +3,11 @@ import { buildRequest } from '../src/http/build-request.js';
 import { XyteError } from '../src/http/errors.js';
 import { getEndpoint } from '../src/catalog/catalog.js';
 import { testContext } from './support/context.js';
-import { VERSION } from '../src/version.js';
+import { createRequire } from 'node:module';
 import type { EndpointSpec } from '../src/catalog/types.js';
+
+const PACKAGE_VERSION: string = createRequire(import.meta.url)('../package.json').version;
+const EXPECTED_CLIENT = `xyte-mcp/${PACKAGE_VERSION}`;
 
 function spec(overrides: Partial<EndpointSpec> = {}): EndpointSpec {
   return {
@@ -57,8 +60,9 @@ describe('buildRequest', () => {
       {},
       testContext({ credentials: { partner: 'partner-key-abcdef123456' } })
     );
-    expect(organizationRequest.headers['X-Xyte-Client']).toBe(`xyte-mcp/${VERSION}`);
-    expect(partnerRequest.headers['X-Xyte-Client']).toBe(`xyte-mcp/${VERSION}`);
+    expect(organizationRequest.headers['X-Xyte-Client']).toMatch(/^xyte-mcp\/\d+\.\d+\.\d+(-[\w.]+)?$/);
+    expect(organizationRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
+    expect(partnerRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
   });
 
   it('appends query parameters', () => {
@@ -150,6 +154,7 @@ describe('buildRequest', () => {
       testContext()
     );
     expect(request.headers['Content-Type']).toBe('application/json');
+    expect(request.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
     expect(request.body).toBe('{"name":"reboot"}');
   });
 

@@ -83,8 +83,9 @@ at all, it decides, so a server pinned shut with `XYTE_MCP_ALLOW_WRITES=0` stays
 the upgrade. Where the two disagree, the restrictive one wins. New configuration should use
 `XYTE_MCP_READ_ONLY`.
 
-Every request to the hub also sends `X-Xyte-Client: xyte-mcp/<version>`, so the hub can tell
-MCP calls apart from other clients in the API call log. It carries no credentials or user data.
+Every API request also sends `X-Xyte-Client: xyte-mcp/<version>`, so the hub can tell MCP calls
+apart from other clients in the API call log (Settings > API Keys > Call Log). It carries only the
+client name and version, no credentials or user data.
 
 ## Tools
 

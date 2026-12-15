@@ -647,7 +647,7 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   ended, plus a week), sign-ins whose client is gone, dynamically registered clients with no
   grant after 30 days, and ended `/mcp` rate-limit windows. A returning user whose dynamic
   client was deleted must re-add the connector. Operators can provision a
-  [managed registration](packages/remote/OPERATIONS.md#managed-oauth-clients) for clients
+  [managed registration](https://github.com/xyte-io/xyte-mcp/blob/32d6b47e2703d8dd943ca3c10fdaa13bf9231c48/packages/remote/OPERATIONS.md#managed-oauth-clients) for clients
   configured with a fixed client ID and secret. Cleanup keeps managed registrations. The hub
   tokens in each grant are encrypted with AES-256-GCM under
   `XYTE_MCP_TOKEN_KEY` (required with `DATABASE_URL`), stored as `v1.<key id>.<data>`; the

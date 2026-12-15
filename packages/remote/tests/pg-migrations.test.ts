@@ -222,7 +222,7 @@ describe.skipIf(!PG_URL)('migrateOAuthSchema', () => {
     ]);
   });
 
-  it('version 8 defaults existing registrations and registrations written by older processes to dynamic', async () => {
+  it('version 8 defaults managed to false for existing rows and inserts that omit the column', async () => {
     const pool = poolForSchema();
     await migrateOAuthSchema(pool, MIGRATIONS.slice(0, 7));
     const saveAsVersion7 = (id: string) => pool.query(

@@ -260,6 +260,10 @@ async function startServer(): Promise<void> {
   }
 }
 
+function manageClient(...args: string[]) {
+  return promisify(execFile)(process.execPath, [MANAGE_CLIENT_ENTRY, ...args], { env: serverEnv });
+}
+
 /** The server's JSON event lines of one kind, in order. */
 function events(name: string): Array<Record<string, unknown>> {
   return stderr
@@ -1371,9 +1375,6 @@ describe('oauth over http, in order', () => {
   });
 
   it.skipIf(!PG_URL)('keeps and manages a confidential registration across cleanup and restarts', async () => {
-    const manage = (...args: string[]) => promisify(execFile)(process.execPath, [MANAGE_CLIENT_ENTRY, ...args], {
-      env: serverEnv
-    });
     const credentialsFrom = async (command: Promise<{ stdout: string; stderr: string }>) => {
       const output = await command;
       const credentials = JSON.parse(output.stdout) as { client_id: string; client_secret: string };
@@ -1390,10 +1391,10 @@ describe('oauth over http, in order', () => {
       await startServer();
     };
     const redirectUri = 'https://connector.example/callback';
-    await expect(manage('provision', 'Managed connector', 'javascript:alert(1)')).rejects.toMatchObject({
+    await expect(manageClient('provision', 'Managed connector', 'javascript:alert(1)')).rejects.toMatchObject({
       code: 1, stdout: '', stderr: expect.stringContaining('redirect URI')
     });
-    const managed = await credentialsFrom(manage('provision', 'Managed connector', redirectUri));
+    const managed = await credentialsFrom(manageClient('provision', 'Managed connector', redirectUri));
     const { client_id: managedId, client_secret: originalSecret } = managed;
     const dynamicRegistration = await fetch(`${base}/register`, {
       method: 'POST',
@@ -1410,8 +1411,8 @@ describe('oauth over http, in order', () => {
     expect(dynamic.client_id).not.toBe(managedId);
     expect(dynamic.client_secret).toBeTruthy();
     expect(dynamic).not.toHaveProperty('managed');
-    await expect(manage('rotate', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
-    await expect(manage('remove', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+    await expect(manageClient('rotate', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+    await expect(manageClient('remove', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
 
     const clientRow = (id: string) => admin!.query<{ data: Record<string, unknown> }>(
       `SELECT data FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
@@ -1444,10 +1445,12 @@ describe('oauth over http, in order', () => {
     const callMcp = (token: string) => mcp(token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect((await callMcp(first.access_token)).status).toBe(200);
     expect((await postForm('/revoke', { ...managed, token: first.refresh_token })).status).toBe(200);
-    await admin!.query(
-      `UPDATE ${PG_SCHEMA}.oauth_grants SET revoked_at = now() - interval '8 days' WHERE client_id = $1`,
+    const revokedGrant = await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_grants SET revoked_at = now() - interval '8 days'
+        WHERE client_id = $1 AND revoked_at IS NOT NULL`,
       [managedId]
     );
+    expect(revokedGrant.rowCount).toBe(1);
     await admin!.query(
       `UPDATE ${PG_SCHEMA}.oauth_tokens SET expires_at = now() - interval '1 hour'
         WHERE grant_id IN (SELECT id FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1)`,
@@ -1458,7 +1461,7 @@ describe('oauth over http, in order', () => {
     const reconnected = await signIn(managed, redirectUri);
     expect((await callMcp(reconnected.access_token)).status).toBe(200);
 
-    const rotated = await credentialsFrom(manage('rotate', managedId));
+    const rotated = await credentialsFrom(manageClient('rotate', managedId));
     expect(rotated.client_id).toBe(managedId);
     expect(rotated.client_secret).not.toBe(originalSecret);
     expect((await clientRow(managedId)).rows[0]!.data).toEqual({
@@ -1476,7 +1479,7 @@ describe('oauth over http, in order', () => {
 
     const pending = await fetch(authorizeUrl(managedId, redirectUri));
     expect(pending.status).toBe(200);
-    expect((await manage('remove', managedId)).stdout).not.toContain(rotated.client_secret);
+    expect((await manageClient('remove', managedId)).stdout).not.toContain(rotated.client_secret);
     expect((await clientRow(managedId)).rowCount).toBe(0);
     expect((await grants()).rows).toEqual([{
       revoked_at: expect.any(Date),
@@ -1498,6 +1501,58 @@ describe('oauth over http, in order', () => {
       expect(logs).not.toContain(secret);
       expect(logs).not.toContain(sha256(secret));
     }
+  }, 15_000);
+
+  it.skipIf(!PG_URL)('removal waits for a grant being inserted by a callback and revokes it', async () => {
+    const redirectUri = 'https://connector.example/callback';
+    const provisioned = await manageClient('provision', 'Managed connector', redirectUri);
+    const { client_id: managedId } = JSON.parse(provisioned.stdout) as { client_id: string };
+    const { hubUrl, cookie } = await approve(authorizeUrl(managedId, redirectUri));
+    const gate = new pg.Client({ connectionString: PG_URL });
+    const waiterFor = async (blockingPid: number) => {
+      const { rows } = await admin!.query<{ pid: number }>(
+        'SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
+        [blockingPid]
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0]!.pid;
+    };
+    let callback: Promise<Response> | undefined;
+    let removal: ReturnType<typeof manageClient> | undefined;
+    await gate.connect();
+    try {
+      const { pid: gatePid } = (await gate.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!;
+      await gate.query('SELECT pg_advisory_lock($1::bigint)', [gatePid]);
+      await admin!.query(
+        `CREATE FUNCTION ${PG_SCHEMA}.hold_grant_insert() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_advisory_xact_lock(${gatePid}::bigint); RETURN NEW; END $$`
+      );
+      await admin!.query(
+        `CREATE TRIGGER hold_grant_insert AFTER INSERT ON ${PG_SCHEMA}.oauth_grants
+         FOR EACH ROW EXECUTE FUNCTION ${PG_SCHEMA}.hold_grant_insert()`
+      );
+
+      callback = fetch(`${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`, {
+        redirect: 'manual', headers: { Cookie: cookie }
+      });
+      void callback.catch(() => {});
+      const insertPid = await vi.waitFor(() => waiterFor(gatePid), { timeout: 3_000 });
+      removal = manageClient('remove', managedId);
+      void removal.catch(() => {});
+      await vi.waitFor(() => waiterFor(insertPid), { timeout: 3_000 });
+    } finally {
+      await gate.end();
+      await Promise.allSettled([callback, removal]);
+      await admin!.query(`DROP FUNCTION IF EXISTS ${PG_SCHEMA}.hold_grant_insert() CASCADE`);
+    }
+    expect((await callback!).status).toBe(302);
+    await removal;
+    expect((await admin!.query(
+      `SELECT revoked_at IS NOT NULL AS revoked,
+              hub_access_token IS NULL AND hub_refresh_token IS NULL AND hub_refresh_token_hash IS NULL AS cleared
+         FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1`,
+      [managedId]
+    )).rows).toEqual([{ revoked: true, cleared: true }]);
   }, 15_000);
 
   // The platform router drops a request after 30 s. Two connections with their own hub tokens,

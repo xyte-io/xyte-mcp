@@ -9,6 +9,7 @@ import {
   ABANDONED_GRANT_RETENTION_SECONDS,
   REVOKED_GRANT_RETENTION_SECONDS,
   UNUSED_CLIENT_RETENTION_SECONDS,
+  OAuthClientNotRegisteredError,
   type DeletedOAuthRowCounts,
   type GrantRecord,
   type LockedGrant,
@@ -219,6 +220,16 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     breaksRollback: false,
     sql: `
   ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS hub_refresh_blocked_until timestamptz;
+`
+  },
+  {
+    version: 8,
+    name: 'managed_oauth_clients',
+    breaksRollback: false,
+    sql: `
+  SET LOCAL lock_timeout = '3s';
+  ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT false;
+  SET LOCAL lock_timeout = '10s';
 `
   }
 ];
@@ -664,18 +675,23 @@ export class PgOAuthStore implements OAuthStore {
   }
 
   async saveClient(client: StoredOAuthClient): Promise<void> {
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)
-       ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data`,
+       ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data WHERE NOT oauth_clients.managed`,
       [client.client_id, JSON.stringify(client)]
     );
+    if (result.rowCount === 0) throw new Error('Cannot overwrite a managed OAuth client');
   }
 
   async createGrant(clientId: string, hub: HubSignIn): Promise<string> {
+    // Lock the registration until the insert commits so operator removal sees the grant.
+    // If removal won first, the SELECT returns no row and nothing is inserted.
     const result = await this.pool.query<{ id: string }>(
       `INSERT INTO oauth_grants (client_id, hub_access_token, hub_tenant, hub_refresh_token,
                                  hub_refresh_token_hash, hub_expires_at, hub_sub, hub_email)
-       VALUES ($1, $2, $3, $4, $5, to_timestamp($6), $7, $8) RETURNING id`,
+       SELECT client_id, $2, $3, $4, $5, to_timestamp($6), $7, $8
+         FROM oauth_clients WHERE client_id = $1 FOR KEY SHARE
+       RETURNING id`,
       [
         clientId,
         this.cipher.encrypt(hub.accessToken, 'hub_access_token'),
@@ -688,7 +704,7 @@ export class PgOAuthStore implements OAuthStore {
       ]
     );
     const row = result.rows[0];
-    if (!row) throw new Error('grant insert returned no row');
+    if (!row) throw new OAuthClientNotRegisteredError();
     return row.id;
   }
 
@@ -1145,7 +1161,7 @@ export class PgOAuthStore implements OAuthStore {
            SELECT g.id FROM oauth_grants g
             WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.grant_id = g.id)
               AND (g.revoked_at < to_timestamp($1)
-                -- An orphan: its sign-in was at the hub when its client was swept.
+                -- A legacy orphan or a dynamic client swept concurrently with the insert.
                 OR (g.revoked_at IS NULL
                   AND NOT EXISTS (SELECT 1 FROM oauth_clients c WHERE c.client_id = g.client_id))
                 -- Abandoned: hub has ended its sign-in chain.
@@ -1156,7 +1172,8 @@ export class PgOAuthStore implements OAuthStore {
       [
         'clients',
         `DELETE FROM oauth_clients c
-          WHERE c.created_at < to_timestamp($1)
+          WHERE NOT c.managed
+            AND c.created_at < to_timestamp($1)
             AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id)`,
         [now - UNUSED_CLIENT_RETENTION_SECONDS]
       ],

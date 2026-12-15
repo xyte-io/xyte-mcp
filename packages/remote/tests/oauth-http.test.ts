@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { hubAcceptsPkce } from './support/pkce.js';
 import { existsSync, readFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ import {
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -34,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  */
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
+const MANAGE_CLIENT_ENTRY = path.join(path.dirname(DIST_ENTRY), 'manage-oauth-client.js');
 /** Read from the public package's manifest, not its VERSION export, so a broken version lookup cannot pass. */
 const EXPECTED_VERSION = (
   JSON.parse(
@@ -70,6 +72,8 @@ let hubPairNumber = 1;
 let rejectNextHubCall = false;
 /** While set, the fake hub parks refresh requests here instead of answering. */
 let heldRefreshes: Array<() => void> | undefined;
+/** While set, the fake hub parks authorization code exchanges here instead of answering. */
+let heldCodeExchanges: Array<() => void> | undefined;
 /** While set, the fake hub answers the next refresh 429, as its rate limit does. */
 let rateLimitNextRefresh = false;
 /** While set, the fake hub answers the next refresh invalid_grant, as for a dead hub chain. */
@@ -93,8 +97,9 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
       requests.push({ method: req.method, url: req.url, headers: { ...req.headers }, body });
       if (req.method === 'POST' && req.url === '/oauth/token') {
         const tokenForm = new URLSearchParams(body);
+        const grantType = tokenForm.get('grant_type');
         if (
-          tokenForm.get('grant_type') === 'authorization_code' &&
+          grantType === 'authorization_code' &&
           !hubAcceptsPkce(tokenForm.get('code_verifier'), hubChallenge)
         ) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -113,21 +118,23 @@ function fakeHub(): { server: Server; requests: Array<Record<string, unknown>> }
             })
           );
         };
-        if (tokenForm.get('grant_type') === 'refresh_token' && rateLimitNextRefresh) {
+        if (grantType === 'refresh_token' && rateLimitNextRefresh) {
           rateLimitNextRefresh = false;
           res.writeHead(429, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'rate_limited' }));
           return;
         }
-        if (tokenForm.get('grant_type') === 'refresh_token' && invalidGrantNextRefresh) {
+        if (grantType === 'refresh_token' && invalidGrantNextRefresh) {
           invalidGrantNextRefresh = false;
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'invalid_grant' }));
           return;
         }
-        if (tokenForm.get('grant_type') === 'refresh_token' && heldRefreshes) {
+        if (grantType === 'authorization_code' && heldCodeExchanges) {
+          heldCodeExchanges.push(answer);
+        } else if (grantType === 'refresh_token' && heldRefreshes) {
           heldRefreshes.push(answer);
-        } else if (tokenForm.get('grant_type') === 'refresh_token' && refreshDelayMs) {
+        } else if (grantType === 'refresh_token' && refreshDelayMs) {
           setTimeout(answer, refreshDelayMs);
         } else {
           answer();
@@ -258,6 +265,10 @@ async function startServer(): Promise<void> {
   }
 }
 
+function manageClient(...args: string[]) {
+  return promisify(execFile)(process.execPath, [MANAGE_CLIENT_ENTRY, ...args], { env: serverEnv });
+}
+
 /** The server's JSON event lines of one kind, in order. */
 function events(name: string): Array<Record<string, unknown>> {
   return stderr
@@ -304,12 +315,12 @@ function cookieOf(response: Response): string {
   return response.headers.getSetCookie()[0]!.split(';')[0]!;
 }
 
-function authorizeUrl(): URL {
+function authorizeUrl(id = clientId, redirectUri = REDIRECT): URL {
   const url = new URL(`${base}/authorize`);
   url.search = form({
     response_type: 'code',
-    client_id: clientId,
-    redirect_uri: REDIRECT,
+    client_id: id,
+    redirect_uri: redirectUri,
     code_challenge: challenge,
     code_challenge_method: 'S256',
     state: 'st4te'
@@ -318,8 +329,8 @@ function authorizeUrl(): URL {
 }
 
 /** GET /authorize, then Approve; returns hub's state and the browser cookie. */
-async function approve(): Promise<{ hubUrl: URL; cookie: string }> {
-  const page = await fetch(authorizeUrl());
+async function approve(url = authorizeUrl()): Promise<{ hubUrl: URL; cookie: string }> {
+  const page = await fetch(url);
   const html = await page.text();
   const field = (name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)![1]!;
   const response = await fetch(`${base}/oauth/consent`, {
@@ -334,9 +345,12 @@ async function approve(): Promise<{ hubUrl: URL; cookie: string }> {
   return { hubUrl, cookie: cookieOf(response) };
 }
 
-/** A fresh sign-in for the registered client, through to our access token. */
-async function connectAgain(): Promise<string> {
-  const { hubUrl, cookie } = await approve();
+/** A fresh sign-in for a registered client, through to our token pair. */
+async function signIn(
+  client: { client_id: string; client_secret?: string },
+  redirectUri = REDIRECT
+): Promise<{ access_token: string; refresh_token: string }> {
+  const { hubUrl, cookie } = await approve(authorizeUrl(client.client_id, redirectUri));
   const callback = await fetch(
     `${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`,
     { redirect: 'manual', headers: { Cookie: cookie } }
@@ -349,11 +363,16 @@ async function connectAgain(): Promise<string> {
       grant_type: 'authorization_code',
       code: freshCode,
       code_verifier: verifier,
-      client_id: clientId,
-      redirect_uri: REDIRECT
+      ...client,
+      redirect_uri: redirectUri
     })
   });
-  return ((await exchange.json()) as { access_token: string }).access_token;
+  expect(exchange.status).toBe(200);
+  return (await exchange.json()) as { access_token: string; refresh_token: string };
+}
+
+async function connectAgain(): Promise<string> {
+  return (await signIn({ client_id: clientId })).access_token;
 }
 
 // State threaded through the sequential dance.
@@ -1358,6 +1377,245 @@ describe('oauth over http, in order', () => {
     } finally {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
     }
+  });
+
+  it.skipIf(!PG_URL)('keeps and manages a confidential registration across cleanup and restarts', async () => {
+    const credentialsFrom = async (command: Promise<{ stdout: string; stderr: string }>) => {
+      const output = await command;
+      const credentials = JSON.parse(output.stdout) as { client_id: string; client_secret: string };
+      expect(credentials.client_id).toBeTruthy();
+      expect(credentials.client_secret).toBeTruthy();
+      expect(output.stderr).not.toContain(credentials.client_secret);
+      expect(output.stderr).not.toContain(sha256(credentials.client_secret));
+      return credentials;
+    };
+    const restart = async () => {
+      const exited = new Promise((resolve) => child!.once('exit', resolve));
+      child!.kill('SIGTERM');
+      await exited;
+      await startServer();
+    };
+    const redirectUri = 'https://connector.example/callback';
+    await expect(manageClient('provision', 'Managed connector', 'javascript:alert(1)')).rejects.toMatchObject({
+      code: 1, stdout: '', stderr: expect.stringContaining('redirect URI')
+    });
+    const managed = await credentialsFrom(manageClient('provision', 'Managed connector', redirectUri));
+    const { client_id: managedId, client_secret: originalSecret } = managed;
+    const dynamicRegistration = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: 'client_secret_post',
+        client_id: managedId,
+        managed: true
+      })
+    });
+    expect(dynamicRegistration.status).toBe(201);
+    const dynamic = (await dynamicRegistration.json()) as { client_id: string; client_secret: string };
+    expect(dynamic.client_id).not.toBe(managedId);
+    expect(dynamic.client_secret).toBeTruthy();
+    expect(dynamic).not.toHaveProperty('managed');
+    const clientRow = (id: string) => admin!.query<{ data: Record<string, unknown>; managed: boolean; created_at: Date }>(
+      `SELECT data, managed, created_at FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
+      [id]
+    );
+    const dynamicRow = (await clientRow(dynamic.client_id)).rows[0]!;
+    expect(dynamicRow).toMatchObject({ managed: false, data: { client_secret_hash: sha256(dynamic.client_secret) } });
+    await expect(manageClient('rotate', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+    await expect(manageClient('remove', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+    expect((await clientRow(dynamic.client_id)).rows).toEqual([dynamicRow]);
+
+    const grants = () => admin!.query<{ id: string }>(
+      `SELECT id, revoked_at, hub_access_token, hub_refresh_token, hub_refresh_token_hash
+         FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1`,
+      [managedId]
+    );
+    const stored = (await clientRow(managedId)).rows[0]!.data;
+    expect(stored).toMatchObject({ client_secret_hash: sha256(originalSecret), client_secret_expires_at: 0 });
+    expect(stored).not.toHaveProperty('client_secret');
+    expect((await grants()).rowCount).toBe(0);
+    await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_clients SET created_at = now() - interval '31 days'
+        WHERE client_id = ANY($1::text[])`,
+      [[managedId, dynamic.client_id]]
+    );
+    await restart();
+    await vi.waitFor(async () => expect((await clientRow(dynamic.client_id)).rowCount).toBe(0));
+    expect((await clientRow(managedId)).rowCount).toBe(1);
+    expect(await oauthAnswer(fetch(authorizeUrl(dynamic.client_id, redirectUri)))).toEqual({
+      status: 400, error: 'invalid_client'
+    });
+    expect(await oauthAnswer(fetch(authorizeUrl(managedId, REDIRECT)))).toEqual({
+      status: 400, error: 'invalid_request'
+    });
+
+    const first = await signIn(managed, redirectUri);
+    const callMcp = (token: string) => mcp(token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect((await callMcp(first.access_token)).status).toBe(200);
+    expect((await postForm('/revoke', { ...managed, token: first.refresh_token })).status).toBe(200);
+    const revokedGrant = await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_grants SET revoked_at = now() - interval '8 days'
+        WHERE client_id = $1 AND revoked_at IS NOT NULL`,
+      [managedId]
+    );
+    expect(revokedGrant.rowCount).toBe(1);
+    await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_tokens SET expires_at = now() - interval '1 hour'
+        WHERE grant_id IN (SELECT id FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1)`,
+      [managedId]
+    );
+    await admin!.query(
+      `INSERT INTO ${PG_SCHEMA}.oauth_clients (client_id, data, created_at)
+       VALUES ('second-sweep-sentinel', '{"client_id":"second-sweep-sentinel"}', now() - interval '31 days')`
+    );
+    await restart();
+    await vi.waitFor(async () => expect((await clientRow('second-sweep-sentinel')).rowCount).toBe(0));
+    expect((await grants()).rowCount).toBe(0);
+    expect((await clientRow(managedId)).rowCount).toBe(1);
+    const reconnected = await signIn(managed, redirectUri);
+    expect((await callMcp(reconnected.access_token)).status).toBe(200);
+
+    const rotated = await credentialsFrom(manageClient('rotate', managedId));
+    expect(rotated.client_id).toBe(managedId);
+    expect(rotated.client_secret).not.toBe(originalSecret);
+    expect((await clientRow(managedId)).rows[0]!.data).toEqual({
+      ...stored, client_secret_hash: sha256(rotated.client_secret)
+    });
+    const refresh = (secret: string) => postForm('/token', {
+      grant_type: 'refresh_token',
+      refresh_token: reconnected.refresh_token,
+      client_id: managedId,
+      client_secret: secret
+    });
+    expect(await oauthAnswer(refresh(originalSecret))).toEqual({ status: 400, error: 'invalid_client' });
+    expect(await oauthAnswer(postForm('/revoke', { ...managed, token: reconnected.access_token }))).toEqual({
+      status: 400, error: 'invalid_client'
+    });
+    expect((await refresh(rotated.client_secret)).status).toBe(200);
+    expect((await callMcp(reconnected.access_token)).status).toBe(200);
+
+    const pending = await fetch(authorizeUrl(managedId, redirectUri));
+    expect(pending.status).toBe(200);
+    const pendingCount = async () => (await admin!.query(
+      `SELECT 1 FROM ${PG_SCHEMA}.oauth_pending_sign_ins WHERE client_id = $1`,
+      [managedId]
+    )).rowCount;
+    expect(await pendingCount()).toBe(1);
+    const grantId = (await grants()).rows[0]!.id;
+    const removal = await manageClient('remove', managedId);
+    expect(removal.stdout).not.toContain(rotated.client_secret);
+    expect(removal.stderr).toContain(`Removed managed OAuth client ${managedId}. Revoked 1 connection(s). Connection IDs: ${grantId}`);
+    expect(removal.stderr).not.toContain(rotated.client_secret);
+    expect((await clientRow(managedId)).rowCount).toBe(0);
+    expect((await grants()).rows).toEqual([{
+      id: grantId,
+      revoked_at: expect.any(Date),
+      hub_access_token: null,
+      hub_refresh_token: null,
+      hub_refresh_token_hash: null
+    }]);
+    expect(await pendingCount()).toBe(0);
+    expect((await callMcp(reconnected.access_token)).status).toBe(401);
+    expect(await oauthAnswer(fetch(authorizeUrl(managedId, redirectUri)))).toEqual({
+      status: 400, error: 'invalid_client'
+    });
+    expect(await oauthAnswer(refresh(rotated.client_secret))).toEqual({ status: 400, error: 'invalid_client' });
+    const logs = stderr.join('') + stdout.join('');
+    for (const secret of [originalSecret, rotated.client_secret]) {
+      expect(logs).not.toContain(secret);
+      expect(logs).not.toContain(sha256(secret));
+    }
+  }, 15_000);
+
+  it.skipIf(!PG_URL)('removal waits for a grant being inserted by a callback and revokes it', async () => {
+    const redirectUri = 'https://connector.example/callback';
+    const provisioned = await manageClient('provision', 'Managed connector', redirectUri);
+    const managed = JSON.parse(provisioned.stdout) as { client_id: string; client_secret: string };
+    const managedId = managed.client_id;
+    const { hubUrl, cookie } = await approve(authorizeUrl(managedId, redirectUri));
+    const gate = new pg.Client({ connectionString: PG_URL });
+    const waiterFor = async (blockingPid: number) => {
+      const { rows } = await admin!.query<{ pid: number }>(
+        'SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))',
+        [blockingPid]
+      );
+      expect(rows).toHaveLength(1);
+      return rows[0]!.pid;
+    };
+    let callback: Promise<Response> | undefined;
+    let removal: ReturnType<typeof manageClient> | undefined;
+    await gate.connect();
+    try {
+      const { pid: gatePid } = (await gate.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]!;
+      await gate.query('SELECT pg_advisory_lock($1::bigint)', [gatePid]);
+      await admin!.query(
+        `CREATE FUNCTION ${PG_SCHEMA}.hold_grant_insert() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_advisory_xact_lock(${gatePid}::bigint); RETURN NEW; END $$`
+      );
+      await admin!.query(
+        `CREATE TRIGGER hold_grant_insert AFTER INSERT ON ${PG_SCHEMA}.oauth_grants
+         FOR EACH ROW EXECUTE FUNCTION ${PG_SCHEMA}.hold_grant_insert()`
+      );
+
+      callback = fetch(`${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`, {
+        redirect: 'manual', headers: { Cookie: cookie }
+      });
+      void callback.catch(() => {});
+      const insertPid = await vi.waitFor(() => waiterFor(gatePid), { timeout: 3_000 });
+      removal = manageClient('remove', managedId);
+      void removal.catch(() => {});
+      await vi.waitFor(() => waiterFor(insertPid), { timeout: 3_000 });
+    } finally {
+      await gate.end();
+      await Promise.allSettled([callback, removal]);
+      await admin!.query(`DROP FUNCTION IF EXISTS ${PG_SCHEMA}.hold_grant_insert() CASCADE`);
+    }
+    const response = await callback!;
+    expect(response.status).toBe(302);
+    const issuedCode = new URL(response.headers.get('location')!).searchParams.get('code');
+    expect(issuedCode).toMatch(/^xmcp_ac_/);
+    await removal;
+    expect(await oauthAnswer(postForm('/token', {
+      grant_type: 'authorization_code',
+      code: issuedCode!,
+      code_verifier: verifier,
+      ...managed,
+      redirect_uri: redirectUri
+    }))).toEqual({ status: 400, error: 'invalid_client' });
+    expect((await admin!.query(
+      `SELECT revoked_at IS NOT NULL AS revoked,
+              hub_access_token IS NULL AND hub_refresh_token IS NULL AND hub_refresh_token_hash IS NULL AS cleared
+         FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1`,
+      [managedId]
+    )).rows).toEqual([{ revoked: true, cleared: true }]);
+  }, 15_000);
+
+  it.skipIf(!PG_URL)('refuses a callback whose Hub exchange finishes after its client was removed', async () => {
+    const redirectUri = 'https://connector.example/callback';
+    const provisioned = await manageClient('provision', 'Managed connector', redirectUri);
+    const { client_id: managedId } = JSON.parse(provisioned.stdout) as { client_id: string };
+    const { hubUrl, cookie } = await approve(authorizeUrl(managedId, redirectUri));
+    const held: Array<() => void> = [];
+    heldCodeExchanges = held;
+    const callback = fetch(`${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`, {
+      redirect: 'manual', headers: { Cookie: cookie }
+    });
+    void callback.catch(() => {});
+    try {
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      await manageClient('remove', managedId);
+    } finally {
+      heldCodeExchanges = undefined;
+      for (const answer of held) answer();
+      await Promise.allSettled([callback]);
+    }
+
+    const response = await callback;
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain('Authorization expired or invalid. Restart the connection.');
+    expect(response.headers.get('location')).toBeNull();
+    expect((await admin!.query(`SELECT 1 FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1`, [managedId])).rowCount).toBe(0);
   });
 
   // The platform router drops a request after 30 s. Two connections with their own hub tokens,

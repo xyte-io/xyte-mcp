@@ -32,6 +32,7 @@ import {
 } from './hub-oauth.js';
 import {
   hashToken,
+  OAuthClientNotRegisteredError,
   type OAuthStore,
   type PendingSignIn,
   type PendingSignInCreation,
@@ -469,6 +470,10 @@ export class XyteOAuthProvider implements OAuthServerProvider {
       res.redirect(302, location);
     } catch (error) {
       clearBrowserCookie(res, COOKIE_PREFIX + pendingId);
+      if (error instanceof OAuthClientNotRegisteredError) {
+        endOnExpiredPage(res, 'client_unregistered', taken.clientId);
+        return;
+      }
       // A JSON parse error quotes its input — the id_token or the response body.
       const detail =
         error instanceof SyntaxError

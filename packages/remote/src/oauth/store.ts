@@ -24,6 +24,12 @@ export type TokenKind = 'code' | 'access' | 'refresh';
  */
 export type StoredOAuthClient = OAuthClientInformationFull & { client_secret_hash?: string };
 
+export class OAuthClientNotRegisteredError extends Error {
+  constructor() {
+    super('OAuth client registration no longer exists');
+  }
+}
+
 export interface GrantRecord {
   id: string;
   clientId: string;
@@ -158,6 +164,7 @@ export interface OAuthStore {
   getClient(clientId: string): Promise<StoredOAuthClient | undefined>;
   saveClient(client: StoredOAuthClient): Promise<void>;
 
+  /** Throws OAuthClientNotRegisteredError if the registration disappeared before the insert. */
   createGrant(clientId: string, hub: HubSignIn): Promise<string>;
   getGrant(grantId: string): Promise<GrantRecord | undefined>;
   /**
@@ -228,10 +235,9 @@ export interface OAuthStore {
    * Deletes, as of `now` (seconds since epoch): expired pending sign-ins;
    * expired tokens; grants with no token left that were revoked more than
    * REVOKED_GRANT_RETENTION_SECONDS ago, or are unrevoked but whose client is
-   * gone (a sign-in still at the hub when a sweep deleted its client: nothing
-   * can use it, /token needs the client), or are unrevoked and created more
-   * than ABANDONED_GRANT_RETENTION_SECONDS ago; clients with no grant,
-   * registered more than UNUSED_CLIENT_RETENTION_SECONDS ago. Never a younger
+   * gone, or are unrevoked and created more than ABANDONED_GRANT_RETENTION_SECONDS
+   * ago; dynamic clients with no grant, registered more than UNUSED_CLIENT_RETENTION_SECONDS
+   * ago. Never a younger
    * unrevoked grant whose client exists: a refresh exchange deletes the old
    * refresh token before it saves the new pair, so a live grant can briefly
    * have none (and a client with a grant is never deleted).
@@ -280,6 +286,7 @@ export class MemoryOAuthStore implements OAuthStore {
   }
 
   async createGrant(clientId: string, hub: HubSignIn): Promise<string> {
+    if (!this.clients.has(clientId)) throw new OAuthClientNotRegisteredError();
     const id = String(this.nextGrantId++);
     this.grants.set(id, { id, clientId, hub, revoked: false });
     this.grantCreatedAt.set(id, Math.floor(Date.now() / 1000));

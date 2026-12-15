@@ -7,6 +7,7 @@ import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import {
   hashToken,
   MemoryOAuthStore,
+  OAuthClientNotRegisteredError,
   ABANDONED_GRANT_RETENTION_SECONDS,
   REVOKED_GRANT_RETENTION_SECONDS,
   UNUSED_CLIENT_RETENTION_SECONDS,
@@ -26,6 +27,10 @@ const PG_URL = process.env.TEST_DATABASE_URL;
 const KEY_A = randomBytes(32);
 const KEY_B = randomBytes(32);
 const NOW = () => Math.floor(Date.now() / 1000);
+
+function registration(clientId: string): OAuthClientInformationFull {
+  return { client_id: clientId, redirect_uris: ['https://a/cb'] };
+}
 
 function signIn(overrides: Partial<HubSignIn> = {}): HubSignIn {
   return {
@@ -62,6 +67,7 @@ function pendingSignIn(overrides: Partial<PendingSignIn> = {}): PendingSignIn {
 interface Harness {
   store: OAuthStore;
   reset(): Promise<void>;
+  deleteClient(clientId: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -73,6 +79,14 @@ const harnesses: Array<[string, () => Promise<Harness>]> = [
         store: new MemoryOAuthStore(),
         reset: async () => {
           harness.store = new MemoryOAuthStore();
+        },
+        deleteClient: async (clientId) => {
+          const { clients, clientCreatedAt } = harness.store as unknown as {
+            clients: Map<string, OAuthClientInformationFull>;
+            clientCreatedAt: Map<string, number>;
+          };
+          clients.delete(clientId);
+          clientCreatedAt.delete(clientId);
         },
         close: async () => {}
       };
@@ -90,6 +104,9 @@ if (PG_URL) {
         store,
         reset: async () => {
           await admin.query('TRUNCATE oauth_tokens, oauth_grants, oauth_clients, oauth_pending_sign_ins RESTART IDENTITY');
+        },
+        deleteClient: async (clientId) => {
+          await admin.query('DELETE FROM oauth_clients WHERE client_id = $1', [clientId]);
         },
         close: async () => {
           await store.close();
@@ -109,6 +126,7 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
   });
   beforeEach(async () => {
     await harness.reset();
+    await store().saveClient(registration('c1'));
   });
   afterAll(async () => {
     await harness.close();
@@ -199,6 +217,7 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
   it('finds a live sibling only on the same sign-in, unrevoked, with a live access/refresh token', async () => {
     const self = await store().createGrant('c1', signIn());
+    await store().saveClient(registration('c2'));
     const sibling = await store().createGrant('c2', signIn({ refreshToken: 'xort_s' }));
     const live = (grantId: string, kind: 'access' | 'refresh' | 'code', ttl = 600) =>
       store().saveToken({ token: `${grantId}-${kind}-${ttl}`, kind, grantId, expiresAt: NOW() + ttl });
@@ -445,8 +464,6 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
   describe('sweepExpiredOAuthRows', () => {
     const DAY = 24 * 60 * 60;
-    const client = (id: string) =>
-      ({ client_id: id, redirect_uris: ['https://a/cb'] }) as OAuthClientInformationFull;
     const token = (grantId: string, kind: 'code' | 'access' | 'refresh', expiresAt: number) =>
       store().saveToken({ token: `${grantId}-${kind}-${expiresAt}`, kind, grantId, expiresAt });
     const hasToken = async (grantId: string, kind: 'code' | 'access' | 'refresh', expiresAt: number) =>
@@ -469,10 +486,11 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       expect(await store().getGrant(id)).toBeDefined();
     });
 
-    // No client saved: the orphan branch must not take a revoked grant before its retention.
+    // The orphan branch must not take a revoked grant before its retention.
     it('keeps a revoked grant without tokens or client until the retention has passed', async () => {
       const id = await store().createGrant('c1', signIn());
       await store().revokeGrant(id);
+      await harness.deleteClient('c1');
       const due = NOW() + REVOKED_GRANT_RETENTION_SECONDS;
 
       expect(await store().sweepExpiredOAuthRows(due - 60)).toEqual({ tokens: 0, grants: 0, clients: 0, pendingSignIns: 0 });
@@ -482,7 +500,6 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
     });
 
     it('deletes a revoked grant without tokens once the retention has passed, keeping its client', async () => {
-      await store().saveClient(client('c1'));
       const id = await store().createGrant('c1', signIn());
       await store().revokeGrant(id);
       const due = NOW() + REVOKED_GRANT_RETENTION_SECONDS;
@@ -495,7 +512,6 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
     });
 
     it('keeps a revoked grant that still has a live token, and any unrevoked grant', async () => {
-      await store().saveClient(client('c1'));
       const revoked = await store().createGrant('c1', signIn());
       const unrevoked = await store().createGrant('c1', signIn());
       await store().revokeGrant(revoked);
@@ -507,9 +523,10 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       expect(await store().getGrant(unrevoked)).toBeDefined();
     });
 
-    // A sign-in whose client the sweep deleted while it was at the hub.
+    // Simulate a legacy orphan by deleting the client directly.
     it('deletes an unrevoked grant without tokens whose client is gone', async () => {
-      const id = await store().createGrant('gone', signIn());
+      const id = await store().createGrant('c1', signIn());
+      await harness.deleteClient('c1');
       await token(id, 'code', NOW() + 600);
 
       expect(await store().sweepExpiredOAuthRows(NOW())).toEqual({ tokens: 0, grants: 0, clients: 0, pendingSignIns: 0 });
@@ -518,23 +535,14 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       expect(await store().getGrant(id)).toBeUndefined();
     });
 
-    // The real path to that orphan: the client is swept, then the hub callback creates the grant.
-    it('deletes the grant a callback created for a client swept during the sign-in, once its code expires', async () => {
-      await store().saveClient(client('c1'));
+    it('refuses to create a grant for a dynamic client that was swept during sign-in', async () => {
       expect(await store().sweepExpiredOAuthRows(NOW() + 31 * DAY)).toEqual({ tokens: 0, grants: 0, clients: 1, pendingSignIns: 0 });
-      const id = await store().createGrant('c1', signIn());
-      const codeExpiresAt = NOW() + 600;
-      await token(id, 'code', codeExpiresAt);
-
-      expect(await store().sweepExpiredOAuthRows(NOW())).toEqual({ tokens: 0, grants: 0, clients: 0, pendingSignIns: 0 });
-      expect(await store().sweepExpiredOAuthRows(codeExpiresAt + 1)).toEqual({ tokens: 1, grants: 1, clients: 0, pendingSignIns: 0 });
-      expect(await store().getGrant(id)).toBeUndefined();
+      await expect(store().createGrant('c1', signIn())).rejects.toThrow(OAuthClientNotRegisteredError);
     });
 
     // A code never exchanged, or a user idle past the refresh lifetime: hub ended the chain.
     it('deletes an unrevoked grant without tokens whose client exists once the retention has passed', async () => {
       expect(ABANDONED_GRANT_RETENTION_SECONDS).toBe(97 * DAY);
-      await store().saveClient(client('c1'));
       const id = await store().createGrant('c1', signIn());
 
       expect(await store().sweepExpiredOAuthRows(NOW() + 96 * DAY)).toEqual({ tokens: 0, grants: 0, clients: 0, pendingSignIns: 0 });
@@ -546,9 +554,8 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
     });
 
     it('deletes a client without grants once the retention has passed, never one with a grant', async () => {
-      await store().saveClient(client('unused'));
-      await store().saveClient(client('revoked'));
-      await store().saveClient(client('live'));
+      await store().saveClient(registration('revoked'));
+      await store().saveClient(registration('live'));
       const revoked = await store().createGrant('revoked', signIn());
       await store().revokeGrant(revoked);
       await store().createGrant('live', signIn());
@@ -557,15 +564,14 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
       await token(revoked, 'refresh', due + 600);
 
       expect(await store().sweepExpiredOAuthRows(due - 60)).toEqual({ tokens: 0, grants: 0, clients: 0, pendingSignIns: 0 });
-      expect(await store().getClient('unused')).toBeDefined();
+      expect(await store().getClient('c1')).toBeDefined();
       expect(await store().sweepExpiredOAuthRows(due + 60)).toEqual({ tokens: 0, grants: 0, clients: 1, pendingSignIns: 0 });
-      expect(await store().getClient('unused')).toBeUndefined();
+      expect(await store().getClient('c1')).toBeUndefined();
       expect(await store().getClient('revoked')).toBeDefined();
       expect(await store().getClient('live')).toBeDefined();
     });
 
     it('deletes a client in the same run that deletes its last grant', async () => {
-      await store().saveClient(client('c1'));
       const id = await store().createGrant('c1', signIn());
       await token(id, 'access', NOW() + 600);
       await store().revokeGrant(id);
@@ -581,7 +587,6 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
     // A refresh exchange deletes the old refresh token before saving the new pair.
     it('never deletes a live grant caught between a refresh delete and the save of the new pair', async () => {
-      await store().saveClient(client('c1'));
       const id = await store().createGrant('c1', signIn());
       const expiresAt = NOW() + 600;
       await token(id, 'refresh', expiresAt);
@@ -596,8 +601,7 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
     });
 
     it('returns zeros on a second run over the same rows', async () => {
-      await store().saveClient(client('c1'));
-      const id = await store().createGrant('c2', signIn());
+      const id = await store().createGrant('c1', signIn());
       await token(id, 'access', NOW() - 1);
       await store().revokeGrant(id);
       const later = NOW() + 365 * DAY;
@@ -608,13 +612,12 @@ describe.each(harnesses)('OAuthStore contract: %s', (_name, make) => {
 
     // A second save or revoke must not restart a retention, or a junk client or ended grant lives on.
     it('counts the retentions from the first save of a client and the first revoke of a grant', async () => {
-      await store().saveClient(client('c1'));
       const id = await store().createGrant('c1', signIn());
       await store().revokeGrant(id);
       const first = NOW();
       // Both clocks (this one, and Postgres now()) must move past `first + 1`.
       await vi.waitFor(() => expect(NOW()).toBeGreaterThanOrEqual(first + 2), { timeout: 3000 });
-      await store().saveClient(client('c1'));
+      await store().saveClient(registration('c1'));
       await store().revokeGrant(id);
 
       expect(await store().sweepExpiredOAuthRows(first + 1 + REVOKED_GRANT_RETENTION_SECONDS)).toEqual({
@@ -712,6 +715,7 @@ describe.skipIf(!PG_URL)('PgOAuthStore: cleanup runs and shutdown', () => {
   // the main pool's 9 s lock_timeout the step would fail and skip the clients step.
   it('skips a grant held by the grant lock, and still deletes the rest and runs the clients step', async () => {
     const store = await PgOAuthStore.connect(PG_URL!, new TokenCipher(KEY_A), 15_000);
+    await store.saveClient(registration('c1'));
     const held = await store.createGrant('c1', signIn());
     const free = await store.createGrant('c1', signIn());
     await store.revokeGrant(held);
@@ -1045,6 +1049,8 @@ describe.skipIf(!PG_URL)('PgOAuthStore: hub tokens at rest', () => {
   });
   beforeEach(async () => {
     await admin.query('TRUNCATE oauth_tokens, oauth_grants, oauth_clients, oauth_pending_sign_ins RESTART IDENTITY');
+    const client = registration('c1');
+    await admin.query('INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)', [client.client_id, client]);
   });
   afterAll(async () => {
     vi.restoreAllMocks();

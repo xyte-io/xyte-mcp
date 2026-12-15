@@ -220,6 +220,14 @@ export const MIGRATIONS: ReadonlyArray<Migration> = [
     sql: `
   ALTER TABLE oauth_grants ADD COLUMN IF NOT EXISTS hub_refresh_blocked_until timestamptz;
 `
+  },
+  {
+    version: 8,
+    name: 'managed_oauth_clients',
+    breaksRollback: false,
+    sql: `
+  ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS managed boolean NOT NULL DEFAULT false;
+`
   }
 ];
 
@@ -664,18 +672,24 @@ export class PgOAuthStore implements OAuthStore {
   }
 
   async saveClient(client: StoredOAuthClient): Promise<void> {
-    await this.pool.query(
+    const result = await this.pool.query(
       `INSERT INTO oauth_clients (client_id, data) VALUES ($1, $2)
-       ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data`,
+       ON CONFLICT (client_id) DO UPDATE SET data = EXCLUDED.data WHERE NOT oauth_clients.managed`,
       [client.client_id, JSON.stringify(client)]
     );
+    if (result.rowCount === 0) throw new Error('Cannot overwrite a managed OAuth client');
   }
 
   async createGrant(clientId: string, hub: HubSignIn): Promise<string> {
+    // Hold the registration until the INSERT commits. Operator removal first deletes the
+    // client, then revokes grants, so it sees every grant created before the client was
+    // deleted. A callback arriving after deletion can only create an orphan: /token cannot
+    // authenticate its client and the sweep deletes the grant after its code expires.
     const result = await this.pool.query<{ id: string }>(
       `INSERT INTO oauth_grants (client_id, hub_access_token, hub_tenant, hub_refresh_token,
                                  hub_refresh_token_hash, hub_expires_at, hub_sub, hub_email)
-       VALUES ($1, $2, $3, $4, $5, to_timestamp($6), $7, $8) RETURNING id`,
+       VALUES (COALESCE((SELECT client_id FROM oauth_clients WHERE client_id = $1 FOR KEY SHARE), $1),
+               $2, $3, $4, $5, to_timestamp($6), $7, $8) RETURNING id`,
       [
         clientId,
         this.cipher.encrypt(hub.accessToken, 'hub_access_token'),
@@ -1156,7 +1170,8 @@ export class PgOAuthStore implements OAuthStore {
       [
         'clients',
         `DELETE FROM oauth_clients c
-          WHERE c.created_at < to_timestamp($1)
+          WHERE NOT c.managed
+            AND c.created_at < to_timestamp($1)
             AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id)`,
         [now - UNUSED_CLIENT_RETENTION_SECONDS]
       ],

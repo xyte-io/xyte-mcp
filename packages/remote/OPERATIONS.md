@@ -298,7 +298,7 @@ expired tokens, revoked connections with no token left 7 days after the revoke, 
 left without a client (a sign-in still in progress when its client was deleted), connections
 with no token left 97 days after the sign-in (a sign-in never completed, or a user idle past
 the refresh lifetime: [the 90-day end](#the-90-day-end) has passed, plus a week),
-registered clients with no connection 30 days after registration, and ended `/mcp`
+dynamically registered clients with no connection 30 days after registration, and ended `/mcp`
 rate-limit windows. When it deletes any counted row it writes one line (a run that deletes
 only ended rate-limit windows writes none): `[xyte-mcp] OAuth store cleanup: deleted <n> expired token(s), <n> ended
 grant(s), <n> unused client(s), <n> expired pending sign-in(s)`. Every dyno runs the
@@ -313,7 +313,7 @@ is usually a connect timeout (10 s). A query timeout stops only the wait: the de
 finish in Postgres, so the next run's counts are lower. A run that fails outside the steps writes
 `[xyte-mcp] error: OAuth store cleanup failed, retried within an hour: <reason>`.
 
-A returning user can hit this: when all connections of a client were revoked (a disconnect,
+A returning user can hit this for a dynamically registered client. When all connections were revoked (a disconnect,
 or [the 90-day end](#the-90-day-end)) or abandoned (no token left and signed in more than 97
 days ago) and deleted, and the client is more than 30 days old, the client is deleted too. The user's next sign-in from that
 client gets a `400` `invalid_client` ("Invalid client_id") answer from `/authorize`, and
@@ -327,6 +327,45 @@ so a database copy holds no usable secret, except on rows an older build wrote (
 an older pre-release build still carries that build's 30-day secret expiry: from then on
 `/token` and `/revoke` answer `400` `invalid_client` ("Client secret has expired") while
 `/authorize` still accepts it. The fix is the same: remove the connector and add it again.
+
+### Managed OAuth clients
+
+Use a managed registration for a connector configured with a fixed client ID and secret.
+Its registration survives cleanup even before the first sign-in and after the last connection
+ends. Users still sign in through the same consent and PKCE flow. Configure the connector
+to send its client ID and secret in the token request body (`client_secret_post`).
+
+Provision only after every server instance is on the release with schema version 8. Older
+builds can run against this schema, but their startup and hourly cleanup can delete managed
+registrations more than 30 days old when there are no grants. Roll forward to a build that
+supports managed registrations before recovering a client deleted during a rollback.
+
+Run the commands from the built release in a trusted operator shell. Load the target hosted
+MCP deployment's `DATABASE_URL` and its Postgres TLS settings through your approved secrets
+workflow. Verify the target deployment and use the exact HTTPS redirect URI supplied by the
+connector administrator. Provision accepts multiple redirect URIs when the connector needs them.
+
+```bash
+credential_file=$(mktemp)
+node packages/remote/dist/manage-oauth-client.js provision 'Connector name' 'https://connector.example/oauth/callback' > "$credential_file"
+```
+
+On success, transfer the JSON client ID and secret to the connector's approved secret store,
+then delete the temporary file. The command emits the new secret once on stdout. Keep that
+output out of deployment logs, session recordings and tickets. Record the client ID and the
+connector that owns it in the operational record.
+
+- **Rotate a secret** using `node packages/remote/dist/manage-oauth-client.js rotate <client-id>`
+  with stdout redirected to a new private temporary file as above. The old secret stops
+  working immediately. Update the connector promptly. The ID, redirect URIs and existing
+  grants stay in place. A lost secret can be replaced this way.
+- **Recover a deleted registration** by provisioning a new one, updating the connector with
+  its new client ID and secret, and signing in again. Use the same process to change a
+  registration's redirect URIs. Remove the previous registration after verifying the replacement.
+- **Remove a registration** using `node packages/remote/dist/manage-oauth-client.js remove <client-id>`.
+  This ends the client's sign-ins and revokes its hosted MCP grants without disconnecting
+  any organization in hub. Calls already in flight can finish. Users must sign in with a
+  new registration to reconnect.
 
 ### The 90-day end
 

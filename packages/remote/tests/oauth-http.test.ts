@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { hubAcceptsPkce } from './support/pkce.js';
 import { existsSync, readFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ import {
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -34,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  */
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
+const MANAGE_CLIENT_ENTRY = path.join(path.dirname(DIST_ENTRY), 'manage-oauth-client.js');
 /** Read from the public package's manifest, not its VERSION export, so a broken version lookup cannot pass. */
 const EXPECTED_VERSION = (
   JSON.parse(
@@ -304,12 +306,12 @@ function cookieOf(response: Response): string {
   return response.headers.getSetCookie()[0]!.split(';')[0]!;
 }
 
-function authorizeUrl(): URL {
+function authorizeUrl(id = clientId, redirectUri = REDIRECT): URL {
   const url = new URL(`${base}/authorize`);
   url.search = form({
     response_type: 'code',
-    client_id: clientId,
-    redirect_uri: REDIRECT,
+    client_id: id,
+    redirect_uri: redirectUri,
     code_challenge: challenge,
     code_challenge_method: 'S256',
     state: 'st4te'
@@ -318,8 +320,8 @@ function authorizeUrl(): URL {
 }
 
 /** GET /authorize, then Approve; returns hub's state and the browser cookie. */
-async function approve(): Promise<{ hubUrl: URL; cookie: string }> {
-  const page = await fetch(authorizeUrl());
+async function approve(url = authorizeUrl()): Promise<{ hubUrl: URL; cookie: string }> {
+  const page = await fetch(url);
   const html = await page.text();
   const field = (name: string) => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)![1]!;
   const response = await fetch(`${base}/oauth/consent`, {
@@ -334,9 +336,12 @@ async function approve(): Promise<{ hubUrl: URL; cookie: string }> {
   return { hubUrl, cookie: cookieOf(response) };
 }
 
-/** A fresh sign-in for the registered client, through to our access token. */
-async function connectAgain(): Promise<string> {
-  const { hubUrl, cookie } = await approve();
+/** A fresh sign-in for a registered client, through to our token pair. */
+async function signIn(
+  client: { client_id: string; client_secret?: string },
+  redirectUri = REDIRECT
+): Promise<{ access_token: string; refresh_token: string }> {
+  const { hubUrl, cookie } = await approve(authorizeUrl(client.client_id, redirectUri));
   const callback = await fetch(
     `${base}/oauth/callback?state=${hubUrl.searchParams.get('state')}&code=hub-code`,
     { redirect: 'manual', headers: { Cookie: cookie } }
@@ -349,11 +354,16 @@ async function connectAgain(): Promise<string> {
       grant_type: 'authorization_code',
       code: freshCode,
       code_verifier: verifier,
-      client_id: clientId,
-      redirect_uri: REDIRECT
+      ...client,
+      redirect_uri: redirectUri
     })
   });
-  return ((await exchange.json()) as { access_token: string }).access_token;
+  expect(exchange.status).toBe(200);
+  return (await exchange.json()) as { access_token: string; refresh_token: string };
+}
+
+async function connectAgain(): Promise<string> {
+  return (await signIn({ client_id: clientId })).access_token;
 }
 
 // State threaded through the sequential dance.
@@ -1359,6 +1369,136 @@ describe('oauth over http, in order', () => {
       await admin!.query(`DROP FUNCTION ${PG_SCHEMA}.fail_cleanup() CASCADE`);
     }
   });
+
+  it.skipIf(!PG_URL)('keeps and manages a confidential registration across cleanup and restarts', async () => {
+    const manage = (...args: string[]) => promisify(execFile)(process.execPath, [MANAGE_CLIENT_ENTRY, ...args], {
+      env: serverEnv
+    });
+    const credentialsFrom = async (command: Promise<{ stdout: string; stderr: string }>) => {
+      const output = await command;
+      const credentials = JSON.parse(output.stdout) as { client_id: string; client_secret: string };
+      expect(credentials.client_id).toBeTruthy();
+      expect(credentials.client_secret).toBeTruthy();
+      expect(output.stderr).not.toContain(credentials.client_secret);
+      expect(output.stderr).not.toContain(sha256(credentials.client_secret));
+      return credentials;
+    };
+    const restart = async () => {
+      const exited = new Promise((resolve) => child!.once('exit', resolve));
+      child!.kill('SIGTERM');
+      await exited;
+      await startServer();
+    };
+    const redirectUri = 'https://connector.example/callback';
+    await expect(manage('provision', 'Managed connector', 'javascript:alert(1)')).rejects.toMatchObject({
+      code: 1, stdout: '', stderr: expect.stringContaining('redirect URI')
+    });
+    const managed = await credentialsFrom(manage('provision', 'Managed connector', redirectUri));
+    const { client_id: managedId, client_secret: originalSecret } = managed;
+    const dynamicRegistration = await fetch(`${base}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: 'client_secret_post',
+        client_id: managedId,
+        managed: true
+      })
+    });
+    expect(dynamicRegistration.status).toBe(201);
+    const dynamic = (await dynamicRegistration.json()) as { client_id: string; client_secret: string };
+    expect(dynamic.client_id).not.toBe(managedId);
+    expect(dynamic.client_secret).toBeTruthy();
+    expect(dynamic).not.toHaveProperty('managed');
+    await expect(manage('rotate', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+    await expect(manage('remove', dynamic.client_id)).rejects.toMatchObject({ code: 1, stdout: '' });
+
+    const clientRow = (id: string) => admin!.query<{ data: Record<string, unknown> }>(
+      `SELECT data FROM ${PG_SCHEMA}.oauth_clients WHERE client_id = $1`,
+      [id]
+    );
+    const grants = () => admin!.query(
+      `SELECT revoked_at, hub_access_token, hub_refresh_token, hub_refresh_token_hash
+         FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1`,
+      [managedId]
+    );
+    const stored = (await clientRow(managedId)).rows[0]!.data;
+    expect(stored).toMatchObject({ client_secret_hash: sha256(originalSecret), client_secret_expires_at: 0 });
+    expect(stored).not.toHaveProperty('client_secret');
+    expect((await grants()).rowCount).toBe(0);
+    await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_clients SET created_at = now() - interval '31 days'
+        WHERE client_id = ANY($1::text[])`,
+      [[managedId, dynamic.client_id]]
+    );
+    await restart();
+    await vi.waitFor(async () => expect((await clientRow(dynamic.client_id)).rowCount).toBe(0));
+    expect(await oauthAnswer(fetch(authorizeUrl(dynamic.client_id, redirectUri)))).toEqual({
+      status: 400, error: 'invalid_client'
+    });
+    expect(await oauthAnswer(fetch(authorizeUrl(managedId, REDIRECT)))).toEqual({
+      status: 400, error: 'invalid_request'
+    });
+
+    const first = await signIn(managed, redirectUri);
+    const callMcp = (token: string) => mcp(token, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect((await callMcp(first.access_token)).status).toBe(200);
+    expect((await postForm('/revoke', { ...managed, token: first.refresh_token })).status).toBe(200);
+    await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_grants SET revoked_at = now() - interval '8 days' WHERE client_id = $1`,
+      [managedId]
+    );
+    await admin!.query(
+      `UPDATE ${PG_SCHEMA}.oauth_tokens SET expires_at = now() - interval '1 hour'
+        WHERE grant_id IN (SELECT id FROM ${PG_SCHEMA}.oauth_grants WHERE client_id = $1)`,
+      [managedId]
+    );
+    await restart();
+    await vi.waitFor(async () => expect((await grants()).rowCount).toBe(0));
+    const reconnected = await signIn(managed, redirectUri);
+    expect((await callMcp(reconnected.access_token)).status).toBe(200);
+
+    const rotated = await credentialsFrom(manage('rotate', managedId));
+    expect(rotated.client_id).toBe(managedId);
+    expect(rotated.client_secret).not.toBe(originalSecret);
+    expect((await clientRow(managedId)).rows[0]!.data).toEqual({
+      ...stored, client_secret_hash: sha256(rotated.client_secret)
+    });
+    const refresh = (secret: string) => postForm('/token', {
+      grant_type: 'refresh_token',
+      refresh_token: reconnected.refresh_token,
+      client_id: managedId,
+      client_secret: secret
+    });
+    expect(await oauthAnswer(refresh(originalSecret))).toEqual({ status: 400, error: 'invalid_client' });
+    expect((await refresh(rotated.client_secret)).status).toBe(200);
+    expect((await callMcp(reconnected.access_token)).status).toBe(200);
+
+    const pending = await fetch(authorizeUrl(managedId, redirectUri));
+    expect(pending.status).toBe(200);
+    expect((await manage('remove', managedId)).stdout).not.toContain(rotated.client_secret);
+    expect((await clientRow(managedId)).rowCount).toBe(0);
+    expect((await grants()).rows).toEqual([{
+      revoked_at: expect.any(Date),
+      hub_access_token: null,
+      hub_refresh_token: null,
+      hub_refresh_token_hash: null
+    }]);
+    expect((await admin!.query(
+      `SELECT 1 FROM ${PG_SCHEMA}.oauth_pending_sign_ins WHERE client_id = $1`,
+      [managedId]
+    )).rowCount).toBe(0);
+    expect((await callMcp(reconnected.access_token)).status).toBe(401);
+    expect(await oauthAnswer(fetch(authorizeUrl(managedId, redirectUri)))).toEqual({
+      status: 400, error: 'invalid_client'
+    });
+    expect(await oauthAnswer(refresh(rotated.client_secret))).toEqual({ status: 400, error: 'invalid_client' });
+    const logs = stderr.join('') + stdout.join('');
+    for (const secret of [originalSecret, rotated.client_secret]) {
+      expect(logs).not.toContain(secret);
+      expect(logs).not.toContain(sha256(secret));
+    }
+  }, 15_000);
 
   // The platform router drops a request after 30 s. Two connections with their own hub tokens,
   // so both cases share one ~25 s wait: a hub that answers after 40 s, and a 401 at 13 s whose

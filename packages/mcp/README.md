@@ -324,7 +324,7 @@ It is **stateless**: no session ids, no session table, every POST a complete
 request/response. So there is nothing to keep warm, any instance can answer any request,
 and a restart costs a client nothing.
 
-Stopping it, cutting off one organization or connection, its log events and alerts:
+Stopping it, cutting off one organization or connection, managing OAuth clients, its log events and alerts:
 [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md).
 
 | Route | Auth | Purpose |
@@ -639,16 +639,16 @@ revocation — nothing hand-rolled. Our part (`packages/remote/src/oauth/`) is t
   any other. It is required unless the issuer is on `localhost` or `127.0.0.1`; there, without
   it, an in-memory store logs a loud warning and every restart logs users out. A registered
   client's secret is stored as its SHA-256 hash, like our tokens (except rows an older build
-  wrote; see "Schema version 6" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)):
-  the registration answer is
-  the only place it appears, and `/token` and `/revoke` compare hashes. At boot and
+  wrote; see "Schema version 6" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md)).
+  The secret appears once when issued, and `/token` and `/revoke` compare hashes. At boot and
   then hourly the server deletes sign-ins in progress past their 10 minutes, expired tokens,
   revoked grants with no token left after 7 days (the row shows who was signed out and
   when), sign-ins with no token left, 97 days after the sign-in (hub's 90-day chain has
-  ended, plus a week), sign-ins whose client is gone, and registered clients with no grant
-  after 30 days (registration is open, so junk registrations go; a client in use keeps its
-  grant; client secrets themselves never expire, `client_secret_expires_at` 0), and ended `/mcp` rate-limit windows. A returning user whose client was deleted must re-add the connector; see "Cleanup
-  of old rows" in [packages/remote/OPERATIONS.md](packages/remote/OPERATIONS.md). The hub
+  ended, plus a week), sign-ins whose client is gone, dynamically registered clients with no
+  grant after 30 days, and ended `/mcp` rate-limit windows. A returning user whose dynamic
+  client was deleted must re-add the connector. Operators can provision a
+  [managed registration](packages/remote/OPERATIONS.md#managed-oauth-clients) for clients
+  configured with a fixed client ID and secret. Cleanup keeps managed registrations. The hub
   tokens in each grant are encrypted with AES-256-GCM under
   `XYTE_MCP_TOKEN_KEY` (required with `DATABASE_URL`), stored as `v1.<key id>.<data>`; the
   key id (the first 8 hex characters of the key's SHA-256) is logged at boot, the key never.

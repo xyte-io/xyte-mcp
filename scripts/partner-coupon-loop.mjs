@@ -253,8 +253,12 @@ async function gates() {
     const probe = await gated.call('partner.coupons.createCoupon', { body: { name: 'gated', discount_type: 'percent', percent_off: 5, code: `GATED-${runId}` } });
     // The key turned out to have the Store plan feature: remove the probe so it does not stay on the hub.
     if (probe.ok) await gated.call('partner.coupons.deleteCoupon', { path: { id: probe.data.id }, confirm: 'partner.coupons.deleteCoupon' });
-    const couponStatuses = [(await gated.call('partner.coupons.getCoupons')).status, probe.status];
-    check('gates: coupon calls return 403 without the Store plan feature', couponStatuses.every((status) => status === 403), couponStatuses.join('/'));
+    // A read-only key also gets 403 on create; the plan gate is the 403 whose body names the pricing plan.
+    // A key without API access gets the same plan 403, but then the tag check below fails.
+    const couponResponses = [await gated.call('partner.coupons.getCoupons'), probe];
+    check('gates: coupon calls return 403 without the Store plan feature',
+      couponResponses.every((response) => response.status === 403 && response.text.includes('not supported under your pricing plan')),
+      couponResponses.map((response) => response.status).join('/'));
     const organization = rows(await gated.call('partner.organizations.getOrganizations'))[0];
     const tag = organization && await gated.call('partner.organizationTags.addOrganizationTag', {
       path: { organization_id: organization.id }, body: { name: `Loop ${runId} gated` }

@@ -225,7 +225,7 @@ explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan. |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. |
 | `XYTE_LOOP_CUSTOMERS` | yes | Five of that partner's customers, comma separated, visible in its store. |
 | `XYTE_LOOP_HIDDEN_CUSTOMER` | no | A customer that cannot see the store; checks `store_visible: false`. |
 | `XYTE_LOOP_LISTING` | no | Store listing name for the fixed-amount coupon (default: the first). A name that matches no listing stops the run. |
@@ -262,7 +262,7 @@ which cannot be undone. It refuses to start without an explicit `XYTE_HUB_URL` a
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
 | `XYTE_LOOP_COUPON_ID` | no | Coupon to follow to its order (default: the first coupon used in an order). |
 | `XYTE_LOOP_APPROVE_ORDER_ID` | no | An order waiting for approval; checks approving it, then approving it again. |
 

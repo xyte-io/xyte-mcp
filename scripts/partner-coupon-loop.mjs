@@ -247,14 +247,14 @@ async function isolation(call, customer) {
 
 async function gates() {
   const gatedKey = env.XYTE_LOOP_NO_COUPONS_PARTNER_KEY;
-  if (!gatedKey) return skip('gates', 'set XYTE_LOOP_NO_COUPONS_PARTNER_KEY (store coupons off)');
+  if (!gatedKey) return skip('gates', 'set XYTE_LOOP_NO_COUPONS_PARTNER_KEY (a partner without the Store plan feature)');
   const gated = await startMcpServerClient(gatedKey);
   try {
     const probe = await gated.call('partner.coupons.createCoupon', { body: { name: 'gated', discount_type: 'percent', percent_off: 5, code: `GATED-${runId}` } });
-    // The key turned out to have store coupons on: remove the probe so it does not stay on the hub.
+    // The key turned out to have the Store plan feature: remove the probe so it does not stay on the hub.
     if (probe.ok) await gated.call('partner.coupons.deleteCoupon', { path: { id: probe.data.id }, confirm: 'partner.coupons.deleteCoupon' });
     const couponStatuses = [(await gated.call('partner.coupons.getCoupons')).status, probe.status];
-    check('gates: coupon calls return 403 without store coupons', couponStatuses.every((status) => status === 403), couponStatuses.join('/'));
+    check('gates: coupon calls return 403 without the Store plan feature', couponStatuses.every((status) => status === 403), couponStatuses.join('/'));
     const organization = rows(await gated.call('partner.organizations.getOrganizations'))[0];
     const tag = organization && await gated.call('partner.organizationTags.addOrganizationTag', {
       path: { organization_id: organization.id }, body: { name: `Loop ${runId} gated` }

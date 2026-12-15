@@ -8,7 +8,10 @@
   - Organization Get Model / Get Models: response docs, including `release_stage` (`alpha`, `beta` or `public`); Get Device / Get Devices: `model.release_stage` (PR #73, DEV-8204).
   - Partner Get Orders / Get Products / Get Product: `store_department`; Get Store Settings notes which settings a store department can override (PR #70, DEV-7450).
   - Scheduled-maintenance window times say (UTC) on Get Device / Get Devices, Get Space / Get Spaces and Get Space Maintenance Schedules (PR #78, DEV-8381).
+  - Organization API: new Get Device Details History; assets create/get/list/update document `custom_fields`; incidents list and delete docs synced; query params from hub #9983 (PR #77, DEV-8191).
+  - Get Incidents: `total_count` is capped at 10000 and the new boolean `total_count_capped` says when it was (PR #75, DEV-8338).
 - Lockfile: cross-spawn 7.0.6 to 7.1.2 and hono 4.13.12 to 4.13.23, clearing the npm audit advisories (PR #86, DEV-8400).
+- Dev-only lockfile: `npm audit fix` clears the remaining dev-tree advisories (brace-expansion, typescript-eslint); no runtime change (PR #87).
 
 ## 0.5.3
 

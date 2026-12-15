@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes, randomUUID } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { OAuthClientMetadataSchema, type OAuthClientMetadata } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { ENV } from '@xyteai/mcp/config.js';
 import { log, logError } from '@xyteai/mcp/log.js';
@@ -14,6 +15,16 @@ type Command =
   | { action: 'provision'; metadata: OAuthClientMetadata }
   | { action: 'rotate' | 'remove'; clientId: string };
 
+// The SDK allows a different port on loopback callbacks for native apps.
+// Managed connectors use a fixed hosted callback.
+function isHostedRedirect(uri: string): boolean {
+  const url = new URL(uri);
+  const host = url.hostname.replace(/\.$/, '');
+  return url.protocol === 'https:' && !url.username && !url.password && !uri.includes('#') &&
+    host !== 'localhost' && !host.endsWith('.localhost') && host !== '[::1]' &&
+    !(isIPv4(host) && host.startsWith('127.'));
+}
+
 function parseCommand(args: string[]): Command {
   const [action, value, ...redirectUris] = args;
   if (action === 'provision' && value?.trim() && redirectUris.length > 0) {
@@ -24,11 +35,8 @@ function parseCommand(args: string[]): Command {
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code']
     });
-    if (!result.success || redirectUris.some((uri) => {
-      const url = new URL(uri);
-      return url.protocol !== 'https:' || url.username || url.password || uri.includes('#');
-    })) {
-      throw new CommandError('Each redirect URI must be HTTPS without credentials or a fragment.');
+    if (!result.success || !result.data.redirect_uris.every(isHostedRedirect)) {
+      throw new CommandError('Use an HTTPS redirect URI without loopback hosts, credentials or fragments.');
     }
     return { action, metadata: result.data };
   }
@@ -38,7 +46,7 @@ function parseCommand(args: string[]): Command {
   throw new CommandError('Usage: manage-oauth-client.js provision <name> <https-redirect-uri> [...] | rotate <client-id> | remove <client-id>');
 }
 
-async function removeClient(pool: pg.Pool, clientId: string): Promise<void> {
+async function removeClient(pool: pg.Pool, clientId: string): Promise<string[]> {
   const client = await pool.connect();
   try {
     // The grant UPDATE starts after the client DELETE has waited for any callback
@@ -49,16 +57,21 @@ async function removeClient(pool: pg.Pool, clientId: string): Promise<void> {
       [clientId]
     );
     if (removed.rowCount !== 1) throw new CommandError('Managed OAuth client was not found.');
-    await client.query(
+    const revoked = await client.query<{ id: string }>(
       `UPDATE oauth_grants
           SET revoked_at = now(), hub_access_token = NULL, hub_refresh_token = NULL, hub_refresh_token_hash = NULL
-        WHERE client_id = $1 AND revoked_at IS NULL`,
+        WHERE client_id = $1 AND revoked_at IS NULL
+        RETURNING id`,
       [clientId]
     );
     await client.query('DELETE FROM oauth_pending_sign_ins WHERE client_id = $1', [clientId]);
     await client.query('COMMIT');
+    return revoked.rows.map((row) => row.id);
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
+    if (['55P03', '57014'].includes(errorCodeOf(error))) {
+      throw new CommandError('Removal timed out. Nothing was removed. Retry after the active sign-in or refresh finishes.');
+    }
     throw error;
   } finally {
     client.release();
@@ -66,6 +79,9 @@ async function removeClient(pool: pg.Pool, clientId: string): Promise<void> {
 }
 
 async function run(command: Command): Promise<void> {
+  if (command.action !== 'remove' && process.stdout.isTTY) {
+    throw new CommandError('Redirect stdout to a private file before issuing a client secret.');
+  }
   const databaseUrl = process.env[ENV.databaseUrl]?.trim();
   if (!databaseUrl) throw new CommandError('Set DATABASE_URL to the hosted OAuth app database.');
   const pool = new pg.Pool({
@@ -80,8 +96,9 @@ async function run(command: Command): Promise<void> {
   pool.on('error', (error) => logError(`OAuth client management database error (${errorCodeOf(error)})`));
   try {
     if (command.action === 'remove') {
-      await removeClient(pool, command.clientId);
-      log(`Removed managed OAuth client ${command.clientId}`);
+      const ids = await removeClient(pool, command.clientId);
+      log(`Removed managed OAuth client ${command.clientId}. Revoked ${ids.length} connection(s).` +
+        (ids.length ? ` Connection IDs: ${ids.join(', ')}` : ''));
       return;
     }
     const clientId = command.action === 'provision' ? randomUUID() : command.clientId;
@@ -118,6 +135,10 @@ async function run(command: Command): Promise<void> {
 try {
   await run(parseCommand(process.argv.slice(2)));
 } catch (error) {
-  logError(error instanceof CommandError ? error.message : `OAuth client management failed (${errorCodeOf(error)})`);
+  const code = errorCodeOf(error);
+  if (error instanceof CommandError) logError(error.message);
+  else if (code === '42703' || code === '42P01') {
+    logError('Check the target database and deploy the hosted server with schema version 8 or later first.');
+  } else logError(`OAuth client management failed (${code})`);
   process.exitCode = 1;
 }

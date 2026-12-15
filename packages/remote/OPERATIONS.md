@@ -113,7 +113,7 @@ argument. A field without a value is left out.
 | `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `already_complete` (a repeat from a browser whose sign-in already finished, below; with `step`: `callback` or `consent`, the request that repeated), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
 | `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx` (not `429`, not `401` `invalid_client`), or a `3xx`: token requests never follow a redirect; the connection is kept), `client_rejected` (hub `401` `invalid_client`: the hub refuses this server's own OAuth client; the connection is kept and its refreshes pause for 5 minutes, see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client)), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `process_crash` | The server process ends on an error; the platform restarts it | `reason`: `unhandled_rejection` or `uncaught_exception` (an error nothing handled), `listener_error` (the HTTP listener failed after boot, e.g. `EMFILE`), `startup` (boot failed for a reason other than configuration, e.g. `EADDRINUSE`; a configuration error keeps its plain `[xyte-mcp] error:` line and hints); `error_code` (the error's own code, e.g. `ECONNRESET`, else its class name, e.g. `TypeError`; `unknown error` for a thrown value that is not an Error, with no `stack`); `value_type` (for such a value: its type, e.g. `string`, or its class name); `kind` (for one of the server's own errors: its kind, e.g. `network`); `cause_code` (the code of the error's `cause`, when it has one); `stack` (up to 5 `at …` frames, the server's own before `node_modules` and Node's internals, joined with ` \| `). Never the error's message or the value |
-| `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
+| `revoke` | A connection ends | `connection`, `organization`, `user`; `reason`: `client` (the user disconnected), `invalid_grant` (the hub chain is dead), `refresh_unknown` (the refresh outcome was unknown), `hub_save_failed` (the hub refresh worked but the new tokens could not be saved, after retries: the connection is revoked rather than left holding the old, now used token), `unreadable_token` (its stored hub tokens could not be decrypted on read: an unknown key, a tampered or plain-text value). Not written for the operator's SQL cut-off or the managed client removal command, nor by a hub refresh that finds the connection already ended, nor per connection by the boot sweep of plain-text or malformed tokens (one `[xyte-mcp]` line with their count) or by schema version 2's one-time sign-out of every connection |
 
 A repeat of a callback that succeeded, or a re-posted Approve or Deny, from the same browser
 within 10 minutes (a reload, the back button), is not a failure: it gets a "This sign-in is
@@ -133,6 +133,8 @@ once point at a script, not at users reloading.
   changed mid-sign-in without the old key as `XYTE_MCP_TOKEN_KEY_PREVIOUS`; the user starts
   the sign-in again). The user sees "Authorization expired". A repeat from the browser that
   finished the sign-in is not `expired` but `already_complete` (above).
+- `client_unregistered`: the registration disappeared while the hub sign-in was in progress.
+  The callback ends on the expired page without saving a new connection or issuing a code.
 - `csrf`, `cookie`: the consent form or the hub callback did not come from the browser that
   opened the consent page. One-off: a user switched browsers. Many: someone is forging them.
 - `not_approved`: the hub callback came for a sign-in nobody approved on our consent page.
@@ -295,7 +297,7 @@ SELECT count(*) FROM oauth_grants WHERE hub_refresh_blocked_until > now() AND re
 
 At boot and then every hour the server deletes sign-ins in progress past their 10 minutes,
 expired tokens, revoked connections with no token left 7 days after the revoke, connections
-left without a client (a sign-in still in progress when its client was deleted), connections
+left without a client (for example, by an earlier build), connections
 with no token left 97 days after the sign-in (a sign-in never completed, or a user idle past
 the refresh lifetime: [the 90-day end](#the-90-day-end) has passed, plus a week),
 dynamically registered clients with no connection 30 days after registration, and ended `/mcp`
@@ -335,15 +337,17 @@ Its registration survives cleanup even before the first sign-in and after the la
 ends. Users still sign in through the same consent and PKCE flow. Configure the connector
 to send its client ID and secret in the token request body (`client_secret_post`).
 
-Provision only after every server instance is on the release with schema version 8. Older
-builds can run against this schema, but their startup and hourly cleanup can delete managed
-registrations more than 30 days old when there are no grants. Roll forward to a build that
-supports managed registrations before recovering a client deleted during a rollback.
+Use a release with schema version 8 or later. On Heroku, check `heroku ps --json -a <app>`
+and confirm every web dyno's `release.version` matches that release before provisioning.
+A brief overlap is safe for new clients. During a rollback, an older build's startup
+and hourly cleanup can delete registrations over 30 days old with no grants.
+Roll forward to a build that supports managed registrations before recovering a deleted client.
 
 Run the commands from the built release in a trusted operator shell. Load the target hosted
 MCP deployment's `DATABASE_URL` and its Postgres TLS settings through your approved secrets
 workflow. Verify the target deployment and use the exact HTTPS redirect URI supplied by the
-connector administrator. Provision accepts multiple redirect URIs when the connector needs them.
+connector administrator. You can supply multiple HTTPS URLs. Loopback hosts, embedded
+credentials and fragments are refused.
 
 ```bash
 credential_file=$(mktemp)
@@ -351,8 +355,9 @@ node packages/remote/dist/manage-oauth-client.js provision 'Connector name' 'htt
 ```
 
 On success, transfer the JSON client ID and secret to the connector's approved secret store,
-then delete the temporary file. The command emits the new secret once on stdout. Keep that
-output out of deployment logs, session recordings and tickets. Record the client ID and the
+then delete the temporary file. Provisioning and rotation emit the new secret once on stdout
+and refuse to run with stdout connected to a terminal. Keep that output out of deployment
+logs, session recordings and tickets. Record the client ID and the
 connector that owns it in the operational record.
 
 - **Rotate a secret** using `node packages/remote/dist/manage-oauth-client.js rotate <client-id>`
@@ -365,7 +370,10 @@ connector that owns it in the operational record.
 - **Remove a registration** using `node packages/remote/dist/manage-oauth-client.js remove <client-id>`.
   This ends the client's sign-ins and revokes its hosted MCP grants without disconnecting
   any organization in hub. Calls already in flight can finish. Users must sign in with a
-  new registration to reconnect.
+  new registration to reconnect. The command prints the connection count and IDs to stderr.
+  Record them with the client ID in the operator ticket. The server writes no `revoke` event
+  for this command. If a sign-in or refresh holds a lock and removal times out, the transaction
+  rolls back. Retry after the active request finishes.
 
 ### The 90-day end
 

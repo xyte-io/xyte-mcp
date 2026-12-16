@@ -147,15 +147,29 @@ describe('discovery helpers', () => {
     ['partner.devices.getStateHistoryMultiDevices', ['page', 'from', 'to', 'status']],
     ['organization.commands.getCommands', ['page', 'per_page', 'status']],
     ['organization.tickets.getTickets', ['page', 'per_page']],
-    ['organization.incidents.deleteIncident', ['closed_reason']]
+    ['organization.incidents.deleteIncident', ['closed_reason']],
+    ['organization.auditLogs.getAuditLogs', ['from', 'to', 'cursor', 'per_page']]
   ])('%s accepts its pagination and filter params', (key, params) => {
     expect(getEndpoint(key)?.queryParams).toEqual(expect.arrayContaining(params));
   });
 
+  // Cursor-paged endpoints (next_cursor) page with `cursor` instead; every other paged endpoint needs `page`.
+  const isCursorPaged = (endpoint: { description?: string; queryParams: string[] }) =>
+    /next_cursor/.test(endpoint.description ?? '') || endpoint.queryParams.includes('cursor');
+
   it('declares page on every endpoint whose docs show page_info or next_page', () => {
     const missing = allEndpoints()
-      .filter((endpoint) => /page_info|\bnext_page\b/.test(endpoint.description ?? ''))
+      .filter((endpoint) => /page_info|next_page/.test(endpoint.description ?? ''))
+      .filter((endpoint) => !isCursorPaged(endpoint))
       .filter((endpoint) => !endpoint.queryParams.includes('page'))
+      .map((endpoint) => endpoint.key);
+    expect(missing).toEqual([]);
+  });
+
+  it('declares cursor on every endpoint whose docs show next_cursor', () => {
+    const missing = allEndpoints()
+      .filter((endpoint) => /next_cursor/.test(endpoint.description ?? ''))
+      .filter((endpoint) => !endpoint.queryParams.includes('cursor'))
       .map((endpoint) => endpoint.key);
     expect(missing).toEqual([]);
   });

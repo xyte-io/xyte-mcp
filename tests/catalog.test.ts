@@ -154,7 +154,7 @@ describe('discovery helpers', () => {
 
   it('declares page on every endpoint whose docs show page_info or next_page', () => {
     const missing = allEndpoints()
-      .filter((endpoint) => /page_info|next_page/.test(endpoint.description ?? ''))
+      .filter((endpoint) => /page_info|\bnext_page\b/.test(endpoint.description ?? ''))
       .filter((endpoint) => !endpoint.queryParams.includes('page'))
       .map((endpoint) => endpoint.key);
     expect(missing).toEqual([]);

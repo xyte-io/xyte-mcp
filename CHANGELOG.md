@@ -3,6 +3,7 @@
 ## 0.5.4
 
 - Every API request sends `X-Xyte-Client: xyte-mcp/<version>`, so Xyte can count MCP calls per organization or partner in the API call log (Settings > API Keys > Call Log, admins only) once the matching hub release is live; until then they show as direct calls (DEV-8704).
+- Partner coupons no longer need store coupons enabled for the partner; the Store plan feature alone gates them (hub xyte-io/server#10278, DEV-8685). Catalog descriptions of the coupons, organization tags and Get Organizations endpoints updated to match; the coupon loop's `gates` check now expects the 403 from a partner without the Store plan feature (`XYTE_LOOP_NO_COUPONS_PARTNER_KEY`). An existing `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` set up for a partner with the Store plan feature but store coupons off must now point at a partner without the Store plan feature, or the check fails. The check also asserts the 403 body names the pricing plan, so a read-only key no longer passes it.
 - Catalog updates:
   - Organization API: new Get Exports (`GET /core/v1/organization/exports`) and Get Export (`GET /core/v1/organization/exports/:date`) for the nightly data exports (PR #72, DEV-8183).
   - Organization Get Model / Get Models: response docs, including `release_stage` (`alpha`, `beta` or `public`); Get Device / Get Devices: `model.release_stage` (PR #73, DEV-8204).

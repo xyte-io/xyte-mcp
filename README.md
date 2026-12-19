@@ -172,8 +172,8 @@ list organization tags), `partner.coupons.*` (create, list, update, delete coupo
 (list, get one), `partner.orders.*` (list, get one, approve), `partner.payments.*` (list,
 get one), `partner.subscriptions.*` (list, get one, its invoice items) and
 `partner.soldProducts.*` (list, get one). A coupon reaches a customer by code or by an
-organization tag. Coupons need the Store plan feature and store coupons enabled for the
-partner; the other store endpoints need only the Store plan feature.
+organization tag. Coupons and the other store endpoints need the partner's Store plan
+feature.
 
 Organization endpoints also gained `organization.edges.devices.changeModel`, maintenance schedules
 (`organization.maintenanceSchedules.*`), incident notes (`organization.notes.*IncidentNote*`), nightly data
@@ -221,7 +221,7 @@ nothing, the problem is the host registration, not the server.
 `npm run loop:partner-coupons` runs every partner coupon and organization tag flow through the
 built server and checks each result: percent, fixed-amount and code coupons, tagging customers,
 changing, deactivating and deleting coupons, removing a tag, and the lists. It also checks that
-another partner sees and changes nothing, that coupon calls return 403 without store coupons,
+another partner sees and changes nothing, that coupon calls return 403 without the Store plan feature,
 that read-only mode refuses every write, and that the write log holds no key or body.
 
 It **writes** (every name it creates carries a run id), so it refuses to start without an
@@ -230,13 +230,13 @@ explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan and store coupons on. |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. |
 | `XYTE_LOOP_CUSTOMERS` | yes | Five of that partner's customers, comma separated, visible in its store. |
 | `XYTE_LOOP_HIDDEN_CUSTOMER` | no | A customer that cannot see the store; checks `store_visible: false`. |
 | `XYTE_LOOP_LISTING` | no | Store listing name for the fixed-amount coupon (default: the first). A name that matches no listing stops the run. |
 | `XYTE_LOOP_USED_COUPON_ID` | no | A coupon used in an order; checks that deleting it is refused. |
 | `XYTE_LOOP_OTHER_PARTNER_KEY` | no | Another partner's key, for the isolation checks. |
-| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with store coupons off, for the 403 checks. |
+| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with API access but without the Store plan feature, for the 403 checks. |
 | `XYTE_LOOP_RUN_ID` | no | Suffix for created names (default: a timestamp). |
 | `XYTE_LOOP_FLOWS` | no | Run only some flows, e.g. `1,2,3,4`, to check the portals between steps. Valid: `1,2,3,4,5,6,10,7,8,11,isolation,gates,readonly`. |
 
@@ -267,7 +267,7 @@ which cannot be undone. It refuses to start without an explicit `XYTE_HUB_URL` a
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
 | `XYTE_LOOP_COUPON_ID` | no | Coupon to follow to its order (default: the first coupon used in an order). |
 | `XYTE_LOOP_APPROVE_ORDER_ID` | no | An order waiting for approval; checks approving it, then approving it again. |
 

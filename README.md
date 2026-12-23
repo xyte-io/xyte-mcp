@@ -74,7 +74,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_READ_ONLY` | Set to `1` to refuse every mutating endpoint. Writes are permitted by default. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. |
+| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. Raise it to import large Edge device files (up to 350 devices), which the hub processes within the request. |
 
 The last three are escape hatches for non-production hubs; the defaults are what you want.
 

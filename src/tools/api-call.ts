@@ -107,7 +107,7 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
-      return toErrorResult(error, endpoint.key, context.secrets);
+      return toErrorResult(error, endpoint, context.secrets);
     }
   }
 });
@@ -142,7 +142,7 @@ async function sendRequest(
 
 function toErrorResult(
   error: unknown,
-  endpointKey: string,
+  endpoint: EndpointSpec,
   secrets: readonly string[]
 ): ReturnType<typeof errorResult> {
   if (error instanceof XyteHttpError) {
@@ -158,18 +158,30 @@ function toErrorResult(
       hints.push('Check the path parameter values — the resource may not exist.');
     }
     if (error.status === 422 || error.status === 400) {
-      hints.push(`Run xyte_endpoint_describe on ${endpointKey} to check the expected body.`);
+      hints.push(`Run xyte_endpoint_describe on ${endpoint.key} to check the expected body.`);
+      if (endpoint.method === 'DELETE') {
+        hints.push(
+          'If this refusal offers a parameter that deletes more than the user agreed to, tell ' +
+            'the user what else would be deleted and get a new explicit yes before passing it.'
+        );
+      }
     }
     return errorResult(
-      `${endpointKey} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
+      `${endpoint.key} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
       hints
     );
   }
 
   if (isXyteError(error)) {
-    return errorResult(error.message, error.hints);
+    const hints = [...error.hints];
+    if (error.kind === 'timeout' && endpoint.mutating) {
+      hints.push(
+        'The change may still be running or already done. Read the current state before sending it again.'
+      );
+    }
+    return errorResult(error.message, hints);
   }
 
   const message = error instanceof Error ? error.message : String(error);
-  return errorResult(`${endpointKey} failed: ${redactValue(message, secrets) as string}`);
+  return errorResult(`${endpoint.key} failed: ${redactValue(message, secrets) as string}`);
 }

@@ -154,11 +154,15 @@ describe('discovery helpers', () => {
     expect(getEndpoint(key)?.queryParams).toEqual(expect.arrayContaining(params));
   });
 
-  // Audit logs page by `cursor`, not `page`.
-  it('declares page or cursor on every endpoint whose docs show page_info or next_page', () => {
+  it.each([
+    ['page', /page_info|next_page/],
+    ['cursor', /next_cursor/]
+  ])('declares %s on every endpoint whose docs show it', (param, marker) => {
     const missing = allEndpoints()
-      .filter((endpoint) => /page_info|next_page/.test(endpoint.description ?? ''))
-      .filter((endpoint) => !endpoint.queryParams.some((param) => ['page', 'cursor'].includes(param)))
+      .filter((endpoint) => marker.test(endpoint.description ?? ''))
+      // Cursor-paged endpoints also document `has_next_page`.
+      .filter((endpoint) => param === 'cursor' || !/next_cursor/.test(endpoint.description ?? ''))
+      .filter((endpoint) => !endpoint.queryParams.includes(param))
       .map((endpoint) => endpoint.key);
     expect(missing).toEqual([]);
   });

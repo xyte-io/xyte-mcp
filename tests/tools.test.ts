@@ -204,6 +204,45 @@ describe('xyte_api_call', () => {
   });
 });
 
+describe('xyte_api_call hints after a failed write', () => {
+  const DELETE_EDGE = 'organization.edges.deleteEdge';
+
+  beforeEach(() => {
+    vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('asks for a new yes when a refused delete offers to delete more', async () => {
+    const http = stubHttp(
+      () => new XyteHttpError(422, 'Unprocessable', { error: 'Pass delete_devices=true' }, DELETE_EDGE)
+    );
+    const result = await apiCallTool.handler(
+      { key: DELETE_EDGE, path: { edge_id: 'e1' }, confirm: DELETE_EDGE },
+      testContext({ http })
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('get a new explicit yes');
+  });
+
+  it.each([
+    [WRITE_KEY, true],
+    [READ_KEY, false]
+  ])('after a timeout of %s, says the change may have landed: %s', async (key, expected) => {
+    const http = stubHttp(() => new XyteError('timeout', 'request timed out'));
+    const result = await apiCallTool.handler(
+      key === WRITE_KEY ? { key, path: { device_id: 'd1' }, body: { name: 'reboot' } } : { key },
+      testContext({ http })
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text.includes('may still be running or already done')).toBe(expected);
+  });
+});
+
 describe('xyte_api_call write log line', () => {
   const SECRET = 'org-key-abcdef123456';
   let stderr: string[];

@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Edges (hub DEV-8985): add, update, delete and replace an Edge, check its status, move all or selected devices to another Edge (follow the move with Get Async Task), get and import its devices as CSV, and test device credentials before claiming. Get Edges also returns `name`, the Edge ID. Deleting an Edge that still has devices needs `delete_devices=true` and deletes them for good.
-- Catalog synced with hub master: adds Get Audit Logs and updates the maintenance schedule and ticket descriptions. The coupon and `release_stage` descriptions stay as they were, ahead of hub #10278 and #9965.
+- `xyte_api_call`: a delete refused with 400 or 422 now tells the model to get a new yes before it passes a parameter that deletes more, and a write that timed out tells it to check the current state before sending it again.
+- Catalog synced with hub master: adds Get Audit Logs and updates the maintenance schedule and ticket descriptions. The coupon, organization tag, Get Organizations and `release_stage` descriptions stay as they were, ahead of hub #10278 and #9965.
 - Partner coupons no longer need store coupons enabled for the partner; the Store plan feature alone gates them (hub xyte-io/server#10278, DEV-8685). Catalog descriptions of the coupons, organization tags and Get Organizations endpoints updated to match; the coupon loop's `gates` check now expects the 403 from a partner without the Store plan feature (`XYTE_LOOP_NO_COUPONS_PARTNER_KEY`). An existing `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` set up for a partner with the Store plan feature but store coupons off must now point at a partner without the Store plan feature, or the check fails. The check also asserts the 403 body names the pricing plan, so a read-only key no longer passes it.
 
 ## 0.5.3

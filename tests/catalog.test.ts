@@ -147,15 +147,22 @@ describe('discovery helpers', () => {
     ['partner.devices.getStateHistoryMultiDevices', ['page', 'from', 'to', 'status']],
     ['organization.commands.getCommands', ['page', 'per_page', 'status']],
     ['organization.tickets.getTickets', ['page', 'per_page']],
-    ['organization.incidents.deleteIncident', ['closed_reason']]
+    ['organization.incidents.deleteIncident', ['closed_reason']],
+    ['organization.edges.deleteEdge', ['delete_devices']],
+    ['organization.edges.devices.getCredentialsCheckStatus', ['proxy_id', 'device_ip']]
   ])('%s accepts its pagination and filter params', (key, params) => {
     expect(getEndpoint(key)?.queryParams).toEqual(expect.arrayContaining(params));
   });
 
-  it('declares page on every endpoint whose docs show page_info or next_page', () => {
+  it.each([
+    ['page', /page_info|next_page/],
+    ['cursor', /next_cursor/]
+  ])('declares %s on every endpoint whose docs show it', (param, marker) => {
     const missing = allEndpoints()
-      .filter((endpoint) => /page_info|next_page/.test(endpoint.description ?? ''))
-      .filter((endpoint) => !endpoint.queryParams.includes('page'))
+      .filter((endpoint) => marker.test(endpoint.description ?? ''))
+      // An endpoint that pages by `cursor` does not need `page`.
+      .filter((endpoint) => param === 'cursor' || !endpoint.queryParams.includes('cursor'))
+      .filter((endpoint) => !endpoint.queryParams.includes(param))
       .map((endpoint) => endpoint.key);
     expect(missing).toEqual([]);
   });

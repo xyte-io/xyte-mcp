@@ -1211,6 +1211,7 @@
       "group": "models",
       "action": "getModel",
       "title": "Get Model",
+      "description": "## Success\n**200 OK** — the model plus the commands the organization can send to it.\n```json\n{\n  \"id\": \"3f2a9c1e-...\",\n  \"vendor\": \"Acme\",\n  \"model\": \"Acme Sensor 100\",\n  \"aliases\": [\"Acme Sensor 100 Rev B\"],\n  \"release_stage\": \"public\",\n  \"parameters\": [\n    { \"name\": \"SNMP community\", \"type\": \"text\", \"required\": true }\n  ],\n  \"commands\": [\n    {\n      \"id\": 1234,\n      \"name\": \"reboot\",\n      \"friendly_name\": \"Reboot device\",\n      \"custom_fields\": [],\n      \"with_file\": false,\n      \"release_stage\": \"beta\"\n    }\n  ]\n}\n```\n- `release_stage` — the vendor's release stage: `alpha`, `beta` or `public`, on the model and on each command.\n- `commands` lists only the commands the organization can use: beta commands need beta access, and alpha commands are for the vendor's lab organization.",
       "method": "GET",
       "base": "hub",
       "pathTemplate": "/core/v1/organization/models/:id",
@@ -1221,8 +1222,7 @@
       "authScope": "organization",
       "bodyType": "none",
       "mutating": false,
-      "sourceFile": "Organization API/Models/Get Model.bru",
-      "description": "## Success\n**200 OK** — the model plus the commands the organization can send to it.\n```json\n{\n  \"id\": \"3f2a9c1e-...\",\n  \"vendor\": \"Acme\",\n  \"model\": \"Acme Sensor 100\",\n  \"aliases\": [\"Acme Sensor 100 Rev B\"],\n  \"release_stage\": \"public\",\n  \"parameters\": [\n    { \"name\": \"SNMP community\", \"type\": \"text\", \"required\": true }\n  ],\n  \"commands\": [\n    {\n      \"id\": 1234,\n      \"name\": \"reboot\",\n      \"friendly_name\": \"Reboot device\",\n      \"custom_fields\": [],\n      \"with_file\": false,\n      \"release_stage\": \"beta\"\n    }\n  ]\n}\n```\n- `release_stage` — the vendor's release stage: `alpha`, `beta` or `public`, on the model and on each command.\n- `commands` lists only the commands the organization can use: beta commands need beta access, and alpha commands are for the vendor's lab organization."
+      "sourceFile": "Organization API/Models/Get Model.bru"
     },
     {
       "key": "organization.models.getModels",
@@ -1230,6 +1230,7 @@
       "group": "models",
       "action": "getModels",
       "title": "Get Models",
+      "description": "## Success\n**200 OK** — paginated list of the models the organization can claim.\n```json\n{\n  \"items\": [\n    {\n      \"id\": \"3f2a9c1e-...\",\n      \"vendor\": \"Acme\",\n      \"model\": \"Acme Sensor 100\",\n      \"aliases\": [\"Acme Sensor 100 Rev B\"],\n      \"release_stage\": \"public\",\n      \"parameters\": [\n        { \"name\": \"SNMP community\", \"type\": \"text\", \"required\": true }\n      ]\n    }\n  ],\n  \"next_page\": null\n}\n```\n- `release_stage` — the vendor's release stage: `alpha`, `beta` or `public`. Published models are listed for every organization. The list can also hold unpublished models: beta or alpha models when the organization has access to that stage, and its own vendor's models for lab organizations. Use `release_stage` to tell them apart.",
       "method": "GET",
       "base": "hub",
       "pathTemplate": "/core/v1/organization/models",
@@ -1243,8 +1244,7 @@
       "authScope": "organization",
       "bodyType": "none",
       "mutating": false,
-      "sourceFile": "Organization API/Models/Get Models.bru",
-      "description": "## Success\n**200 OK** — paginated list of the models the organization can claim.\n```json\n{\n  \"items\": [\n    {\n      \"id\": \"3f2a9c1e-...\",\n      \"vendor\": \"Acme\",\n      \"model\": \"Acme Sensor 100\",\n      \"aliases\": [\"Acme Sensor 100 Rev B\"],\n      \"release_stage\": \"public\",\n      \"parameters\": [\n        { \"name\": \"SNMP community\", \"type\": \"text\", \"required\": true }\n      ]\n    }\n  ],\n  \"next_page\": null\n}\n```\n- `release_stage` — the vendor's release stage: `alpha`, `beta` or `public`. Published models are listed for every organization. The list can also hold unpublished models: beta or alpha models when the organization has access to that stage, and its own vendor's models for lab organizations. Use `release_stage` to tell them apart."
+      "sourceFile": "Organization API/Models/Get Models.bru"
     },
     {
       "key": "organization.notes.createDeviceNote",
@@ -2152,7 +2152,7 @@
       "group": "organizationTags",
       "action": "addOrganizationTag",
       "title": "Add Organization Tag",
-      "description": "Attaches a partner organization tag to an organization, creating the tag on first use. Tag names are case-insensitive; up to 50 tags per organization.\n\n- Tags cannot be deleted. They can only be removed from organizations.\n- A tag added with an API key shows no \"added by\" person in the Partner portal.\n- To give a tag a coupon, create the coupon first (Create Coupon). Add the tag to organizations after that.\n- `note` — optional, up to 1000 characters.\n- To change the note, use Update Organization Tag.\n\n## Success\n**200 OK** — the tag is attached. If it was already attached, the existing note is kept.\n```json\n{\n  \"id\": \"....-d75e0abec7d2\",\n  \"name\": \"Gold\",\n  \"color\": null,\n  \"note\": \"Renewed in May\",\n  \"added_at\": \"2026-05-04T09:00:00.000Z\",\n  \"added_by\": null,\n  \"store_visible\": true,\n  \"coupons\": [{ \"id\": \"....-a1\", \"name\": \"Gold 10\", \"status\": \"active\", \"source\": \"tag\" }]\n}\n```\n- `id` — the organization tag id, used as `organization_tag_id` when creating a coupon.\n- `color` — the tag color, `null` when none is set.\n- `added_at` — when the tag was attached to this organization.\n- `added_by` — `{ \"id\", \"name\" }` of the person who attached the tag in the Partner portal, or `null` when the tag was attached with an API key or the user is no longer known.\n- `coupons` — every coupon now applied to the organization (same list as GET organizations: `source` `tag` or `code`, empty without the Store plan feature or the `store_coupons` flag); a tag coupon discounts the customer only when `store_visible` is true.\n\n## Errors\n- **403** — brand partner API key (read-only).\n- **404** — the organization is not visible to the partner.\n- **422** — `name` is blank, `note` is an object or an array or longer than 1000 characters, or the organization already has 50 tags.",
+      "description": "Attaches a partner organization tag to an organization, creating the tag on first use. Tag names are case-insensitive; up to 50 tags per organization.\n\n- Tags cannot be deleted. They can only be removed from organizations.\n- A tag added with an API key shows no \"added by\" person in the Partner portal.\n- To give a tag a coupon, create the coupon first (Create Coupon). Add the tag to organizations after that.\n- `note` — optional, up to 1000 characters.\n- To change the note, use Update Organization Tag.\n\n## Success\n**200 OK** — the tag is attached. If it was already attached, the existing note is kept.\n```json\n{\n  \"id\": \"....-d75e0abec7d2\",\n  \"name\": \"Gold\",\n  \"color\": null,\n  \"note\": \"Renewed in May\",\n  \"added_at\": \"2026-05-04T09:00:00.000Z\",\n  \"added_by\": null,\n  \"store_visible\": true,\n  \"coupons\": [{ \"id\": \"....-a1\", \"name\": \"Gold 10\", \"status\": \"active\", \"source\": \"tag\" }]\n}\n```\n- `id` — the organization tag id, used as `organization_tag_id` when creating a coupon.\n- `color` — the tag color, `null` when none is set.\n- `added_at` — when the tag was attached to this organization.\n- `added_by` — `{ \"id\", \"name\" }` of the person who attached the tag in the Partner portal, or `null` when the tag was attached with an API key or the user is no longer known.\n- `coupons` — every coupon now applied to the organization (same list as GET organizations: `source` `tag` or `code`, empty without the Store plan feature); a tag coupon discounts the customer only when `store_visible` is true.\n\n## Errors\n- **403** — brand partner API key (read-only).\n- **404** — the organization is not visible to the partner.\n- **422** — `name` is blank, `note` is an object or an array or longer than 1000 characters, or the organization already has 50 tags.",
       "method": "POST",
       "base": "hub",
       "pathTemplate": "/core/v1/partner/organizations/:organization_id/tags",

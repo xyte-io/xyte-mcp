@@ -147,7 +147,9 @@ describe('discovery helpers', () => {
     ['partner.devices.getStateHistoryMultiDevices', ['page', 'from', 'to', 'status']],
     ['organization.commands.getCommands', ['page', 'per_page', 'status']],
     ['organization.tickets.getTickets', ['page', 'per_page']],
-    ['organization.incidents.deleteIncident', ['closed_reason']]
+    ['organization.incidents.deleteIncident', ['closed_reason']],
+    ['organization.edges.deleteEdge', ['delete_devices']],
+    ['organization.edges.devices.getCredentialsCheckStatus', ['proxy_id', 'device_ip']]
   ])('%s accepts its pagination and filter params', (key, params) => {
     expect(getEndpoint(key)?.queryParams).toEqual(expect.arrayContaining(params));
   });

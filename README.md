@@ -103,6 +103,9 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 - **Default:** `GET`/`HEAD`/`POST`/`PUT`/`PATCH` are all permitted.
 - **`DELETE`:** additionally requires `confirm` set to the endpoint key verbatim. This holds
   even with writes enabled — an irreversible call is the one that cannot be walked back.
+  `confirm` does not tell a plain delete from one with a parameter that deletes more, such as
+  `delete_devices=true`. When the API refuses a delete (400 or 422), the model is told to get a
+  new yes from you before it passes such a parameter.
 - **Ask before destroying:** the server instructions tell the model to explain in plain words
   what a delete, a removal (such as a tag off an organization) or a change to something live
   or scheduled will cost the customer, and to wait for your explicit yes before it acts.
@@ -119,6 +122,9 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 - **Answers:** the model answers in plain words — names and dates, no ids, endpoint keys,
   field names or setting names unless you ask. API times are UTC, so it shows dates in your
   time zone, asks for it, or names the zone next to the date.
+- **A write with no clear answer:** after a timeout, a lost connection or a 408 or 5xx error,
+  the model is told that the change may have gone through, and to read the current state
+  before it sends the write again.
 - **`XYTE_MCP_READ_ONLY=1`:** only `GET`/`HEAD` can be called. Anything else is refused
   before a request is built, and the model tells the user the connection is set up to look
   only.

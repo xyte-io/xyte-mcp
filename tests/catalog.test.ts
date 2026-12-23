@@ -160,8 +160,8 @@ describe('discovery helpers', () => {
   ])('declares %s on every endpoint whose docs show it', (param, marker) => {
     const missing = allEndpoints()
       .filter((endpoint) => marker.test(endpoint.description ?? ''))
-      // Cursor-paged endpoints also document `has_next_page`.
-      .filter((endpoint) => param === 'cursor' || !/next_cursor/.test(endpoint.description ?? ''))
+      // An endpoint that pages by `cursor` does not need `page`.
+      .filter((endpoint) => param === 'cursor' || !endpoint.queryParams.includes('cursor'))
       .filter((endpoint) => !endpoint.queryParams.includes(param))
       .map((endpoint) => endpoint.key);
     expect(missing).toEqual([]);

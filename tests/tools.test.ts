@@ -206,6 +206,8 @@ describe('xyte_api_call', () => {
 
 describe('xyte_api_call hints after a failed write', () => {
   const DELETE_EDGE = 'organization.edges.deleteEdge';
+  const WRITE_CALL = { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } };
+  const MAY_HAVE_LANDED = 'may still be running or already done';
 
   beforeEach(() => {
     vi.spyOn(process.stderr, 'write').mockReturnValue(true);
@@ -215,9 +217,9 @@ describe('xyte_api_call hints after a failed write', () => {
     vi.restoreAllMocks();
   });
 
-  it('asks for a new yes when a refused delete offers to delete more', async () => {
+  it.each([422, 400])('asks for a new yes when a delete is refused with %s', async (status) => {
     const http = stubHttp(
-      () => new XyteHttpError(422, 'Unprocessable', { error: 'Pass delete_devices=true' }, DELETE_EDGE)
+      () => new XyteHttpError(status, 'Refused', { error: 'Pass delete_devices=true' }, DELETE_EDGE)
     );
     const result = await apiCallTool.handler(
       { key: DELETE_EDGE, path: { edge_id: 'e1' }, confirm: DELETE_EDGE },
@@ -226,21 +228,46 @@ describe('xyte_api_call hints after a failed write', () => {
 
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('get a new explicit yes');
+    expect(result.content[0]?.text).toContain(`xyte_endpoint_describe on ${DELETE_EDGE}`);
   });
 
-  it.each([
-    ['timeout', WRITE_KEY, true],
-    ['network', WRITE_KEY, true],
-    ['timeout', READ_KEY, false]
-  ] as const)('after a %s error on %s, says the change may have landed: %s', async (kind, key, expected) => {
-    const http = stubHttp(() => new XyteError(kind, 'no response'));
+  it('does not ask for a new yes when another write is refused', async () => {
+    const http = stubHttp(() => new XyteHttpError(422, 'Refused', {}, WRITE_KEY));
+    const result = await apiCallTool.handler(WRITE_CALL, testContext({ http }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).not.toContain('get a new explicit yes');
+  });
+
+  const failures = [
+    ['timeout', new XyteError('timeout', 'no response')],
+    ['network', new XyteError('network', 'no response')],
+    ['502', new XyteHttpError(502, 'Bad Gateway', null, WRITE_KEY)],
+    ['504', new XyteHttpError(504, 'Gateway Timeout', null, WRITE_KEY)]
+  ] as const;
+
+  it.each(failures)('says a write may have landed after %s', async (_name, error) => {
+    const result = await apiCallTool.handler(WRITE_CALL, testContext({ http: stubHttp(() => error) }));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain(MAY_HAVE_LANDED);
+  });
+
+  it.each(failures)('does not say so for a read after %s', async (_name, error) => {
     const result = await apiCallTool.handler(
-      key === WRITE_KEY ? { key, path: { device_id: 'd1' }, body: { name: 'reboot' } } : { key },
-      testContext({ http })
+      { key: READ_KEY },
+      testContext({ http: stubHttp(() => error) })
     );
 
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text.includes('may still be running or already done')).toBe(expected);
+    expect(result.content[0]?.text).not.toContain(MAY_HAVE_LANDED);
+  });
+
+  it('does not say so when hub refused the write', async () => {
+    const http = stubHttp(() => new XyteHttpError(422, 'Refused', {}, WRITE_KEY));
+    const result = await apiCallTool.handler(WRITE_CALL, testContext({ http }));
+
+    expect(result.content[0]?.text).not.toContain(MAY_HAVE_LANDED);
   });
 });
 

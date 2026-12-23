@@ -32,7 +32,7 @@ const inputSchema = {
     .describe(
       'DELETE only: the endpoint key verbatim. Set it only after you told the user what will be ' +
         "lost and the user gave an explicit yes in the conversation to this exact item — never " +
-        'on your own. A yes for one item does not cover others.'
+        'on your own. A yes for one item does not cover others, or a parameter that deletes more.'
     )
 };
 
@@ -140,6 +140,9 @@ async function sendRequest(
   }
 }
 
+const WRITE_MAY_HAVE_LANDED_HINT =
+  'The change may still be running or already done. Read the current state before sending it again.';
+
 function toErrorResult(
   error: unknown,
   endpoint: EndpointSpec,
@@ -166,6 +169,10 @@ function toErrorResult(
         );
       }
     }
+    if (error.retriable && endpoint.mutating) {
+      // A gateway can give up (502, 504) while hub is still processing the request.
+      hints.push(WRITE_MAY_HAVE_LANDED_HINT);
+    }
     return errorResult(
       `${endpoint.key} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
       hints
@@ -175,9 +182,7 @@ function toErrorResult(
   if (isXyteError(error)) {
     const hints = [...error.hints];
     if ((error.kind === 'timeout' || error.kind === 'network') && endpoint.mutating) {
-      hints.push(
-        'The change may still be running or already done. Read the current state before sending it again.'
-      );
+      hints.push(WRITE_MAY_HAVE_LANDED_HINT);
     }
     return errorResult(error.message, hints);
   }

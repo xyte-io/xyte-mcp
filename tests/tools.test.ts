@@ -242,6 +242,9 @@ describe('xyte_api_call hints after a failed write', () => {
   const failures = [
     ['timeout', new XyteError('timeout', 'no response')],
     ['network', new XyteError('network', 'no response')],
+    ['a connection dropped mid-response', new TypeError('terminated')],
+    ['408', new XyteHttpError(408, 'Request Timeout', null, WRITE_KEY)],
+    ['500', new XyteHttpError(500, 'Internal Server Error', null, WRITE_KEY)],
     ['502', new XyteHttpError(502, 'Bad Gateway', null, WRITE_KEY)],
     ['504', new XyteHttpError(504, 'Gateway Timeout', null, WRITE_KEY)]
   ] as const;

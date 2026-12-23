@@ -170,7 +170,7 @@ function toErrorResult(
       }
     }
     if (error.retriable && endpoint.mutating) {
-      // A gateway can give up (502, 504) while hub is still processing the request.
+      // Any 5xx or 408: a gateway, for one, can give up while hub is still processing the request.
       hints.push(WRITE_MAY_HAVE_LANDED_HINT);
     }
     return errorResult(
@@ -188,5 +188,9 @@ function toErrorResult(
   }
 
   const message = error instanceof Error ? error.message : String(error);
-  return errorResult(`${endpoint.key} failed: ${redactValue(message, secrets) as string}`);
+  return errorResult(
+    `${endpoint.key} failed: ${redactValue(message, secrets) as string}`,
+    // The connection can also drop while the response is being read, after hub made the change.
+    endpoint.mutating ? [WRITE_MAY_HAVE_LANDED_HINT] : []
+  );
 }

@@ -229,10 +229,11 @@ describe('xyte_api_call hints after a failed write', () => {
   });
 
   it.each([
-    [WRITE_KEY, true],
-    [READ_KEY, false]
-  ])('after a timeout of %s, says the change may have landed: %s', async (key, expected) => {
-    const http = stubHttp(() => new XyteError('timeout', 'request timed out'));
+    ['timeout', WRITE_KEY, true],
+    ['network', WRITE_KEY, true],
+    ['timeout', READ_KEY, false]
+  ] as const)('after a %s error on %s, says the change may have landed: %s', async (kind, key, expected) => {
+    const http = stubHttp(() => new XyteError(kind, 'no response'));
     const result = await apiCallTool.handler(
       key === WRITE_KEY ? { key, path: { device_id: 'd1' }, body: { name: 'reboot' } } : { key },
       testContext({ http })

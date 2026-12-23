@@ -174,7 +174,7 @@ function toErrorResult(
 
   if (isXyteError(error)) {
     const hints = [...error.hints];
-    if (error.kind === 'timeout' && endpoint.mutating) {
+    if ((error.kind === 'timeout' || error.kind === 'network') && endpoint.mutating) {
       hints.push(
         'The change may still be running or already done. Read the current state before sending it again.'
       );

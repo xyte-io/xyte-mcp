@@ -85,6 +85,18 @@ describe('xyte_endpoint_describe', () => {
     const structured = result.structuredContent as { requiresConfirm: boolean };
     expect(structured.requiresConfirm).toBe(true);
     expect(result.content[0]?.text).toContain('confirm:');
+    expect(result.content[0]?.text).not.toContain('instead');
+  });
+
+  it('names the separate confirm for deleting an Edge with its devices', async () => {
+    const result = await endpointDescribeTool.handler(
+      { key: 'organization.edges.deleteEdge' },
+      testContext({ allowWrites: true })
+    );
+    expect(result.content[0]?.text).toContain('confirm: "organization.edges.deleteEdge" to run it');
+    expect(result.content[0]?.text).toContain(
+      'confirm: "organization.edges.deleteEdge:delete_devices" instead'
+    );
   });
 });
 
@@ -230,6 +242,26 @@ describe('xyte_api_call hints after a failed write', () => {
     expect(result.content[0]?.text).toContain('get a new explicit yes');
     expect(result.content[0]?.text).toContain(`xyte_endpoint_describe on ${DELETE_EDGE}`);
   });
+
+  it.each([{ query: { delete_devices: true } }, { body: { delete_devices: true } }])(
+    'sends nothing when the plain confirm is used to delete the devices too: %j',
+    async (args) => {
+      const http = stubHttp(() => ({ status: 200, data: { success: true } }));
+      const call = { key: DELETE_EDGE, path: { edge_id: 'e1' }, ...args };
+
+      const refused = await apiCallTool.handler({ ...call, confirm: DELETE_EDGE }, testContext({ http }));
+      expect(refused.isError).toBe(true);
+      expect(http.calls).toHaveLength(0);
+
+      const allowed = await apiCallTool.handler(
+        { ...call, confirm: `${DELETE_EDGE}:delete_devices` },
+        testContext({ http })
+      );
+      expect(allowed.isError).toBeUndefined();
+      expect(http.calls).toHaveLength(1);
+      expect(`${http.calls[0]?.url} ${http.calls[0]?.body}`).toContain('delete_devices');
+    }
+  );
 
   it('does not ask for a new yes when another write is refused', async () => {
     const http = stubHttp(() => new XyteHttpError(422, 'Refused', {}, WRITE_KEY));

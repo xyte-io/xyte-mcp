@@ -154,6 +154,17 @@ describe('discovery helpers', () => {
     expect(getEndpoint(key)?.queryParams).toEqual(expect.arrayContaining(params));
   });
 
+  it('has no delete parameter nobody checked for deleting more than the item', () => {
+    // One that deletes more needs a separate confirm: add it to WIDER_DELETES in write-policy.ts.
+    const params = allEndpoints()
+      .filter((endpoint) => endpoint.method === 'DELETE')
+      .flatMap((endpoint) => endpoint.queryParams.map((param) => `${endpoint.key}:${param}`));
+    expect(params.sort()).toEqual([
+      'organization.edges.deleteEdge:delete_devices',
+      'organization.incidents.deleteIncident:closed_reason'
+    ]);
+  });
+
   it.each([
     ['page', /page_info|next_page/],
     ['cursor', /next_cursor/]

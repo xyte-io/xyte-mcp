@@ -103,9 +103,10 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 - **Default:** `GET`/`HEAD`/`POST`/`PUT`/`PATCH` are all permitted.
 - **`DELETE`:** additionally requires `confirm` set to the endpoint key verbatim. This holds
   even with writes enabled — an irreversible call is the one that cannot be walked back.
-  `confirm` does not tell a plain delete from one with a parameter that deletes more, such as
-  `delete_devices=true`. When the API refuses a delete (400 or 422), the model is told to get a
-  new yes from you before it passes such a parameter.
+- **Deleting an Edge with its devices:** `delete_devices=true` needs a separate `confirm`,
+  `organization.edges.deleteEdge:delete_devices`. This MCP server refuses the call with the
+  plain endpoint key, and tells the model to get a new yes from you first. When the API refuses any
+  delete (400 or 422), the model is told the same about a parameter that deletes more.
 - **Ask before destroying:** the server instructions tell the model to explain in plain words
   what a delete, a removal (such as a tag off an organization) or a change to something live
   or scheduled will cost the customer, and to wait for your explicit yes before it acts.

@@ -30,7 +30,8 @@ const inputSchema = {
     .string()
     .optional()
     .describe(
-      'DELETE only: the endpoint key verbatim. Set it only after you told the user what will be ' +
+      'DELETE only: the endpoint key verbatim, or the separate value xyte_endpoint_describe gives ' +
+        'for a parameter that deletes more. Set it only after you told the user what will be ' +
         "lost and the user gave an explicit yes in the conversation to this exact item — never " +
         'on your own. A yes for one item does not cover others, or a parameter that deletes more.'
     )
@@ -74,7 +75,10 @@ export const apiCallTool = defineTool({
       );
     }
 
-    const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
+    const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites, {
+      ...(args.query ? { query: args.query } : {}),
+      body: args.body
+    });
     if (!decision.allowed) {
       return errorResult(decision.reason, decision.hints);
     }

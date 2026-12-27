@@ -108,6 +108,15 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
         `${endpoint.key}: path parameter "${name}" is empty.`
       );
     }
+    // encodeURIComponent leaves dots alone and URL parsing resolves "." and ".." as path
+    // segments, so either would send the call to a different endpoint than the one checked.
+    if (text === '.' || text === '..') {
+      throw new XyteError(
+        'validation',
+        `${endpoint.key}: path parameter "${name}" cannot be "${text}".`,
+        ['Pass the real ID of the item.']
+      );
+    }
     return encodeURIComponent(text);
   });
 }

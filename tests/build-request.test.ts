@@ -106,6 +106,24 @@ describe('buildRequest', () => {
     );
   });
 
+  it.each(['.', '..', ' .. '])('rejects %j as a path parameter', (value) => {
+    // ".." as the command ID would turn Cancel Command into DELETE /devices/:device_id.
+    const cancel = getEndpoint('organization.commands.cancelCommand')!;
+    expect(() =>
+      buildRequest(cancel, { path: { device_id: 'abc', command_id: value } }, testContext())
+    ).toThrow(/"command_id" cannot be/);
+  });
+
+  it.each(['...', 'a..b', '.a', '%2e%2e', '../x', '..\\x'])(
+    'keeps %j inside its own path segment',
+    (value) => {
+      const request = buildRequest(spec(), { path: { device_id: value } }, testContext());
+      expect(new URL(request.url).pathname).toBe(
+        `/core/v1/organization/devices/${encodeURIComponent(value)}`
+      );
+    }
+  );
+
   it('rejects an unknown path parameter', () => {
     expect(() =>
       buildRequest(spec(), { path: { device_id: 'a', bogus: 'b' } }, testContext())

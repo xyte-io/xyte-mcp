@@ -99,7 +99,7 @@ export function buildRequest(
 }
 
 const PATH_VALUE_HINT =
-  'Use a value a list or get call returned for this item, or one the user gave you; do not guess one.';
+  'Use a value from a list or get call, the endpoint description or the user; do not guess one.';
 
 function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
   return endpoint.pathTemplate.replace(/:(\w+)/g, (_match, name: string) => {

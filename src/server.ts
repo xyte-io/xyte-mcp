@@ -62,6 +62,7 @@ export function createServer(context: ToolContext): McpServer {
             '- When a create request matches something that already exists, tell the user what ' +
             'exists and how it differs, and do not change it unless the user asks.\n' +
             "- DELETE also requires confirm set to the endpoint key; set it only after that yes. " +
+            'A parameter that deletes more needs its own yes and its own confirm value. ' +
             'A DELETE cannot be undone.'
           : '\n\nThis server is READ-ONLY: every change is refused. If the user asks for a change, ' +
             'say that this connection is set up to look only and cannot make changes, without ' +

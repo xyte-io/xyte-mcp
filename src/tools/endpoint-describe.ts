@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { getEndpoint, suggestKeys } from '../catalog/catalog.js';
+import { widerDelete } from '../write-policy.js';
 import { defineTool, errorResult, textResult } from './types.js';
 
 const inputSchema = {
@@ -52,6 +53,7 @@ export const endpointDescribeTool = defineTool({
 
     const base = context.baseUrls[endpoint.base];
     const requiresConfirm = endpoint.method === 'DELETE';
+    const wider = widerDelete(endpoint.key);
 
     const structured = {
       key: endpoint.key,
@@ -85,7 +87,12 @@ export const endpointDescribeTool = defineTool({
         ? `\nThis endpoint mutates data.${
             context.allowWrites
               ? requiresConfirm
-                ? ` Writes are enabled; pass confirm: "${endpoint.key}" to run it.`
+                ? ` Writes are enabled; pass confirm: "${endpoint.key}" to run it.${
+                    wider
+                      ? ` With ${wider.param}=true it also deletes ${wider.alsoDeletes}: get a separate ` +
+                        `explicit yes to that, then pass confirm: "${wider.confirm}" instead.`
+                      : ''
+                  }`
                 : ' Writes are enabled.'
               : ' This server is running read-only, so the call will be refused.'
           }`

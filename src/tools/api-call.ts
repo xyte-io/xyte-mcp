@@ -30,9 +30,10 @@ const inputSchema = {
     .string()
     .optional()
     .describe(
-      'DELETE only: the endpoint key verbatim. Set it only after you told the user what will be ' +
+      'DELETE only: the endpoint key verbatim, or the separate value xyte_endpoint_describe gives ' +
+        'for a parameter that deletes more. Set it only after you told the user what will be ' +
         "lost and the user gave an explicit yes in the conversation to this exact item — never " +
-        'on your own. A yes for one item does not cover others.'
+        'on your own. A yes for one item does not cover others, or a parameter that deletes more.'
     )
 };
 
@@ -74,7 +75,10 @@ export const apiCallTool = defineTool({
       );
     }
 
-    const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites);
+    const decision = evaluateWritePolicy(endpoint, args.confirm, context.allowWrites, {
+      ...(args.query ? { query: args.query } : {}),
+      body: args.body
+    });
     if (!decision.allowed) {
       return errorResult(decision.reason, decision.hints);
     }
@@ -107,7 +111,7 @@ export const apiCallTool = defineTool({
         structured
       );
     } catch (error) {
-      return toErrorResult(error, endpoint.key, context.secrets);
+      return toErrorResult(error, endpoint, context.secrets);
     }
   }
 });
@@ -140,9 +144,12 @@ async function sendRequest(
   }
 }
 
+const WRITE_MAY_HAVE_LANDED_HINT =
+  'The change may still be running or already done. Read the current state before sending it again.';
+
 function toErrorResult(
   error: unknown,
-  endpointKey: string,
+  endpoint: EndpointSpec,
   secrets: readonly string[]
 ): ReturnType<typeof errorResult> {
   if (error instanceof XyteHttpError) {
@@ -158,18 +165,36 @@ function toErrorResult(
       hints.push('Check the path parameter values — the resource may not exist.');
     }
     if (error.status === 422 || error.status === 400) {
-      hints.push(`Run xyte_endpoint_describe on ${endpointKey} to check the expected body.`);
+      hints.push(`Run xyte_endpoint_describe on ${endpoint.key} to check the expected body.`);
+      if (endpoint.method === 'DELETE') {
+        hints.push(
+          'If this refusal offers a parameter that deletes more than the user agreed to, tell ' +
+            'the user what else would be deleted and get a new explicit yes before passing it.'
+        );
+      }
+    }
+    if (error.retriable && endpoint.mutating) {
+      // Any 5xx or 408: a gateway, for one, can give up while hub is still processing the request.
+      hints.push(WRITE_MAY_HAVE_LANDED_HINT);
     }
     return errorResult(
-      `${endpointKey} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
+      `${endpoint.key} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
       hints
     );
   }
 
   if (isXyteError(error)) {
-    return errorResult(error.message, error.hints);
+    const hints = [...error.hints];
+    if ((error.kind === 'timeout' || error.kind === 'network') && endpoint.mutating) {
+      hints.push(WRITE_MAY_HAVE_LANDED_HINT);
+    }
+    return errorResult(error.message, hints);
   }
 
   const message = error instanceof Error ? error.message : String(error);
-  return errorResult(`${endpointKey} failed: ${redactValue(message, secrets) as string}`);
+  return errorResult(
+    `${endpoint.key} failed: ${redactValue(message, secrets) as string}`,
+    // The connection can also drop while the response is being read, after hub made the change.
+    endpoint.mutating ? [WRITE_MAY_HAVE_LANDED_HINT] : []
+  );
 }

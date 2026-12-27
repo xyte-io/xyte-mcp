@@ -158,3 +158,47 @@ describe('evaluateWritePolicy on the Partner coupon and tag endpoints', () => {
     expect(evaluateWritePolicy(real(key), key, true)).toEqual({ allowed: true });
   });
 });
+
+describe('evaluateWritePolicy on deleting an Edge with its devices', () => {
+  const KEY = 'organization.edges.deleteEdge';
+  const WIDER_CONFIRM = `${KEY}:delete_devices`;
+  const deleteEdge = write('DELETE', KEY);
+
+  it.each([
+    ['query true', { query: { delete_devices: true } }],
+    ['query "true"', { query: { delete_devices: 'true' } }],
+    ['query 1', { query: { delete_devices: 1 } }],
+    ['query "yes"', { query: { delete_devices: 'yes' } }],
+    ['body true', { body: { delete_devices: true } }],
+    ['query true over body false', { query: { delete_devices: true }, body: { delete_devices: false } }],
+    ['body true over query false', { query: { delete_devices: false }, body: { delete_devices: true } }]
+  ])('needs the separate confirm for %s', (_name, args) => {
+    const decision = evaluateWritePolicy(deleteEdge, KEY, true, args);
+    expect(decision.allowed).toBe(false);
+    if (decision.allowed) return;
+    expect(decision.reason).toContain('every device behind the Edge');
+    expect(decision.hints.join(' ')).toContain(`confirm: "${WIDER_CONFIRM}"`);
+    expect(decision.hints.join(' ')).toContain('new explicit yes');
+    expect(decision.hints.join(' ')).toContain('leave out delete_devices');
+
+    expect(evaluateWritePolicy(deleteEdge, undefined, true, args).allowed).toBe(false);
+    expect(evaluateWritePolicy(deleteEdge, WIDER_CONFIRM, true, args)).toEqual({ allowed: true });
+  });
+
+  it.each([
+    ['no parameter', {}],
+    ['false', { query: { delete_devices: false } }],
+    ['"false"', { query: { delete_devices: 'false' } }]
+  ])('takes the plain confirm, and only that, for %s', (_name, args) => {
+    expect(evaluateWritePolicy(deleteEdge, KEY, true, args)).toEqual({ allowed: true });
+    const mismatch = evaluateWritePolicy(deleteEdge, WIDER_CONFIRM, true, args);
+    expect(mismatch.allowed).toBe(false);
+    if (mismatch.allowed) return;
+    expect(mismatch.hints.join(' ')).toContain('only for a call with delete_devices=true');
+  });
+
+  it('stays refused when read-only, even with the separate confirm', () => {
+    const args = { query: { delete_devices: true } };
+    expect(evaluateWritePolicy(deleteEdge, WIDER_CONFIRM, false, args).allowed).toBe(false);
+  });
+});

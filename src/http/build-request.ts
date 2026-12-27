@@ -98,6 +98,9 @@ export function buildRequest(
   };
 }
 
+const PATH_VALUE_HINT =
+  'Use a value a list or get call returned for this item, or one the user gave you; do not guess one.';
+
 function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
   return endpoint.pathTemplate.replace(/:(\w+)/g, (_match, name: string) => {
     const value = pathArgs[name];
@@ -105,7 +108,8 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
     if (!text) {
       throw new XyteError(
         'validation',
-        `${endpoint.key}: path parameter "${name}" is empty.`
+        `${endpoint.key}: path parameter "${name}" is empty.`,
+        [PATH_VALUE_HINT]
       );
     }
     // encodeURIComponent leaves dots alone and URL parsing resolves "." and ".." as path
@@ -114,7 +118,7 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
       throw new XyteError(
         'validation',
         `${endpoint.key}: path parameter "${name}" cannot be "${text}".`,
-        ['Pass the real ID of the item.']
+        [PATH_VALUE_HINT]
       );
     }
     return encodeURIComponent(text);

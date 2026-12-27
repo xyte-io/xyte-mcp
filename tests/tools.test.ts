@@ -89,6 +89,20 @@ describe('xyte_endpoint_describe', () => {
 });
 
 describe('xyte_api_call', () => {
+  it('sends nothing for a confirmed DELETE whose path value is ".."', async () => {
+    // The confirm is valid for Cancel Command, so only the path check stops a Delete Device.
+    const http = stubHttp(() => ({ data: {} }));
+    const key = 'organization.commands.cancelCommand';
+    const result = await apiCallTool.handler(
+      { key, path: { device_id: 'abc', command_id: '..' }, confirm: key },
+      testContext({ http, allowWrites: true })
+    );
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('"command_id" cannot be ".."');
+    expect(result.content[0]?.text).toContain('do not guess one');
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('calls a read endpoint and returns the payload', async () => {
     const http = stubHttp(() => ({ status: 200, data: { devices: [{ id: 'd1' }] } }));
     const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));

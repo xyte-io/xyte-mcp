@@ -1,7 +1,10 @@
 import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 
-/** packages/remote/assets/icons/xyte-64.png, embedded: a stdio server has no URL to serve it from. */
-const LOGO_PNG_BASE64 =
+/**
+ * packages/remote/assets/icons/xyte-64.png, embedded: a stdio server has no URL to serve it from.
+ * http-transport.test.ts checks that the two stay the same.
+ */
+const ICON_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAABmJLR0QA/wD/AP+gvaeTAAAG80lEQVRoge1aaVBTVxh9Ly8r' +
   'IZgQBAIIgQgKglXqgkrZERi3OmNVhiCbOh0dOm2njtZl2ulIt+l0bK12Og4mLCq2VevSViVIxYJIUQQdIyqL7EsSlhBIyNYf' +
   'tBhDcnPfIzOpU86vvHe/+91z8t6997snQQ/4FSKvMkiOJjBdzAhwNGYEOBozAhyNGQGOBhEBnsEcCoNsXx5UJtkzmEOgI24B' +
@@ -30,5 +33,5 @@ const LOGO_PNG_BASE64 =
   'FLEEhrEJ7ZiOWNr/5b9V/lOYEeBozAhwNGYEOBqvvIC/AWRjdQq1vjwtAAAAAElFTkSuQmCC';
 
 export const EMBEDDED_ICONS: Icon[] = [
-  { src: `data:image/png;base64,${LOGO_PNG_BASE64}`, mimeType: 'image/png', sizes: ['64x64'] }
+  { src: `data:image/png;base64,${ICON_PNG_BASE64}`, mimeType: 'image/png', sizes: ['64x64'] }
 ];

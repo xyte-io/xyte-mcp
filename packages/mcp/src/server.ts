@@ -4,7 +4,7 @@ import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './ht
 import { apiReadTool, apiWriteTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
-import { EMBEDDED_ICONS } from './logo.js';
+import { EMBEDDED_ICONS } from './embedded-icons.js';
 import { eraseTool } from './tools/types.js';
 import { VERSION } from './version.js';
 import type { Icon } from '@modelcontextprotocol/sdk/types.js';
@@ -65,15 +65,13 @@ export interface ServerHooks {
  * Build the MCP server for a given context.
  *
  * Transport-independent on purpose: `index.ts` picks a transport and hands in a
- * context. Adding a remote HTTP/OAuth transport means calling this with a
- * per-request context, with no change here or in any tool.
- *
- * `icons` is the logo; a host that serves the files passes their URLs.
+ * context. The remote HTTP/OAuth transport calls this with a per-request context
+ * and, in OAuth mode, the URLs of the icons it serves; no tool knows which one runs.
  */
 export function createServer(
   context: ToolContext,
   hooks: ServerHooks = {},
-  icons: Icon[] = EMBEDDED_ICONS
+  { icons = EMBEDDED_ICONS }: { icons?: Icon[] } = {}
 ): McpServer {
   const server = new McpServer(
     {

@@ -321,10 +321,13 @@ describe('http transport', () => {
     });
 
     expect(response.error).toBeUndefined();
-    // This mode has no configured public URL to build an icon URL from, so the logo is embedded.
+    const iconFile = readFileSync(path.resolve(import.meta.dirname, '..', 'assets', 'icons', 'xyte-64.png'));
+    // This mode has no configured public URL to build an icon URL from, so the icon is embedded:
+    // the same image the OAuth mode serves as a file.
     expect(response.result?.serverInfo).toMatchObject({
       name: 'xyte-mcp',
-      icons: [{ src: expect.stringMatching(/^data:image\/png;base64,/) }]
+      websiteUrl: 'https://xyte.io',
+      icons: [{ src: `data:image/png;base64,${iconFile.toString('base64')}`, mimeType: 'image/png', sizes: ['64x64'] }]
     });
   });
 

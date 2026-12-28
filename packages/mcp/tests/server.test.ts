@@ -75,7 +75,7 @@ describe('createServer tools and instructions', () => {
     ]);
   });
 
-  it('names itself with an embedded PNG logo and the website', async () => {
+  it('names itself with an embedded PNG icon and the website', async () => {
     const info = await withClient(createServer(testContext({})), async (client) => client.getServerVersion());
 
     expect(info).toMatchObject({ name: 'xyte-mcp', websiteUrl: 'https://xyte.io' });
@@ -89,8 +89,8 @@ describe('createServer tools and instructions', () => {
   });
 
   it('sends the icons its host passes instead of the embedded one', async () => {
-    const icons = [{ src: 'https://mcp.example/icons/logo.png', mimeType: 'image/png', sizes: ['64x64'] }];
-    const server = createServer(testContext({}), {}, icons);
+    const icons = [{ src: 'https://mcp.example/icons/xyte.png', mimeType: 'image/png', sizes: ['64x64'] }];
+    const server = createServer(testContext({}), {}, { icons });
     const info = await withClient(server, async (client) => client.getServerVersion());
 
     expect(info!.icons).toEqual(icons);

@@ -182,7 +182,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
       })
       .catch((error: unknown) => logError(`healthz: ${errorCodeOf(error)}`));
   });
-  // No auth: an AI client loads the logo as a plain image, without the user's token.
+  // No auth: an AI client loads the icon as a plain image, without the user's token.
   // Held in memory (17 KB), so a request does no file work and cannot fail on it.
   for (const { file, mimeType } of ICON_FILES) {
     const image = readFileSync(new URL(file, ICONS_DIR));
@@ -276,7 +276,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     });
   }
 
-  // Static-bearer mode has no configured public URL, so it keeps the embedded logo.
+  // Static-bearer mode has no configured public URL, so it keeps the embedded icon.
   const hostedIcons = oauth && ICON_FILES.map(({ file, ...icon }) => ({
     src: `${oauth.issuerUrl}${ICONS_PATH}/${file}`,
     ...icon
@@ -556,7 +556,7 @@ async function handleMcp(
         error_code: call.errorCode,
         duration_ms: call.durationMs
       })
-  }, hostedIcons);
+  }, { icons: hostedIcons });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true

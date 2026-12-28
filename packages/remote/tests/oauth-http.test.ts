@@ -35,6 +35,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
  */
 
 const DIST_ENTRY = path.resolve(import.meta.dirname, '..', 'dist', 'index.js');
+const iconFile = (name: string) =>
+  readFileSync(path.resolve(import.meta.dirname, '..', 'assets', 'icons', name));
 const MANAGE_CLIENT_ENTRY = path.join(path.dirname(DIST_ENTRY), 'manage-oauth-client.js');
 /** Read from the public package's manifest, not its VERSION export, so a broken version lookup cannot pass. */
 const EXPECTED_VERSION = (
@@ -638,7 +640,7 @@ describe('oauth over http, in order', () => {
     expect(events('tool_call')[0]!.connection).toBe(events('sign_in').at(-1)!.connection);
   });
 
-  it('names the logo on its own origin in initialize, and serves every icon without a token', async () => {
+  it('names the icons on its own origin in initialize, and serves every icon without a token', async () => {
     const response = await mcp(accessToken, {
       jsonrpc: '2.0',
       id: 1,
@@ -661,6 +663,7 @@ describe('oauth over http, in order', () => {
       expect(icon.headers.get('content-type')?.split(';')[0], src).toBe(mimeType);
       expect(icon.headers.get('cache-control'), src).toBe('public, max-age=86400');
       const body = Buffer.from(await icon.arrayBuffer());
+      expect(body.equals(iconFile(path.basename(src))), src).toBe(true);
       if (mimeType === 'image/png') {
         expect(`${body.readUInt32BE(16)}x${body.readUInt32BE(20)}`, src).toBe(sizes[0]);
       }
@@ -679,8 +682,10 @@ describe('oauth over http, in order', () => {
     for (const [name, value] of [['Range', 'bytes=99999-'], ['If-Match', '"x"']] as const) {
       const icon = await fetch(`${base}/icons/xyte-64.png`, { headers: { [name]: value } });
       expect(icon.status).toBe(200);
-      expect((await icon.arrayBuffer()).byteLength).toBe(Number(icon.headers.get('content-length')));
+      expect(Buffer.from(await icon.arrayBuffer()).equals(iconFile('xyte-64.png'))).toBe(true);
     }
+    // Its stderr may trail the response: give a stray line the time to show up.
+    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(stderr.slice(logged).join('')).toBe('');
   });
 

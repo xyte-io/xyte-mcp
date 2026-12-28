@@ -670,7 +670,19 @@ describe('oauth over http, in order', () => {
   it('serves nothing but the icons under /icons', async () => {
     expect((await fetch(`${base}/icons/`)).status).toBe(404);
     expect((await fetch(`${base}/icons/nope.png`)).status).toBe(404);
-    expect((await fetch(`${base}/icons/..%2fpackage.json`)).status).toBeGreaterThanOrEqual(400);
+    // Two levels up is a real file: packages/remote/package.json.
+    expect((await fetch(`${base}/icons/..%2f..%2fpackage.json`)).status).toBe(404);
+  });
+
+  it('refuses a bad icon request with its status alone, logging nothing', async () => {
+    const logged = stderr.length;
+    const badRange = await fetch(`${base}/icons/xyte-64.png`, { headers: { Range: 'bytes=99999-' } });
+    const badMatch = await fetch(`${base}/icons/xyte-64.png`, { headers: { 'If-Match': '"x"' } });
+
+    expect([badRange.status, badMatch.status]).toEqual([416, 412]);
+    expect(await badRange.text()).toBe('');
+    expect(await badMatch.text()).toBe('');
+    expect(stderr.slice(logged).join('')).toBe('');
   });
 
   it('sends the security headers on every kind of answer', async () => {

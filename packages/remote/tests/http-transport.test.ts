@@ -321,7 +321,11 @@ describe('http transport', () => {
     });
 
     expect(response.error).toBeUndefined();
-    expect(response.result?.serverInfo).toMatchObject({ name: 'xyte-mcp' });
+    // This mode has no configured public URL to build an icon URL from, so the logo is embedded.
+    expect(response.result?.serverInfo).toMatchObject({
+      name: 'xyte-mcp',
+      icons: [{ src: expect.stringMatching(/^data:image\/png;base64,/) }]
+    });
   });
 
   // Stateless: there is no session to establish, so a bare tools/list works.

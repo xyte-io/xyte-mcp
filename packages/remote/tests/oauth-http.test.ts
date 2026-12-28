@@ -638,6 +638,41 @@ describe('oauth over http, in order', () => {
     expect(events('tool_call')[0]!.connection).toBe(events('sign_in').at(-1)!.connection);
   });
 
+  it('names the logo on its own origin in initialize, and serves every icon without a token', async () => {
+    const response = await mcp(accessToken, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
+    });
+    const { result } = (await response.json()) as {
+      result: { serverInfo: { websiteUrl: string; icons: Array<{ src: string; mimeType: string; sizes: string[] }> } };
+    };
+
+    expect(result.serverInfo.websiteUrl).toBe('https://xyte.io');
+    expect(result.serverInfo.icons).toEqual([
+      { src: `${base}/icons/xyte-512.png`, mimeType: 'image/png', sizes: ['512x512'] },
+      { src: `${base}/icons/xyte-64.png`, mimeType: 'image/png', sizes: ['64x64'] },
+      { src: `${base}/icons/xyte.svg`, mimeType: 'image/svg+xml', sizes: ['any'] }
+    ]);
+    for (const { src, mimeType, sizes } of result.serverInfo.icons) {
+      const icon = await fetch(src);
+      expect(icon.status, src).toBe(200);
+      expect(icon.headers.get('content-type')?.split(';')[0], src).toBe(mimeType);
+      expect(icon.headers.get('cache-control'), src).toBe('public, max-age=86400');
+      const body = Buffer.from(await icon.arrayBuffer());
+      if (mimeType === 'image/png') {
+        expect(`${body.readUInt32BE(16)}x${body.readUInt32BE(20)}`, src).toBe(sizes[0]);
+      }
+    }
+  });
+
+  it('serves nothing but the icons under /icons', async () => {
+    expect((await fetch(`${base}/icons/`)).status).toBe(404);
+    expect((await fetch(`${base}/icons/nope.png`)).status).toBe(404);
+    expect((await fetch(`${base}/icons/..%2fpackage.json`)).status).toBeGreaterThanOrEqual(400);
+  });
+
   it('sends the security headers on every kind of answer', async () => {
     const register = (body: unknown) =>
       fetch(`${base}/register`, {
@@ -658,6 +693,7 @@ describe('oauth over http, in order', () => {
       'consent 400': await postForm('/oauth/consent', { pending: 'nope', csrf: 'nope', decision: 'approve' }),
       'callback 400': await fetch(`${base}/oauth/callback?state=nope&code=nope`, { redirect: 'manual' }),
       healthz: await fetch(`${base}/healthz`),
+      icon: await fetch(`${base}/icons/xyte-64.png`),
       'unknown path 404': await fetch(`${base}/nope`)
     };
     expect(answers['POST /mcp 200']!.status).toBe(200);

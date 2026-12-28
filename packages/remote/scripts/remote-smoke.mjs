@@ -136,6 +136,14 @@ check('GET /healthz answers without a token', async ({ base }) => {
   return 'ok';
 });
 
+check('the logo is served without a token', async ({ base }) => {
+  const response = await request(`${base}/icons/xyte-64.png`);
+  if (response.status !== 200) throw new Error(`expected 200, got ${response.status}`);
+  const type = response.headers.get('content-type');
+  if (type !== 'image/png') throw new Error(`content type is ${type}`);
+  return type;
+});
+
 check(
   'OAuth: discovery metadata names this server',
   async ({ base }) => {

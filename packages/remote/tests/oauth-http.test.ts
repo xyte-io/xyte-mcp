@@ -674,14 +674,13 @@ describe('oauth over http, in order', () => {
     expect((await fetch(`${base}/icons/..%2f..%2fpackage.json`)).status).toBe(404);
   });
 
-  it('refuses a bad icon request with its status alone, logging nothing', async () => {
+  it('answers an odd Range or If-Match with the whole icon, logging nothing', async () => {
     const logged = stderr.length;
-    const badRange = await fetch(`${base}/icons/xyte-64.png`, { headers: { Range: 'bytes=99999-' } });
-    const badMatch = await fetch(`${base}/icons/xyte-64.png`, { headers: { 'If-Match': '"x"' } });
-
-    expect([badRange.status, badMatch.status]).toEqual([416, 412]);
-    expect(await badRange.text()).toBe('');
-    expect(await badMatch.text()).toBe('');
+    for (const headers of [{ Range: 'bytes=99999-' }, { 'If-Match': '"x"' }]) {
+      const icon = await fetch(`${base}/icons/xyte-64.png`, { headers });
+      expect(icon.status).toBe(200);
+      expect((await icon.arrayBuffer()).byteLength).toBe(Number(icon.headers.get('content-length')));
+    }
     expect(stderr.slice(logged).join('')).toBe('');
   });
 

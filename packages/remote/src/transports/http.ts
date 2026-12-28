@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { Server } from 'node:http';
-import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { ipKeyGenerator, rateLimit, type RateLimitInfo } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -65,7 +65,7 @@ const MCP_PATH = '/mcp';
 const HEALTH_PATH = '/healthz';
 const ICONS_PATH = '/icons';
 /** Outside dist/, so the same path works from src/ and from dist/. */
-const ICONS_DIR = fileURLToPath(new URL('../../assets/icons', import.meta.url));
+const ICONS_DIR = new URL('../../assets/icons/', import.meta.url);
 const ICON_FILES = [
   { file: 'xyte-512.png', mimeType: 'image/png', sizes: ['512x512'] },
   { file: 'xyte-64.png', mimeType: 'image/png', sizes: ['64x64'] },
@@ -183,7 +183,13 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
       .catch((error: unknown) => logError(`healthz: ${errorCodeOf(error)}`));
   });
   // No auth: an AI client loads the logo as a plain image, without the user's token.
-  app.use(ICONS_PATH, express.static(ICONS_DIR, { maxAge: '1d', index: false, redirect: false }), refuseBadIconRequest);
+  // Held in memory (17 KB), so a request does no file work and cannot fail on it.
+  for (const { file, mimeType } of ICON_FILES) {
+    const image = readFileSync(new URL(file, ICONS_DIR));
+    app.get(`${ICONS_PATH}/${file}`, (_req, res) => {
+      res.set('Cache-Control', 'public, max-age=86400').type(mimeType).send(image);
+    });
+  }
   if (oauth) {
     if (oauth.databaseUrl) {
       store = pgStore = await PgOAuthStore.connect(
@@ -665,17 +671,6 @@ function refuseUnreadableRegistration(error: unknown, _req: Request, res: Respon
           ? [400, 'Invalid JSON']
           : [status ?? 400, 'Could not read the request body'];
   res.status(httpStatus).json({ error: 'invalid_client_metadata', error_description: description });
-}
-
-/**
- * A bad Range or If-Match on an icon: the status alone. Express's own handler would log a stack
- * trace for each one, and this route is open to anyone.
- */
-function refuseBadIconRequest(error: unknown, _req: Request, res: Response, next: NextFunction): void {
-  if (res.headersSent) return next(error);
-  const { status = 500 } = (error ?? {}) as { status?: number };
-  if (status >= 500) logError(`${status} GET ${ICONS_PATH} — could not read the file (${errorCodeOf(error)})`);
-  res.status(status).end();
 }
 
 /** An unexpected throw in the consent/callback flow; the message never reaches the browser. */

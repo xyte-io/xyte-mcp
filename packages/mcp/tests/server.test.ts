@@ -75,6 +75,27 @@ describe('createServer tools and instructions', () => {
     ]);
   });
 
+  it('names itself with an embedded PNG icon and the website', async () => {
+    const info = await withClient(createServer(testContext({})), async (client) => client.getServerVersion());
+
+    expect(info).toMatchObject({ name: 'xyte-mcp', websiteUrl: 'https://xyte.io' });
+    expect(info!.icons).toEqual([
+      { src: expect.stringMatching(/^data:image\/png;base64,/), mimeType: 'image/png', sizes: ['64x64'] }
+    ]);
+    const png = Buffer.from(info!.icons![0]!.src.split(',')[1]!, 'base64');
+    expect(png.subarray(1, 4).toString('latin1')).toBe('PNG');
+    // IHDR: width, then height.
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([64, 64]);
+  });
+
+  it('sends the icons its host passes instead of the embedded one', async () => {
+    const icons = [{ src: 'https://mcp.example/icons/xyte.png', mimeType: 'image/png', sizes: ['64x64'] }];
+    const server = createServer(testContext({}), {}, { icons });
+    const info = await withClient(server, async (client) => client.getServerVersion());
+
+    expect(info!.icons).toEqual(icons);
+  });
+
   it('lists the four tools on a write-enabled server', async () => {
     const tools = await withClient(createServer(testContext({ allowWrites: true })), (client) => client.listTools());
     expect(tools.tools.map((tool) => tool.name)).toEqual([

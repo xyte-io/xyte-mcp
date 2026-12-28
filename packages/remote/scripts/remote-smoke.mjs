@@ -7,7 +7,7 @@
  *   XYTE_MCP_HTTP_TOKEN=<token> npm run smoke:remote -- https://<app>.herokuapp.com
  *   npm run smoke:remote -- https://<app>.herokuapp.com --token-stdin
  *
- * Static-bearer mode asserts the positives (health, handshake, tool list, a
+ * Static-bearer mode asserts the positives (health, the icon, handshake, tool list, a
  * real read with the configured key) *and* the denials that fail silently
  * otherwise: no token (with rate-limit headers), wrong token, unknown path, a
  * body over the 1 MiB cap, and a mutating endpoint on a read-only server. Pass `--expect-writes` for a deploy that opted into writes
@@ -17,7 +17,7 @@
  * discovery metadata, the 401 challenge pointing at it (with rate-limit
  * headers), dynamic registration,
  * the consent page for a valid PKCE request, refusal of an unregistered
- * redirect_uri, a junk bearer, health and unknown paths. Signing in happens at
+ * redirect_uri, a junk bearer, health, the icon and unknown paths. Signing in happens at
  * hub in a browser, so the rest is verified by connecting a real client.
  *
  * The denials are the point — a server that answers everything with 200
@@ -134,6 +134,14 @@ check('GET /healthz answers without a token', async ({ base }) => {
   const response = await request(`${base}/healthz`, { method: 'GET' });
   if (response.status !== 200) throw new Error(`expected 200, got ${response.status}`);
   return 'ok';
+});
+
+check('the icon is served without a token', async ({ base }) => {
+  const response = await request(`${base}/icons/xyte-64.png`);
+  if (response.status !== 200) throw new Error(`expected 200, got ${response.status}`);
+  const type = response.headers.get('content-type');
+  if (type !== 'image/png') throw new Error(`content type is ${type}`);
+  return type;
 });
 
 check(

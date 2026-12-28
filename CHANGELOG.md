@@ -34,6 +34,8 @@
 - Hosted server (not in the npm package): `Strict-Transport-Security`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on every answer the app writes (not on the `408`, `400` or `431` that Node writes itself before the app sees the request).
 - Hosted server (not in the npm package): the consent page shows the full redirect URI, a note when it goes back to an app on the user's own computer, and a read-only line when writes are off.
 - Hosted server (not in the npm package): an unhandled promise rejection or uncaught exception, a failed HTTP listener or a boot failure other than configuration writes one `process_crash` event, without the error's message, and exits with code 1. A port already in use at boot now ends the process instead of leaving it running without listening.
+- The server sends an icon (the Xyte logo as an embedded 64x64 PNG) and its website in the `initialize` answer (`serverInfo.icons` and `websiteUrl`), for clients that show a server icon.
+- Hosted server (not in the npm package): with OAuth, `serverInfo.icons` holds URLs on the server's own origin; the files are served under `/icons/` without sign-in.
 - Hosted server (not in the npm package): the repository now also holds a hosted server (Streamable HTTP, OAuth 2.1 sign-in through the hub).
 
 ## 0.5.3

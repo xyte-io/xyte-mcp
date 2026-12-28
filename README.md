@@ -331,6 +331,7 @@ Stopping it, cutting off one organization or connection, managing OAuth clients,
 | --- | --- | --- |
 | `POST /mcp` | bearer | The MCP endpoint. The whole protocol. |
 | `GET /healthz` | none | Health probe for uptime monitors and the smoke script. In OAuth mode it also checks the token database: `503` when the database does not answer. Reveals nothing a port scan would not. |
+| `GET /icons/xyte-512.png`, `/icons/xyte-64.png`, `/icons/xyte.svg` | none | The server icon (the Xyte logo), for clients that show one. In OAuth mode `serverInfo.icons` names these files; static-bearer mode embeds a PNG there instead. |
 | `/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke`, `POST /oauth/consent`, `GET /oauth/callback` | — | OAuth mode only; the MCP SDK's auth router plus our consent page and hub's callback. |
 
 `GET` and `DELETE` on `/mcp` are `405` with `Allow: POST`, which the spec permits for a
@@ -489,9 +490,9 @@ OAuth, and no token is needed or accepted.
 
 - **OAuth:** discovery metadata, the `401` challenge pointing at it, dynamic registration,
   the consent page for a valid PKCE `/authorize`, refusal of an unregistered `redirect_uri`,
-  a junk bearer, health and unknown paths. The hub sign-in needs a browser, so verify the
+  a junk bearer, health, the icon and unknown paths. The hub sign-in needs a browser, so verify the
   rest of the flow by connecting a real client. The `401` must carry rate-limit headers.
-- **Static bearer:** health, handshake, tool list (three tools, four with `--expect-writes`), a real read with the configured key
+- **Static bearer:** health, the icon, handshake, tool list (three tools, four with `--expect-writes`), a real read with the configured key
   (organization, or partner on a partner-only deploy), and the denials: no token (with
   rate-limit headers), wrong token, unknown path, a body over 1 MiB answered `413` by the
   server itself, and — only on a server that reported itself read-only — a mutating

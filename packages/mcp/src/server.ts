@@ -4,8 +4,10 @@ import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './ht
 import { apiReadTool, apiWriteTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
+import { EMBEDDED_ICONS } from './embedded-icons.js';
 import { eraseTool } from './tools/types.js';
 import { VERSION } from './version.js';
+import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 import type { ToolContext, ToolFailure } from './context.js';
 import type { HttpClient } from './http/client.js';
 import type { AnyToolDefinition } from './tools/types.js';
@@ -63,12 +65,21 @@ export interface ServerHooks {
  * Build the MCP server for a given context.
  *
  * Transport-independent on purpose: `index.ts` picks a transport and hands in a
- * context. Adding a remote HTTP/OAuth transport means calling this with a
- * per-request context, with no change here or in any tool.
+ * context. The remote HTTP/OAuth transport calls this with a per-request context
+ * and, in OAuth mode, the URLs of the icons it serves; no tool knows which one runs.
  */
-export function createServer(context: ToolContext, hooks: ServerHooks = {}): McpServer {
+export function createServer(
+  context: ToolContext,
+  hooks: ServerHooks = {},
+  { icons = EMBEDDED_ICONS }: { icons?: Icon[] } = {}
+): McpServer {
   const server = new McpServer(
-    { name: SERVER_NAME, version: VERSION },
+    {
+      name: SERVER_NAME,
+      version: VERSION,
+      websiteUrl: 'https://xyte.io',
+      icons
+    },
     {
       instructions:
         `Xyte platform API access over ${usableEndpointCount(context.allowWrites)} public endpoints.\n\n` +

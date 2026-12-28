@@ -1,10 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { ipKeyGenerator, rateLimit, type RateLimitInfo } from 'express-rate-limit';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
 import { usableEndpointCount } from '@xyteai/mcp/catalog/catalog.js';
 import {
@@ -61,6 +63,14 @@ import { errorCodeOf, logEvent } from '../log-event.js';
 
 const MCP_PATH = '/mcp';
 const HEALTH_PATH = '/healthz';
+const ICONS_PATH = '/icons';
+/** Outside dist/, so the same path works from src/ and from dist/. */
+const ICONS_DIR = new URL('../../assets/icons/', import.meta.url);
+const ICON_FILES = [
+  { file: 'xyte-512.png', mimeType: 'image/png', sizes: ['512x512'] },
+  { file: 'xyte-64.png', mimeType: 'image/png', sizes: ['64x64'] },
+  { file: 'xyte.svg', mimeType: 'image/svg+xml', sizes: ['any'] }
+];
 const CONSENT_PATH = '/oauth/consent';
 /** Registered at hub as `<issuer>/oauth/callback`. */
 const CALLBACK_PATH = '/oauth/callback';
@@ -172,6 +182,14 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
       })
       .catch((error: unknown) => logError(`healthz: ${errorCodeOf(error)}`));
   });
+  // No auth: an AI client loads the icon as a plain image, without the user's token.
+  // Held in memory (17 KB), so a request does no file work and cannot fail on it.
+  for (const { file, mimeType } of ICON_FILES) {
+    const image = readFileSync(new URL(file, ICONS_DIR));
+    app.get(`${ICONS_PATH}/${file}`, (_req, res) => {
+      res.set('Cache-Control', 'public, max-age=86400').type(mimeType).send(image);
+    });
+  }
   if (oauth) {
     if (oauth.databaseUrl) {
       store = pgStore = await PgOAuthStore.connect(
@@ -258,6 +276,11 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
     });
   }
 
+  // Static-bearer mode has no configured public URL, so it keeps the embedded icon.
+  const hostedIcons = oauth && ICON_FILES.map(({ file, ...icon }) => ({
+    src: `${oauth.issuerUrl}${ICONS_PATH}/${file}`,
+    ...icon
+  }));
   const mcpAuth: McpAuth = { staticToken, staticContext, provider, config, upstream, oauth };
   // Identify the caller before limiting, so the budget follows the grant, not the IP.
   // Trade-off, on purpose: a throttled request still costs its token lookup, because a
@@ -378,7 +401,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
         const message = 'Invalid Request: JSON-RPC batching is not supported, send one message per request';
         return respondJsonRpcError(res, 400, -32600, message);
       }
-      void handleMcp(req, res, identity, req.body, (res.locals.arrivedAt as number) + TOOL_CALL_DEADLINE_MS);
+      void handleMcp(req, res, identity, req.body, (res.locals.arrivedAt as number) + TOOL_CALL_DEADLINE_MS, hostedIcons);
     });
   });
 
@@ -516,7 +539,8 @@ async function handleMcp(
   res: Response,
   caller: Caller,
   parsedBody: unknown,
-  deadlineAt: number
+  deadlineAt: number,
+  hostedIcons: Icon[] | undefined
 ): Promise<void> {
   const { who } = caller;
   const context = withToolCallDeadline(caller.context, deadlineAt);
@@ -532,7 +556,7 @@ async function handleMcp(
         error_code: call.errorCode,
         duration_ms: call.durationMs
       })
-  });
+  }, { icons: hostedIcons });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true

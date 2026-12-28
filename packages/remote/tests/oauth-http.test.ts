@@ -676,8 +676,8 @@ describe('oauth over http, in order', () => {
 
   it('answers an odd Range or If-Match with the whole icon, logging nothing', async () => {
     const logged = stderr.length;
-    for (const headers of [{ Range: 'bytes=99999-' }, { 'If-Match': '"x"' }]) {
-      const icon = await fetch(`${base}/icons/xyte-64.png`, { headers });
+    for (const [name, value] of [['Range', 'bytes=99999-'], ['If-Match', '"x"']] as const) {
+      const icon = await fetch(`${base}/icons/xyte-64.png`, { headers: { [name]: value } });
       expect(icon.status).toBe(200);
       expect((await icon.arrayBuffer()).byteLength).toBe(Number(icon.headers.get('content-length')));
     }

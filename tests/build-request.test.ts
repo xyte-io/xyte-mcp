@@ -3,7 +3,11 @@ import { buildRequest } from '../src/http/build-request.js';
 import { XyteError } from '../src/http/errors.js';
 import { getEndpoint } from '../src/catalog/catalog.js';
 import { testContext } from './support/context.js';
+import { createRequire } from 'node:module';
 import type { EndpointSpec } from '../src/catalog/types.js';
+
+const PACKAGE_VERSION: string = createRequire(import.meta.url)('../package.json').version;
+const EXPECTED_CLIENT = `xyte-mcp/${PACKAGE_VERSION}`;
 
 function spec(overrides: Partial<EndpointSpec> = {}): EndpointSpec {
   return {
@@ -46,6 +50,18 @@ describe('buildRequest', () => {
     // The hub rejects a "Bearer <key>" Authorization header.
     const request = buildRequest(spec(), { path: { device_id: 'abc' } }, testContext());
     expect(request.headers.Authorization).toBe('org-key-abcdef123456');
+  });
+
+  it('identifies itself to the hub as xyte-mcp on organization and partner requests', () => {
+    // The hub records this header as the originating client in the API call log.
+    const organizationRequest = buildRequest(spec(), { path: { device_id: 'abc' } }, testContext());
+    const partnerRequest = buildRequest(
+      spec({ key: 'partner.devices.getDevices', namespace: 'partner', authScope: 'partner', pathParams: [], pathTemplate: '/core/v1/partner/devices' }),
+      {},
+      testContext({ credentials: { partner: 'partner-key-abcdef123456' } })
+    );
+    expect(organizationRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
+    expect(partnerRequest.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
   });
 
   it('appends query parameters', () => {
@@ -137,6 +153,7 @@ describe('buildRequest', () => {
       testContext()
     );
     expect(request.headers['Content-Type']).toBe('application/json');
+    expect(request.headers['X-Xyte-Client']).toBe(EXPECTED_CLIENT);
     expect(request.body).toBe('{"name":"reboot"}');
   });
 

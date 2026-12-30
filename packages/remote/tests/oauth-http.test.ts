@@ -628,6 +628,8 @@ describe('oauth over http, in order', () => {
     await vi.waitFor(() => expect(events('tool_call')).toHaveLength(1));
     expect(events('tool_call')[0]).toEqual({
       event: 'tool_call',
+      request_id: headers['x-mcp-request-id'],
+      client: 'unknown',
       connection: expect.any(String),
       organization: 'org-1',
       user: 'user-1',
@@ -637,6 +639,11 @@ describe('oauth over http, in order', () => {
       outcome: 'ok',
       duration_ms: expect.any(Number)
     });
+    expect(headers['x-mcp-request-id']).toMatch(/^[0-9a-f-]{36}$/);
+    await vi.waitFor(() => expect(events('mcp_request')).toContainEqual(expect.objectContaining({
+      method: 'tools/call', request_id: headers['x-mcp-request-id'], organization: 'org-1', user: 'user-1',
+      client: 'unknown', outcome: 'ok', handled: true
+    })));
     expect(events('tool_call')[0]!.connection).toBe(events('sign_in').at(-1)!.connection);
   });
 
@@ -793,6 +800,52 @@ describe('oauth over http, in order', () => {
     expect(JSON.stringify(line)).not.toContain('caller-typed-key');
   });
 
+  it('joins concurrent identical requests by fresh IDs even if the caller supplies one', async () => {
+    const before = hub.requests.length;
+    const spoof = '404cb9a3-c89c-405c-888a-50c382aa29fa';
+    const send = async () => {
+      const answer = await fetch(base + '/mcp', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + accessToken, 'X-MCP-Request-Id': spoof,
+          Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call',
+          params: { name: 'xyte_api_read', arguments: { key: 'organization.devices.getDevices' } } })
+      });
+      expect(answer.status).toBe(200);
+      await answer.text();
+    };
+    await Promise.all([send(), send()]);
+    const ids = hub.requests.slice(before).map((call) => (call.headers as Record<string, string>)['x-mcp-request-id']);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+    expect(ids).not.toContain(spoof);
+    for (const id of ids) {
+      expect(id).toBeTruthy();
+      for (const name of ['tool_call', 'mcp_request']) {
+        await vi.waitFor(() => expect(events(name).filter((event) => event.request_id === id)).toHaveLength(1));
+      }
+    }
+  });
+
+  it('records safe field names for validation failures before a Hub request', async () => {
+    const before = hub.requests.length;
+    const missing = await loggedToolCall({ key: 'organization.devices.getDevice' });
+    expect(missing).toMatchObject({
+      reason: 'validation', validation_reason: 'missing_parameter',
+      validation_field: 'path.device_id', expected_type: 'string_or_number'
+    });
+    const unsupported = await loggedToolCall({
+      key: 'organization.devices.getDevices', query: { 'private-field': 'private-value' }
+    });
+    expect(unsupported).toMatchObject({
+      reason: 'validation', validation_reason: 'unsupported_filter', validation_field: 'query'
+    });
+    expect(hub.requests.length).toBe(before);
+    expect(JSON.stringify(events('tool_call'))).not.toMatch(/private-field|private-value/);
+  });
+
   it('401s a bearer that is no token of ours, with the challenge', async () => {
     const response = await mcp(JUNK_TOKEN, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
     expect(response.status).toBe(401);
@@ -837,6 +890,10 @@ describe('oauth over http, in order', () => {
     // The rejected call, then its retry with the refreshed token.
     const apiCalls = sent.filter((request) => String(request.url).startsWith('/core/'));
     expect(apiCalls).toHaveLength(2);
+    const ids = apiCalls.map((call) => (call.headers as Record<string, string>)['x-mcp-request-id']);
+    expect(ids[0]).toBeTruthy();
+    expect(ids[1]).toBe(ids[0]);
+    expect(refresh.headers).not.toHaveProperty('x-mcp-request-id');
     expect((apiCalls[1]!.headers as Record<string, string>)['x-mcp-rate-bucket-secret']).toBe(RATE_BUCKET_SECRET);
   });
 

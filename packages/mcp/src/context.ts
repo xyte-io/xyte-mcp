@@ -1,6 +1,6 @@
 import { createHttpClient, type HttpClient } from './http/client.js';
 import type { Credentials, ServerConfig } from './config.js';
-import type { ErrorKind } from './http/errors.js';
+import type { ErrorKind, RequestValidation } from './http/errors.js';
 
 /** Why a tool call failed, as the tool reports it for the host's log line. */
 export interface ToolFailure {
@@ -13,6 +13,7 @@ export interface ToolFailure {
    * SQLSTATE, an errno) or else its class name. The host drops one that is not an identifier.
    */
   readonly errorCode?: string;
+  readonly validation?: RequestValidation;
 }
 
 /**

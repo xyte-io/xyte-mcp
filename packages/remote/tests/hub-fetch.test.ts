@@ -43,7 +43,7 @@ describe('withRateBucketSecret', () => {
     async (url) => {
       const fetchImpl = stubFetch();
       const init = { method: 'GET', headers: { Accept: 'application/json' } };
-      await withRateBucketSecret(HUB, SECRET, fetchImpl)(url, init);
+      await withRateBucketSecret(HUB, SECRET, fetchImpl, 'test-request-id')(url, init);
       expect(fetchImpl).toHaveBeenCalledWith(url, init);
     }
   );

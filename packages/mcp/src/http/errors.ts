@@ -22,12 +22,18 @@ export const APPLICATION_PAUSED_HINT =
 /** Hub answered 429; the hosted server and stdio both pass it on without a retry. */
 export const RATE_LIMITED_HINT = 'The Xyte API rate limit was reached. Wait a minute, then try again.';
 
+/** Structured diagnostics travel separately from the message, which may quote user input. */
+export type RequestValidation =
+  | { kind: 'missing_parameter' | 'invalid_value'; pathParameter: string }
+  | { kind: 'unsupported_path' | 'unsupported_filter' | 'unsupported_body' | 'wrong_tool' };
+
 export class XyteError extends Error {
   constructor(
     readonly kind: ErrorKind,
     message: string,
     /** Commands or arguments that would resolve this, shown to the model. */
-    readonly hints: readonly string[] = []
+    readonly hints: readonly string[] = [],
+    readonly validation?: RequestValidation
   ) {
     super(message);
     this.name = 'XyteError';

@@ -6,6 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { MemoryOAuthStore } from '../src/oauth/store.js';
+import { clientClassifier } from '../src/transports/mcp-trace.js';
 import { startHttpServer } from '../src/transports/http.js';
 import { allEndpoints, listEndpoints } from '@xyteai/mcp/catalog/catalog.js';
 import { createTestSchema, listDevices, newTokenKey, serverEnv, signIn, startFakeHub } from './support/two-process.js';
@@ -175,6 +176,116 @@ afterEach(() => {
 });
 
 describe('http transport', () => {
+  it('labels only explicitly mapped grants and fails closed on ambiguous registrations', () => {
+    const classify = clientClassifier({
+      XYTE_MCP_TRACE_COPILOT_CLIENT_ID: 'ms',
+      XYTE_MCP_TRACE_CHATGPT_CLIENT_ID: 'a, b, duplicate',
+      XYTE_MCP_TRACE_CLAUDE_CLIENT_ID: 'c, duplicate'
+    });
+    expect(['ms', 'a', 'b', 'c', 'duplicate', '', 'Copilot'].map(classify))
+      .toEqual(['copilot', 'chatgpt', 'chatgpt', 'claude', 'unknown', 'unknown', 'unknown']);
+  });
+
+  it('labels Copilot using only the verified OAuth client, including rejected requests', async () => {
+    const port = await freePort();
+    const verify = vi.spyOn(XyteOAuthProvider.prototype, 'verifyAccessToken').mockImplementation(async (token) => ({
+      token, scopes: [], clientId: token === 'first' ? 'copilot-id' : 'other-id',
+      extra: { hub: { grantId: '234', accessToken: 'hub-secret', tenantId: 'org', sub: 'user' } }
+    }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const listener = await startHttpServer({
+      PORT: String(port), XYTE_MCP_ISSUER_URL: 'http://127.0.0.1:' + port,
+      XYTE_MCP_HUB_OAUTH_CLIENT_ID: 'test', XYTE_MCP_HUB_OAUTH_CLIENT_SECRET: 'secret',
+      XYTE_MCP_TRACE: '1', XYTE_MCP_TRACE_COPILOT_CLIENT_ID: 'copilot-id'
+    });
+    try {
+      for (const token of ['first', 'second']) {
+        const answer = await fetch('http://127.0.0.1:' + port + '/mcp', {
+          method: 'POST', headers: { ...MCP_HEADERS, Authorization: 'Bearer ' + token, 'User-Agent': 'Copilot' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'unknown' } })
+        });
+        expect(answer.status).toBe(200);
+        await answer.text();
+      }
+      const traces = stderr.mock.calls.map(([s]) => String(s)).filter((s) => s.startsWith('{"event":"mcp_request"'));
+      expect(traces.map((s) => JSON.parse(s))).toMatchObject([
+        { client: 'copilot', organization: 'org', user: 'user', connection: '234', handled: false, outcome: 'error' },
+        { client: 'unknown', organization: 'org', user: 'user', connection: '234', handled: false, outcome: 'error' }
+      ]);
+      expect(traces.join('')).not.toMatch(/copilot-id|hub-secret|Bearer/);
+    } finally {
+      verify.mockRestore();
+      stderr.mockRestore();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
+
+  it('records an interrupted body without logging submitted content', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    const socket = connect(Number(new URL(server.base).port), '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      socket.on('error', reject);
+      socket.on('close', () => resolve());
+      socket.resume();
+      socket.end([
+        'POST /mcp HTTP/1.1', 'Host: localhost', 'Content-Length: 512',
+        'Content-Type: application/json', 'Authorization: Bearer ' + TOKEN, '', '{"private":"truncated'
+      ].join('\r\n'));
+    });
+    await server.waitForStderr('"outcome":"aborted"');
+    expect(server.stderr.join('')).not.toContain('truncated');
+  });
+
+  it('traces rejections and real SDK replies without logging caller-controlled values', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    const secret = 'do-not-log-this-credential';
+    const url = server.base + '/mcp?query=' + secret;
+    const headers = { ...MCP_HEADERS, Authorization: 'Bearer ' + TOKEN };
+    const request = { jsonrpc: '2.0', id: secret, method: 'tools/list' };
+    expect((await fetch(url)).status).toBe(401);
+    expect((await fetch(url, { headers })).status).toBe(405);
+    expect((await fetch(url, { method: 'POST', headers, body: '{' + secret })).status).toBe(400);
+    expect((await server.post([request])).status).toBe(400);
+    expect((await fetch(url, {
+      method: 'POST', headers: { ...headers, 'MCP-Protocol-Version': '2026-01-01' },
+      body: JSON.stringify(request)
+    })).status).toBe(400);
+    await server.call(1, 'initialize', {
+      protocolVersion: '2025-06-18', clientInfo: { name: secret, version: secret }, capabilities: {}
+    });
+    expect((await server.post({ jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(202);
+    expect((await server.post(request)).status).toBe(200);
+    await server.call(2, 'resources/list');
+    await server.call(3, 'tools/call', { name: secret, arguments: { [secret]: secret } });
+    await server.call(4, 'tools/call', { name: 'xyte_api_read', arguments: { key: [secret] } });
+    await server.call(5, 'tools/call', { name: 'xyte_endpoints_list', arguments: { search: secret } });
+    const events = () => server.stderr.join('').split('\n')
+      .filter((s) => s.startsWith('{"event":') && s.endsWith('}'))
+      .map((s) => JSON.parse(s) as Record<string, unknown>);
+    const traces = () => events().filter((line) => line.event === 'mcp_request');
+    await vi.waitFor(() => expect(traces()).toHaveLength(12));
+    expect(traces()).toMatchObject([
+      { http_method: 'GET', status: 401, reason: 'missing_token' },
+      { http_method: 'GET', status: 405, reason: 'post_only' },
+      { status: 400, rpc_code: -32700, reason: 'invalid_json' },
+      { status: 400, rpc_code: -32600, reason: 'batch' },
+      { status: 400, method: 'tools/list', protocol_header: '2026-01-01', reason: 'unsupported_protocol' },
+      { method: 'initialize', requested_version: '2025-06-18', negotiated_version: '2025-06-18' },
+      { method: 'notifications/initialized', status: 202 },
+      { method: 'tools/list', tools: 'xyte_endpoints_list,xyte_endpoint_describe,xyte_api_read' },
+      { method: 'resources/list', status: 200, rpc_code: -32601 },
+      { method: 'tools/call', status: 200, tool: 'unknown', handled: false, reason: 'unknown_tool' },
+      { status: 200, tool: 'xyte_api_read', arguments: 'key:array', handled: false, reason: 'invalid_arguments' },
+      { status: 200, tool: 'xyte_endpoints_list', arguments: 'search:string', handled: true, outcome: 'ok' }
+    ]);
+    expect(traces()[0]).not.toHaveProperty('organization');
+    expect(traces()[0]).not.toHaveProperty('client');
+    expect(traces().at(-2)).toMatchObject({ validation_field: 'key', expected_type: 'string' });
+    expect(events().find((e) => e.event === 'tool_call')?.request_id).toBe(traces().at(-1)?.request_id);
+    expect(new Set(traces().map((line) => line.request_id)).size).toBe(12);
+    for (const value of [secret, TOKEN, ORG_KEY]) expect(server.stderr.join('')).not.toContain(value);
+  });
+
   it('answers the health probe without a token', async () => {
     const server = await start();
     const response = await fetch(`${server.base}/healthz`);
@@ -225,6 +336,7 @@ describe('http transport', () => {
     expect(body).not.toContain(ORG_KEY);
     // The denial log is the real leak surface: it names the request, never the bearer.
     await server.waitForStderr('401 POST /mcp');
+    expect(server.stderr.join('')).not.toContain('"event":"mcp_request"');
     const stderr = server.stderr.join('');
     expect(stderr).not.toContain(wrong);
     expect(stderr).not.toContain(TOKEN);

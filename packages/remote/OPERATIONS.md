@@ -109,10 +109,11 @@ argument. A field without a value is left out.
 
 ### Trace a support request
 
-The OAuth server traces each request to `/mcp` by default. Set `XYTE_MCP_TRACE=0` to
+The OAuth server traces requests to `/mcp` by default. Set `XYTE_MCP_TRACE=0` to
 disable transport events and propagation, or `1` to enable the events in static-bearer tests.
-The existing `tool_call` log remains available either way. See the
-[dashboard and saved queries](monitoring/README.md) for service and tenant health.
+Only the first 429 response per key per window is traced. Use router counts for total throttled traffic.
+The existing `tool_call` log remains available either way. The internal Hub support runbook links to the
+restricted dashboard configuration, collector and saved queries for service and tenant health.
 
 1. Ask for the organization, member, client and approximate time with timezone. Resolve
    the Hub IDs through Server Admin. Filter `mcp_request` by `organization` and `user`,

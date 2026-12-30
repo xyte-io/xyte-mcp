@@ -48,7 +48,14 @@ function describeRequest(trace: Trace, body: unknown): void {
   trace.tool = tool?.name ?? 'unknown';
   trace.handled ??= false;
   const args = params?.arguments;
-  if (tool && trace.reason === 'invalid_arguments') {
+  // The SDK rejects a malformed argument container before the tool schema runs.
+  if (tool && !trace.handled && trace.rpc_code === -32603 && args !== undefined &&
+      (args === null || typeof args !== 'object' || Array.isArray(args))) {
+    trace.reason = 'invalid_arguments';
+    trace.validation_reason = 'wrong_type';
+    trace.validation_field = 'arguments';
+    trace.expected_type = 'object';
+  } else if (tool && trace.reason === 'invalid_arguments') {
     const details = sdkValidation(tool.name, args);
     trace.validation_reason = details.validationReason;
     trace.validation_field = details.validationField;
@@ -76,6 +83,7 @@ export function beginTrace(req: Request, res: Response): Trace {
     accepts_sse: accept.includes('text/event-stream')
   };
   res.once('close', () => {
+    if (res.locals.suppressMcpTrace) return;
     // Diagnostics must not take down the process if an SDK/schema changes.
     try {
       describeRequest(trace, req.body);
@@ -93,8 +101,8 @@ export function beginTrace(req: Request, res: Response): Trace {
     // The SDK writes transport rejections directly, bypassing transport.send.
     if (status === 406 || status === 415) trace.rpc_code ??= -32000;
     // The SDK acknowledges notifications with 202 without executing a tool request.
-    const missingRpcId = status === 202 &&
-      (trace.method === 'initialize' || trace.method === 'tools/list' || trace.method === 'tools/call');
+    const missingRpcId = status === 202 && typeof trace.method === 'string' &&
+      trace.method !== 'unknown' && !trace.method.startsWith('notifications/');
     if (missingRpcId) trace.reason = 'missing_rpc_id';
     if (Array.isArray(req.body)) trace.reason = 'batch';
     if (trace.rpc_code === -32700) trace.reason ??= 'invalid_json';
@@ -117,6 +125,7 @@ export function observeTransport(trace: Trace, transport: StreamableHTTPServerTr
       trace.reason = 'unsupported_protocol';
       trace.rpc_code = -32000;
     }
+    if (error.message === 'Parse error: Invalid JSON') trace.rpc_code = -32700;
     if (error.message.startsWith('Parse error: Invalid JSON-RPC')) {
       trace.reason = 'invalid_envelope';
       trace.rpc_code = -32700;

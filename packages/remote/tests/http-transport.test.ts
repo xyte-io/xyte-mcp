@@ -265,9 +265,46 @@ describe('http transport', () => {
     expect(server.stderr.join('')).not.toContain('private-id');
   });
 
+  it('reports the SDK parse error on an empty POST without body framing', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    const response = await new Promise<string>((resolve, reject) => {
+      const socket = connect(Number(new URL(server.base).port), '127.0.0.1');
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => (data += chunk));
+      socket.on('error', reject);
+      socket.on('end', () => resolve(data));
+      socket.write([
+        'POST /mcp HTTP/1.1', 'Host: localhost', 'Connection: close',
+        'Content-Type: application/json', 'Accept: application/json, text/event-stream',
+        'Authorization: Bearer ' + TOKEN, '', ''
+      ].join('\r\n'));
+    });
+    expect(response).toContain('-32700');
+    await vi.waitFor(() => expect(server.events().filter((e) => e.event === 'mcp_request')).toMatchObject([
+      { status: 400, outcome: 'error', reason: 'invalid_json', rpc_code: -32700 }
+    ]));
+  });
+
+  it('reports only the expected type for invalid SDK argument containers', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    const cases = [null, 'private-argument', ['private-argument']];
+    for (const args of cases) {
+      const reply = await server.call(1, 'tools/call', { name: 'xyte_api_read', arguments: args });
+      expect(reply.error?.code).toBe(-32603);
+    }
+    await vi.waitFor(() => expect(server.events().filter((e) => e.event === 'mcp_request')).toMatchObject(
+      cases.map(() => ({
+        handled: false, outcome: 'error', rpc_code: -32603, reason: 'invalid_arguments',
+        validation_reason: 'wrong_type', validation_field: 'arguments', expected_type: 'object'
+      }))
+    ));
+    expect(server.stderr.join('')).not.toContain('private-argument');
+  });
+
   it('distinguishes acknowledged notifications from requests missing a JSON-RPC id', async () => {
     const server = await start({ XYTE_MCP_TRACE: '1' });
-    for (const method of ['notifications/initialized', 'initialize', 'tools/list', 'tools/call']) {
+    for (const method of ['notifications/initialized', 'initialize', 'ping', 'resources/list', 'tools/list', 'tools/call']) {
       const params = method === 'tools/call' ? { name: 'xyte_endpoints_list' } : {};
       expect((await server.post({ jsonrpc: '2.0', method, params })).status).toBe(202);
     }
@@ -275,6 +312,8 @@ describe('http transport', () => {
     await vi.waitFor(() => expect(server.events().filter((line) => line.event === 'mcp_request')).toMatchObject([
       { method: 'notifications/initialized', status: 202, outcome: 'ok' },
       { method: 'initialize', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
+      { method: 'ping', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
+      { method: 'resources/list', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/list', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/call', status: 202, handled: false, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/list', status: 200, outcome: 'ok' }

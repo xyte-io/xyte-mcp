@@ -319,7 +319,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // A flooded IP sees this instead of the 401 until its window ends.
   const refuseRateLimited = (req: Request, res: Response) => {
     const { used, limit, resetTime } = (req as Request & { rateLimit: RateLimitInfo }).rateLimit;
-    // Only the first refusal per key per window: a flood would otherwise log every call.
+    // Bound both structured traces and text logs to the first refusal per key per window.
+    res.locals.suppressMcpTrace = used > limit + 1;
     if (used === limit + 1) {
       const grantId = identityOf(res)?.who.connection;
       logError(`429 ${req.method} ${MCP_PATH} — rate limited (${grantId ? `grant ${grantId}` : 'per IP'})`);

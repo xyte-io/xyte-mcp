@@ -124,6 +124,81 @@ describe('listEndpoints', () => {
   });
 });
 
+describe('listEndpoints phrase search', () => {
+  const keysFor = (search: string): string[] => listEndpoints({ search }).map((endpoint) => endpoint.key);
+
+  /** The original rule, kept as the reference: the whole phrase as one substring. */
+  const substringKeys = (search: string): string[] =>
+    allEndpoints()
+      .filter((endpoint) =>
+        `${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate} ${endpoint.description ?? ''}`
+          .toLowerCase()
+          .includes(search.trim().toLowerCase())
+      )
+      .map((endpoint) => endpoint.key);
+
+  it.each([
+    ['send a command', ['organization.commands.sendCommand']],
+    ['list devices', ['organization.devices.getDevices', 'partner.devices.getDevices']],
+    ['list spaces', ['organization.spaces.getSpaces']],
+    [
+      'device history',
+      [
+        'organization.devices.getHistories',
+        'organization.devices.getDeviceDetailsHistory',
+        'partner.devices.getStateHistory',
+        'partner.devices.getStateHistoryMultiDevices'
+      ]
+    ],
+    ['reply to ticket', ['organization.tickets.sendMessage', 'partner.tickets.addComment']],
+    ['add note to device', ['organization.notes.createDeviceNote']],
+    ['remove user from group', ['organization.groups.removeUsersFromGroup']],
+    ['device telemetry', ['partner.devices.getTelemetries']],
+    ['close incident', ['organization.incidents.deleteIncident']],
+    ['open incidents', ['organization.incidents.getIncidents']]
+  ])('finds the endpoints for "%s"', (search, expected) => {
+    expect(keysFor(search)).toEqual(expect.arrayContaining(expected));
+  });
+
+  it('puts the two device lists first for "list devices", and returns only device endpoints', () => {
+    const results = listEndpoints({ search: 'list devices' });
+    expect(results.slice(0, 2).map((endpoint) => endpoint.key).sort()).toEqual([
+      'organization.devices.getDevices',
+      'partner.devices.getDevices'
+    ]);
+    const unrelated = results.filter(
+      (endpoint) =>
+        !`${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate}`.toLowerCase().includes('device')
+    );
+    expect(unrelated.map((endpoint) => endpoint.key)).toEqual([]);
+  });
+
+  it('loses no result the whole-phrase substring rule returns', () => {
+    const fragments = ['page_info', 'amount_off', '/core/v1/partner', 'read-only', 'ISO 8601', 'Requires the Store plan feature'];
+    const searches = [
+      ...allEndpoints().flatMap((endpoint) => [endpoint.title, endpoint.key]),
+      ...fragments
+    ];
+    for (const search of searches) expect(substringKeys(search), search).not.toEqual([]);
+
+    const lost = searches.flatMap((search) => {
+      const found = new Set(keysFor(search));
+      return substringKeys(search)
+        .filter((key) => !found.has(key))
+        .map((key) => `${search} -> ${key}`);
+    });
+    expect(lost).toEqual([]);
+  });
+
+  it.each(['the', 'to', 'for', 'and'])('still searches for "%s" when it is the only word', (search) => {
+    expect(keysFor(search).sort()).toEqual(substringKeys(search).sort());
+  });
+
+  it.each(['', '   '])('treats a blank search (%j) as no search', (search) => {
+    expect(listEndpoints({ search })).toEqual(listEndpoints());
+  });
+});
+
 describe('discovery helpers', () => {
   it('lists groups', () => {
     expect(listGroups('organization')).toContain('devices');

@@ -195,7 +195,27 @@ describe('listEndpoints phrase search', () => {
   });
 
   it.each(['to the', 'for a', 'from the'])('keeps the whole-phrase rule for the stop words "%s"', (search) => {
-    expect(keysFor(search)).toEqual(substringKeys(search));
+    expect(keysFor(search).sort()).toEqual(substringKeys(search).sort());
+  });
+
+  it('ranks a search made only of stop words, instead of leaving it in catalog order', () => {
+    const titles = listEndpoints({ search: 'to the' }).map((endpoint) => endpoint.title);
+    const inTitle = (title: string): boolean => /to/i.test(title) && /the/i.test(title);
+    const ranked = [...titles].sort((a, b) => Number(inTitle(b)) - Number(inTitle(a)));
+    expect(titles.length).toBeGreaterThan(1);
+    expect(titles).toEqual(ranked);
+    expect(keysFor('to the')).not.toEqual(substringKeys('to the'));
+  });
+
+  it('finds the singular for a plural in "-es"', () => {
+    expect(keysFor('ping statuses')).toEqual(['organization.edges.devices.getPingStatus']);
+    expect(keysFor('statuses')).toContain('organization.edges.devices.getPingStatus');
+  });
+
+  it('orders equally good matches by key', () => {
+    const tied = ['organization.groups.removeUsersFromGroup', 'partner.organizationTags.removeOrganizationTag'];
+    expect(new Set(tied.map((key) => getEndpoint(key)?.title.length)).size).toBe(1);
+    expect(keysFor('delete').filter((key) => tied.includes(key))).toEqual(tied);
   });
 
   it.each(['i', 'me', 'my', 'is', 'are', 'do', 'how', 'what', 'which'])('ignores the filler word "%s"', (word) => {

@@ -47,6 +47,15 @@ const RETRIED_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const isRetried = (request: HttpRequest): boolean =>
   RETRIED_METHODS.has(request.method.toUpperCase());
 
+/** Failures to connect at all, so the request never left this machine. */
+const NOT_SENT_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT']);
+
+/** fetch reports every network failure as "fetch failed" and keeps the reason in `cause`. */
+function wasNotSent(error: unknown): boolean {
+  const cause = error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined;
+  return typeof cause?.code === 'string' && NOT_SENT_CODES.has(cause.code);
+}
+
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -63,24 +72,26 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
     async request(request: HttpRequest): Promise<HttpResponse> {
       const maxAttempts = isRetried(request) ? retryAttempts + 1 : 1;
       const startedAt = performance.now();
-      let lastError: unknown;
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      for (let attempt = 1; ; attempt += 1) {
         try {
           const response = await attemptOnce(fetchImpl, request, timeoutMs);
           return { ...response, durationMs: elapsed(startedAt), attempts: attempt };
         } catch (error) {
-          lastError = error;
           const retriable =
             (error instanceof XyteHttpError && error.retriable) ||
             (error instanceof XyteError &&
               (error.kind === 'network' || error.kind === 'timeout'));
-          if (!retriable || attempt === maxAttempts) break;
+          if (!retriable || attempt === maxAttempts) {
+            if (attempt > 1 && error instanceof XyteError && !(error instanceof XyteHttpError)) {
+              const total = `(${attempt} attempts, ${elapsed(startedAt)}ms in total)`;
+              throw new XyteError(error.kind, `${error.message} ${total}`, error.hints);
+            }
+            throw error;
+          }
           await sleepImpl(retryBackoffMs * attempt);
         }
       }
-
-      throw lastError;
     }
   };
 }
@@ -122,7 +133,10 @@ async function attemptOnce(
         kind,
         kind === 'timeout'
           ? `Request to ${request.endpointKey} timed out after ${timeoutMs}ms`
-          : `Network error calling ${request.endpointKey}: ${error instanceof Error ? error.message : String(error)}`
+          : `Network error calling ${request.endpointKey}: ${error instanceof Error ? error.message : String(error)}`,
+        wasNotSent(error)
+          ? ['Xyte could not be reached, so the request was not sent. Check the connection or the hub URL.']
+          : []
       );
     }
     // The write landed: report its status rather than an unknown outcome.

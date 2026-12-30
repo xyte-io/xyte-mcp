@@ -226,6 +226,52 @@ describe('createHttpClient when the reply body is lost', () => {
     );
   });
 
+  it('times out when fetch ignores the signal and never answers', { timeout: STALL_LIMIT_MS }, async () => {
+    const client = clientWith(() => new Promise<Response>(() => undefined), { timeoutMs: 20, retryAttempts: 0 });
+    await expect(client.request(request())).rejects.toMatchObject({ kind: 'timeout' });
+  });
+
+  it('says how many attempts were made and how long they took', { timeout: STALL_LIMIT_MS }, async () => {
+    const error = await clientWith(noAnswer, { timeoutMs: 20 }).request(request()).catch((e: unknown) => e);
+    const [, attempts, total] = /timed out after 20ms \((\d) attempts, (\d+)ms in total\)$/.exec(String(error)) ?? [];
+    expect(attempts).toBe('3');
+    // Timers may fire a hair early, so stay under 3 x 20.
+    expect(Number(total)).toBeGreaterThanOrEqual(50);
+  });
+
+  it('measures the wait for a lost body, and every attempt of a retried read', { timeout: STALL_LIMIT_MS }, async () => {
+    const write = await clientWith(async () => stalledResponse(200), { timeoutMs: 30 }).request(request('POST'));
+    expect(write.bodyLost).toBe('timeout');
+    expect(write.durationMs).toBeGreaterThanOrEqual(25);
+
+    const fetchImpl = vi
+      .fn<FetchStub>()
+      .mockResolvedValueOnce(stalledResponse(200))
+      .mockResolvedValueOnce(jsonResponse(200, { ok: true }));
+    const read = await clientWith(fetchImpl, { timeoutMs: 30 }).request(request());
+    expect(read.attempts).toBe(2);
+    expect(read.durationMs).toBeGreaterThanOrEqual(25);
+  });
+
+  it.each(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'])(
+    'says a write that failed with %s was not sent',
+    async (code) => {
+      const failure = new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
+      const error = await clientWith(async () => Promise.reject(failure)).request(request('POST')).catch((e: unknown) => e);
+      expect((error as XyteError).hints.join()).toContain('was not sent');
+    }
+  );
+
+  it.each([
+    ['ECONNRESET', { code: 'ECONNRESET' }],
+    ['no cause', undefined]
+  ])('does not claim a write was not sent after %s', async (_case, cause) => {
+    const failure = new TypeError('fetch failed', { cause });
+    const error = await clientWith(async () => Promise.reject(failure)).request(request('POST')).catch((e: unknown) => e);
+    expect((error as XyteError).kind).toBe('network');
+    expect((error as XyteError).hints).toEqual([]);
+  });
+
   it('retries a GET whose body stalls, then reports the timeout', { timeout: STALL_LIMIT_MS }, async () => {
     const fetchImpl = vi.fn<FetchStub>(async (_url, init) => stalledResponse(200, init?.signal));
     const client = clientWith(fetchImpl, { timeoutMs: 20 });
@@ -453,6 +499,16 @@ describe('createHttpClient over a real socket', () => {
     await expect(client.request({ ...request(), url })).rejects.toMatchObject({ kind: 'timeout' });
     expect(closed).toBeDefined();
     await closed;
+  });
+
+  it('says the request was not sent when nothing listens on the port', async () => {
+    const url = await listen(sendPartialBody);
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    server = undefined;
+
+    const error = await createHttpClient().request({ ...request('POST'), url }).catch((e: unknown) => e);
+    expect((error as XyteError).kind).toBe('network');
+    expect((error as XyteError).hints.join()).toContain('was not sent');
   });
 
   it('retries, then reports a network error, when the server drops the socket mid-body', async () => {

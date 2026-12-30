@@ -83,7 +83,7 @@ export const endpointsListTool = defineTool({
 
     if (rows.length === 0) {
       return textResult(
-        `No endpoints matched. Search for one word, or filter by group.\n\nAvailable groups: ${listGroups().join(', ')}`,
+        `No endpoints matched. ${args.search?.trim() ? 'Search for one word, or filter by group.' : 'Drop a filter.'}\n\nAvailable groups: ${listGroups().join(', ')}`,
         structured
       );
     }

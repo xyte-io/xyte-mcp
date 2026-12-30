@@ -47,7 +47,7 @@ const outputSchema = {
   warning: z
     .string()
     .optional()
-    .describe('Set when the change was made but the content of the reply was lost.')
+    .describe('Set when Xyte accepted the change but the content of the reply was lost.')
 };
 
 export const apiCallTool = defineTool({
@@ -100,8 +100,9 @@ export const apiCallTool = defineTool({
       const data = redactValue(response.data ?? null, context.secrets);
 
       const warning = response.bodyLost
-        ? `Xyte answered ${response.status}, so the change was made, but the content of the reply ` +
-          'did not arrive. Do not send it again. Details the reply carried, such as a new id, are ' +
+        ? `Xyte answered ${response.status}, so it accepted the change, but the content of the reply ` +
+          `did not arrive (${response.bodyLost === 'timeout' ? 'it timed out' : 'the connection dropped'}). ` +
+          'Do not send it again. Details the reply carried, such as a new id, are ' +
           'unknown: read back what you need, though some may not be readable.'
         : undefined;
 
@@ -129,7 +130,8 @@ export const apiCallTool = defineTool({
  * Sends the request; a mutating call also writes one line to stderr, so an operator can tell
  * later what the agent changed. The line holds the key, method, status and duration only —
  * never the API key, the request body or the response body. `status=error` means no HTTP
- * status came back (timeout, network), so the write may still have landed.
+ * status came back (timeout, network), so the write may still have landed. `body_lost` is added
+ * when a 2xx came back but the content of the reply did not.
  */
 async function sendRequest(
   endpoint: EndpointSpec,
@@ -140,16 +142,18 @@ async function sendRequest(
 
   const startedAt = performance.now();
   let status: number | 'error' = 'error';
+  let bodyLost = '';
   try {
     const response = await context.http.request(request);
     status = response.status;
+    if (response.bodyLost) bodyLost = ` body_lost=${response.bodyLost}`;
     return response;
   } catch (error) {
     if (error instanceof XyteHttpError) status = error.status;
     throw error;
   } finally {
     const durationMs = Math.round(performance.now() - startedAt);
-    log(`write ${endpoint.key} ${endpoint.method} status=${status} duration_ms=${durationMs}`);
+    log(`write ${endpoint.key} ${endpoint.method} status=${status} duration_ms=${durationMs}${bodyLost}`);
   }
 }
 
@@ -183,12 +187,15 @@ function toErrorResult(
 
   if (isXyteError(error)) {
     const noAnswer = error.kind === 'timeout' || error.kind === 'network';
+    // The client's own hint, that the request was never sent, says more than the ones below.
     if (!noAnswer || error.hints.length) return errorResult(error.message, error.hints);
+    if (endpoint.mutating) return errorResult(error.message, [MAY_HAVE_LANDED]);
     return errorResult(error.message, [
-      endpoint.mutating
-        ? MAY_HAVE_LANDED
-        : 'This read was already tried several times. Narrow it (for example a filter or a smaller page), ' +
-          'or, if the reply is just slow, ask the user to raise XYTE_MCP_TIMEOUT_MS.'
+      'This read was already tried several times. ' +
+        (error.kind === 'timeout'
+          ? 'Narrow it (for example a filter or a smaller page), or, if the reply is just slow, ' +
+            'ask the user to raise XYTE_MCP_TIMEOUT_MS.'
+          : 'The connection to Xyte failed; check the connection or the hub URL before trying again.')
     ]);
   }
 

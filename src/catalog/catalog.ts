@@ -82,11 +82,14 @@ const textOf = (endpoint: EndpointSpec): string =>
 
 const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 
-/** Lets singular and plural match each other: "devices" looks for "device", "history" also for "histories". */
+/**
+ * Lets most singulars and plurals match each other: "devices" looks for "device", "statuses" for
+ * "status", "history" also for "histories". Words under 4 characters are left as they are.
+ */
 const formsOf = (word: string): string[] => {
   if (word.length < 4) return [word];
   const base = word.replace(/(ies|y)$/, '');
-  return base === word ? [word.replace(/s$/, '')] : [`${base}y`, `${base}ies`];
+  return base === word ? [word.replace(/(?<=s|x|z|ch|sh)es$|s$/, '')] : [`${base}y`, `${base}ies`];
 };
 
 /**
@@ -96,8 +99,10 @@ const formsOf = (word: string): string[] => {
  */
 function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpec[] {
   const phraseMatches = endpoints.filter((endpoint) => textOf(endpoint).includes(search));
-  const words = wordsOf(search).filter((word) => !STOP_WORDS.has(word));
-  if (words.length === 0) return phraseMatches;
+  const allWords = wordsOf(search);
+  const contentWords = allWords.filter((word) => !STOP_WORDS.has(word));
+  // Only stop words: nothing to look for word by word, but the phrase matches are still ranked.
+  const words = contentWords.length ? contentWords : allWords;
 
   const alternatives = words.map((word) => [word, ...(VERB_SYNONYMS.get(word) ?? [])].flatMap(formsOf));
   const hasEveryWord = (text: string): boolean =>
@@ -105,9 +110,10 @@ function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpe
 
   const nameMatches = endpoints.filter((endpoint) => hasEveryWord(nameOf(endpoint)));
   const matches = new Set([...phraseMatches, ...nameMatches]);
-  const found = matches.size
-    ? [...matches]
-    : endpoints.filter((endpoint) => hasEveryWord(textOf(endpoint)));
+  let found = phraseMatches;
+  if (contentWords.length) {
+    found = matches.size ? [...matches] : endpoints.filter((endpoint) => hasEveryWord(textOf(endpoint)));
+  }
 
   // The endpoint named in full first, then every word in the title, then in the name; then more exact title words, shorter title, key.
   return found

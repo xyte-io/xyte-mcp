@@ -6,9 +6,9 @@
 - Lost replies (DEV-9110):
   - `XYTE_MCP_TIMEOUT_MS` now covers the whole reply, not only its headers. A reply that stalled halfway used to hang the call forever. A healthy reply slower than the timeout now fails too; raise the timeout if you hit that, but keep three attempts within your MCP host's own tool-call limit.
   - A read whose connection is cut mid-reply is retried like any other network failure, instead of failing with "terminated".
-  - A write answered with success whose reply content is lost is reported as a success, with `data: null` and a new optional `warning` in the `xyte_api_call` result (details such as a new id are then unknown), and its real status in the write log.
+  - A write answered with success whose reply content is lost is reported as a success, with `data: null` and a new optional `warning` in the `xyte_api_call` result (details such as a new id are then unknown), and its real status plus `body_lost=<timeout|network>` in the write log.
   - `PUT` and `DELETE` are no longer retried; only reads are. A repeated `DELETE` that had already landed came back as 404.
-  - A write with no answer, a 5xx or a 408 says it may have gone through and to read it back first; a read with no answer says it was already tried several times, and suggests narrowing it or raising `XYTE_MCP_TIMEOUT_MS`. An HTTP error with an empty body no longer prints `undefined`.
+  - A write with no answer, a 5xx or a 408 says it may have gone through and to read it back first; a read with no answer says it was already tried several times, and suggests narrowing it or raising `XYTE_MCP_TIMEOUT_MS` after a timeout, or checking the connection or hub URL after a network failure. A request that never reached Xyte (unknown host, refused connection) says it was not sent. After retries, the error gives the number of attempts and the total time. An HTTP error with an empty body no longer prints `undefined`.
 - `xyte_endpoints_list` `search` matches words instead of one exact phrase, so "list devices" and "send a command" find their endpoints (DEV-9110). Common verbs have synonyms and the best match comes first, so a search can return more rows than before, in a different order. "list" or "show" alone returns every Get endpoint, so add a noun or a group. Everything the exact phrase matched is still returned.
 
 ## 0.5.3

@@ -93,7 +93,8 @@ export function beginTrace(req: Request, res: Response): Trace {
     // The SDK writes transport rejections directly, bypassing transport.send.
     if (status === 406 || status === 415) trace.rpc_code ??= -32000;
     // The SDK acknowledges notifications with 202 without executing a tool request.
-    const missingRpcId = status === 202 && (trace.method === 'tools/list' || trace.method === 'tools/call');
+    const missingRpcId = status === 202 &&
+      (trace.method === 'initialize' || trace.method === 'tools/list' || trace.method === 'tools/call');
     if (missingRpcId) trace.reason = 'missing_rpc_id';
     if (Array.isArray(req.body)) trace.reason = 'batch';
     if (trace.rpc_code === -32700) trace.reason ??= 'invalid_json';

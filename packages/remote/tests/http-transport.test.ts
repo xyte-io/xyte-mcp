@@ -265,15 +265,16 @@ describe('http transport', () => {
     expect(server.stderr.join('')).not.toContain('private-id');
   });
 
-  it('distinguishes acknowledged notifications from tool requests missing a JSON-RPC id', async () => {
+  it('distinguishes acknowledged notifications from requests missing a JSON-RPC id', async () => {
     const server = await start({ XYTE_MCP_TRACE: '1' });
-    for (const method of ['notifications/initialized', 'tools/list', 'tools/call']) {
+    for (const method of ['notifications/initialized', 'initialize', 'tools/list', 'tools/call']) {
       const params = method === 'tools/call' ? { name: 'xyte_endpoints_list' } : {};
       expect((await server.post({ jsonrpc: '2.0', method, params })).status).toBe(202);
     }
     await server.call(0, 'tools/list');
     await vi.waitFor(() => expect(server.events().filter((line) => line.event === 'mcp_request')).toMatchObject([
       { method: 'notifications/initialized', status: 202, outcome: 'ok' },
+      { method: 'initialize', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/list', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/call', status: 202, handled: false, reason: 'missing_rpc_id', outcome: 'error' },
       { method: 'tools/list', status: 200, outcome: 'ok' }

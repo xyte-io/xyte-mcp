@@ -105,6 +105,12 @@ class HttpHarness {
     }
   }
 
+  events(): Record<string, unknown>[] {
+    return this.stderr.join('').split('\n')
+      .filter((s) => s.startsWith('{"event":') && s.endsWith('}'))
+      .map((s) => JSON.parse(s) as Record<string, unknown>);
+  }
+
   post(body: unknown, init: { token?: string | null; path?: string } = {}): Promise<Response> {
     const { token = TOKEN, path: route = '/mcp' } = init;
     return fetch(`${this.base}${route}`, {
@@ -236,6 +242,45 @@ describe('http transport', () => {
     expect(server.stderr.join('')).not.toContain('truncated');
   });
 
+  it('records the JSON-RPC codes returned directly by the SDK transport', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    const request = { jsonrpc: '2.0', id: 'private-id', method: 'tools/list' };
+    const cases = [
+      { body: request, headers: { 'MCP-Protocol-Version': '2026-01-01' }, status: 400, code: -32000, reason: 'unsupported_protocol' },
+      { body: { ...request, jsonrpc: '1.0' }, headers: {}, status: 400, code: -32700, reason: 'invalid_envelope' },
+      { body: request, headers: { Accept: 'application/json' }, status: 406, code: -32000, reason: 'not_acceptable' },
+      { body: request, headers: { 'Content-Type': 'text/plain' }, status: 415, code: -32000, reason: 'unsupported_media_type' }
+    ] as const;
+    for (const { body, headers, status, code } of cases) {
+      const response = await fetch(server.base + '/mcp', {
+        method: 'POST', headers: { ...MCP_HEADERS, Authorization: 'Bearer ' + TOKEN, ...headers },
+        body: JSON.stringify(body)
+      });
+      expect(response.status).toBe(status);
+      expect(await response.json()).toMatchObject({ error: { code } });
+    }
+    await vi.waitFor(() => expect(server.events().filter((line) => line.event === 'mcp_request')).toMatchObject(
+      cases.map(({ status, code, reason }) => ({ status, rpc_code: code, reason, outcome: 'error' }))
+    ));
+    expect(server.stderr.join('')).not.toContain('private-id');
+  });
+
+  it('distinguishes acknowledged notifications from tool requests missing a JSON-RPC id', async () => {
+    const server = await start({ XYTE_MCP_TRACE: '1' });
+    for (const method of ['notifications/initialized', 'tools/list', 'tools/call']) {
+      const params = method === 'tools/call' ? { name: 'xyte_endpoints_list' } : {};
+      expect((await server.post({ jsonrpc: '2.0', method, params })).status).toBe(202);
+    }
+    await server.call(0, 'tools/list');
+    await vi.waitFor(() => expect(server.events().filter((line) => line.event === 'mcp_request')).toMatchObject([
+      { method: 'notifications/initialized', status: 202, outcome: 'ok' },
+      { method: 'tools/list', status: 202, reason: 'missing_rpc_id', outcome: 'error' },
+      { method: 'tools/call', status: 202, handled: false, reason: 'missing_rpc_id', outcome: 'error' },
+      { method: 'tools/list', status: 200, outcome: 'ok' }
+    ]));
+    expect(server.events().some((line) => line.event === 'tool_call')).toBe(false);
+  });
+
   it('traces rejections and real SDK replies without logging caller-controlled values', async () => {
     const server = await start({ XYTE_MCP_TRACE: '1' });
     const secret = 'do-not-log-this-credential';
@@ -259,10 +304,7 @@ describe('http transport', () => {
     await server.call(3, 'tools/call', { name: secret, arguments: { [secret]: secret } });
     await server.call(4, 'tools/call', { name: 'xyte_api_read', arguments: { key: [secret] } });
     await server.call(5, 'tools/call', { name: 'xyte_endpoints_list', arguments: { search: secret } });
-    const events = () => server.stderr.join('').split('\n')
-      .filter((s) => s.startsWith('{"event":') && s.endsWith('}'))
-      .map((s) => JSON.parse(s) as Record<string, unknown>);
-    const traces = () => events().filter((line) => line.event === 'mcp_request');
+    const traces = () => server.events().filter((line) => line.event === 'mcp_request');
     await vi.waitFor(() => expect(traces()).toHaveLength(12));
     expect(traces()).toMatchObject([
       { http_method: 'GET', status: 401, reason: 'missing_token' },
@@ -281,7 +323,7 @@ describe('http transport', () => {
     expect(traces()[0]).not.toHaveProperty('organization');
     expect(traces()[0]).not.toHaveProperty('client');
     expect(traces().at(-2)).toMatchObject({ validation_field: 'key', expected_type: 'string' });
-    expect(events().find((e) => e.event === 'tool_call')?.request_id).toBe(traces().at(-1)?.request_id);
+    expect(server.events().find((e) => e.event === 'tool_call')?.request_id).toBe(traces().at(-1)?.request_id);
     expect(new Set(traces().map((line) => line.request_id)).size).toBe(12);
     for (const value of [secret, TOKEN, ORG_KEY]) expect(server.stderr.join('')).not.toContain(value);
   });

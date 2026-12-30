@@ -90,9 +90,14 @@ export function beginTrace(req: Request, res: Response): Trace {
     if (status === 413) trace.reason = 'body_too_large';
     if (status === 415) trace.reason = 'unsupported_media_type';
     if (status === 406) trace.reason = 'not_acceptable';
+    // The SDK writes transport rejections directly, bypassing transport.send.
+    if (status === 406 || status === 415) trace.rpc_code ??= -32000;
+    // The SDK acknowledges notifications with 202 without executing a tool request.
+    const missingRpcId = status === 202 && (trace.method === 'tools/list' || trace.method === 'tools/call');
+    if (missingRpcId) trace.reason = 'missing_rpc_id';
     if (Array.isArray(req.body)) trace.reason = 'batch';
     if (trace.rpc_code === -32700) trace.reason ??= 'invalid_json';
-    const failed = status >= 400 || trace.rpc_code !== undefined || trace.is_error === true;
+    const failed = status >= 400 || trace.rpc_code !== undefined || trace.is_error === true || missingRpcId;
     logEvent('mcp_request', {
       ...trace,
       status: res.headersSent ? status : undefined,
@@ -107,8 +112,14 @@ export function beginTrace(req: Request, res: Response): Trace {
 export function observeTransport(trace: Trace, transport: StreamableHTTPServerTransport): void {
   trace.stage = 'transport';
   transport.onerror = (error) => {
-    if (error.message.startsWith('Bad Request: Unsupported protocol version')) trace.reason = 'unsupported_protocol';
-    if (error.message.startsWith('Parse error: Invalid JSON-RPC')) trace.reason = 'invalid_envelope';
+    if (error.message.startsWith('Bad Request: Unsupported protocol version')) {
+      trace.reason = 'unsupported_protocol';
+      trace.rpc_code = -32000;
+    }
+    if (error.message.startsWith('Parse error: Invalid JSON-RPC')) {
+      trace.reason = 'invalid_envelope';
+      trace.rpc_code = -32700;
+    }
   };
   const send = transport.send.bind(transport);
   transport.send = (message, options) => {

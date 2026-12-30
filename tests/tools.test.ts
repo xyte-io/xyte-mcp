@@ -107,6 +107,7 @@ describe('xyte_api_call', () => {
     const structured = result.structuredContent as { status: number; data: unknown };
     expect(structured.status).toBe(200);
     expect(structured.data).toEqual({ devices: [{ id: 'd1' }] });
+    expect(JSON.parse(result.content[0]?.text.split('\n\n').slice(1).join('\n\n') ?? '')).toEqual(structured.data);
   });
 
   it('refuses a mutating endpoint in read-only mode, without calling out', async () => {
@@ -144,6 +145,8 @@ describe('xyte_api_call', () => {
     expect(result.isError).toBeUndefined();
     const structured = JSON.parse(JSON.stringify(result.structuredContent)) as Record<string, unknown>;
     expect(structured).toHaveProperty('data', null);
+    expect(structured).not.toHaveProperty('warning');
+    expect(result.content[0]?.text).not.toContain('did not arrive');
     expect(z.object(apiCallTool.outputSchema ?? {}).safeParse(structured).success).toBe(true);
   });
 
@@ -194,6 +197,7 @@ describe('xyte_api_call', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('502');
     expect(result.content[0]?.text).not.toContain('undefined');
+    expect(result.content[0]?.text).toContain('no error body received');
   });
 
   it('never echoes the API key back, even if the API returns it', async () => {
@@ -329,6 +333,7 @@ describe('xyte_api_call write log line', () => {
       expect(text).toContain('201');
       expect(text).toMatch(/change was made/i);
       expect(text).toMatch(/(do not|don't|never)[^.]*(again|repeat)/i);
+      expect(text).toMatch(/new id, are unknown/);
 
       const structured = JSON.parse(JSON.stringify(result.structuredContent)) as Record<string, unknown>;
       expect(structured).toHaveProperty('data', null);
@@ -363,6 +368,40 @@ describe('xyte_api_call write log line', () => {
       expect(stderr).toEqual([]);
       expect(result.content[0]?.text).not.toMatch(/may have gone through/i);
       expect(result.content[0]?.text).toMatch(/try again|narrow/i);
+      expect(result.content[0]?.text).toContain('already tried several times');
+      expect(result.content[0]?.text).toContain('XYTE_MCP_TIMEOUT_MS');
+    }
+  );
+
+  it.each([
+    [WRITE_KEY, 408, true],
+    [WRITE_KEY, 502, true],
+    [DELETE_KEY, 503, true],
+    [DELETE_KEY, 422, false],
+    [READ_KEY, 503, false]
+  ])('tells whether %s answered %i may have gone through: %s', async (key, status, mayHaveLanded) => {
+    const http = stubHttp(() => new XyteHttpError(status, 'Failed', undefined, key));
+    const args = key === READ_KEY ? { key } : { key, path: { device_id: 'd1' }, confirm: key };
+    const result = await apiCallTool.handler(args, testContext({ http }));
+
+    expect(http.calls).toHaveLength(1);
+    expect(result.isError).toBe(true);
+    expect(/may have gone through/.test(result.content[0]?.text ?? '')).toBe(mayHaveLanded);
+  });
+
+  it.each([
+    ['has its own hint', new XyteError('timeout', 'no answer', ['own hint'])],
+    ['is not a lost answer', new XyteError('config', 'never sent')]
+  ])(
+    'does not say a write may have gone through when the error %s',
+    async (_case, failure) => {
+      const http = stubHttp(() => failure);
+      const args = { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } };
+      const result = await apiCallTool.handler(args, testContext({ http }));
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain([failure.message, ...failure.hints].at(-1));
+      expect(result.content[0]?.text).not.toMatch(/may have gone through/i);
     }
   );
 });

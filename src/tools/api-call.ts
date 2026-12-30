@@ -10,6 +10,8 @@ import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
 import { defineTool, errorResult, textResult } from './types.js';
 
+const MAY_HAVE_LANDED = 'The change may have gone through. Read it back before you repeat it.';
+
 const inputSchema = {
   key: z
     .string()
@@ -99,7 +101,8 @@ export const apiCallTool = defineTool({
 
       const warning = response.bodyLost
         ? `Xyte answered ${response.status}, so the change was made, but the content of the reply ` +
-          'did not arrive. Do not send it again. Read it back if you need the result.'
+          'did not arrive. Do not send it again. Details the reply carried, such as a new id, are ' +
+          'unknown: read back what you need, though some may not be readable.'
         : undefined;
 
       const structured = {
@@ -170,6 +173,7 @@ function toErrorResult(
     if (error.status === 422 || error.status === 400) {
       hints.push(`Run xyte_endpoint_describe on ${endpoint.key} to check the expected body.`);
     }
+    if (endpoint.mutating && error.retriable) hints.push(MAY_HAVE_LANDED);
     return errorResult(
       `${endpoint.key} failed: ${error.status} ${error.statusText}\n\n` +
         (body === undefined ? '(no error body received)' : JSON.stringify(body, null, 2)),
@@ -182,8 +186,9 @@ function toErrorResult(
     if (!noAnswer || error.hints.length) return errorResult(error.message, error.hints);
     return errorResult(error.message, [
       endpoint.mutating
-        ? 'The change may have gone through. Read it back before you repeat it.'
-        : 'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+        ? MAY_HAVE_LANDED
+        : 'This read was already tried several times. Narrow it (for example a filter or a smaller page), ' +
+          'or, if the reply is just slow, ask the user to raise XYTE_MCP_TIMEOUT_MS.'
     ]);
   }
 

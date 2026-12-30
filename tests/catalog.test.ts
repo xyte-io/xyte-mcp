@@ -198,6 +198,65 @@ describe('listEndpoints phrase search', () => {
     expect(keysFor(search)).toEqual(substringKeys(search));
   });
 
+  it.each(['i', 'me', 'my', 'is', 'are', 'do', 'how', 'what', 'which'])('ignores the filler word "%s"', (word) => {
+    expect(keysFor(`${word} list devices`)).toEqual(keysFor('the list devices'));
+  });
+
+  // Each row needs its synonym, its filler words or the split on underscores.
+  it.each([
+    ['show me devices', 'organization.devices.getDevices'],
+    ['show my spaces', 'organization.spaces.getSpaces'],
+    ['how do i list orders', 'partner.orders.getOrders'],
+    ['fetch devices', 'organization.devices.getDevices'],
+    ['find devices', 'organization.devices.getDevices'],
+    ['view devices', 'organization.devices.getDevices'],
+    ['add coupon', 'partner.coupons.createCoupon'],
+    ['add device', 'organization.devices.claimDevice'],
+    ['create comment', 'partner.tickets.addComment'],
+    ['remove space', 'organization.spaces.deleteSpace'],
+    ['remove user', 'organization.users.deactivateUser'],
+    ['delete tag', 'partner.organizationTags.removeOrganizationTag'],
+    ['delete user', 'organization.users.deactivateUser'],
+    ['edit device', 'organization.devices.updateDevice'],
+    ['change device', 'organization.devices.updateDevice'],
+    ['modify device', 'organization.devices.updateDevice'],
+    ['resolve incident', 'organization.incidents.deleteIncident'],
+    ['message comment', 'partner.tickets.addComment'],
+    ['get_devices', 'organization.devices.getDevices']
+  ])('puts the best match for "%s" first', (search, first) => {
+    expect(keysFor(search)[0]).toBe(first);
+  });
+
+  it.each([
+    ['close ticket', 'organization.tickets.markResolved'],
+    ['comment ticket', 'organization.tickets.sendMessage'],
+    ['device history', 'organization.devices.getHistories'],
+    ['device histories', 'organization.devices.getDeviceDetailsHistory']
+  ])('also finds, for "%s", the endpoint that words it differently', (search, key) => {
+    expect(keysFor(search)).toContain(key);
+  });
+
+  it('does not take "replaced" in a description for a reply', () => {
+    expect(getEndpoint('organization.devices.getDeviceDetailsHistory')?.description).toContain('replaced');
+    expect(keysFor('message device')).not.toContain('organization.devices.getDeviceDetailsHistory');
+  });
+
+  it('puts an endpoint named in full by its key or title first', () => {
+    for (const { key, title } of allEndpoints()) {
+      expect(keysFor(key)[0]).toBe(key);
+      expect(listEndpoints({ search: title })[0]?.title).toBe(title);
+    }
+  });
+
+  it('searches only the endpoints the other filters keep', () => {
+    const reads = listEndpoints({ search: 'device', namespace: 'partner', includeMutating: false });
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.filter((endpoint) => endpoint.namespace !== 'partner' || endpoint.mutating)).toEqual([]);
+
+    const deletes = listEndpoints({ search: 'device', group: 'notes', method: 'DELETE' });
+    expect(deletes.map((endpoint) => endpoint.key)).toEqual(['organization.notes.deleteDeviceNote']);
+  });
+
   it.each(['', '   '])('treats a blank search (%j) as no search', (search) => {
     expect(listEndpoints({ search })).toEqual(listEndpoints());
   });

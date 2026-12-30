@@ -21,7 +21,8 @@ const inputSchema = {
     .describe(
       'Words to look for, e.g. "list devices" or "send a command". Matches every word in key, ' +
         'title and path (common verbs have synonyms), or the exact phrase there or in the ' +
-        'description. Best match first.'
+        'description. Best match first. "list" or "show" alone returns every Get endpoint, so ' +
+        'add a noun or a group.'
     ),
   readOnly: z
     .boolean()

@@ -18,7 +18,8 @@ Environment:
   ${ENV.readOnly}     Set to 1 to refuse all mutating endpoints. Writes are on by default.
   ${ENV.hubUrl}            Override the hub base URL (default https://hub.xyte.io).
   ${ENV.entryUrl}          Override the entry base URL.
-  ${ENV.timeoutMs}     Per-request timeout in ms (default 15000).
+  ${ENV.timeoutMs}     Timeout in ms for each attempt, from sending the request to the last byte
+                          of the reply (default 15000). Reads get up to three attempts.
 
 Example MCP host configuration:
   {

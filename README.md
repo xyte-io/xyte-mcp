@@ -74,7 +74,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_READ_ONLY` | Set to `1` to refuse every mutating endpoint. Writes are permitted by default. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, from sending the request to the last byte of the reply. Defaults to `15000`. Reads get up to three attempts, so a read can take about three times this. |
+| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, from sending the request to the last byte of the reply. Defaults to `15000`. Reads get up to three attempts, so a read can take about three times this; all three must fit in your MCP host's own tool-call limit. |
 
 The last three are escape hatches for non-production hubs; the defaults are what you want.
 
@@ -97,9 +97,10 @@ rather than guessing.
 
 `search` takes words, such as "list devices" or "send a command". It returns the endpoints
 whose key, title and path hold every word, plus those that hold the exact phrase there or in
-the description, best match first. Small words ("a", "to") are ignored, singular and plural
+the description, best match first. Small words ("a", "to", "my") are ignored, singular and plural
 match each other, and common verbs have synonyms ("list" finds "get", "remove" finds
 "delete"). If nothing matches, the separate words are looked for in the descriptions too.
+"list" or "show" alone returns every Get endpoint, so add a noun or a `group`.
 
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
@@ -107,7 +108,9 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
 A read (`GET`) that times out, loses its connection or gets a 5xx or 408 is tried up to three
 times. A write is sent once and never repeated. If a write is answered with success but the
 content of the reply is lost on the way, the call still succeeds, with `data: null` and a
-`warning` that the change was made and must not be sent again.
+`warning` that the change was made and must not be sent again. Details the reply carried, such
+as a new id, are then unknown. A write that gets no answer, a 5xx or a 408 may still have gone
+through, and the error says to read it back first.
 
 ## Write policy
 

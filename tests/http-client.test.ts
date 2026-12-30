@@ -54,6 +54,15 @@ describe('createHttpClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('carries the status and the body of an HTTP error', async () => {
+    const client = createHttpClient({
+      fetchImpl: (async () => jsonResponse(404, { error: 'nope' })) as unknown as typeof fetch
+    });
+
+    const error = await client.request(request()).catch((e: unknown) => e);
+    expect(error).toMatchObject({ status: 404, body: { error: 'nope' } });
+  });
+
   it('retries a GET on 5xx and succeeds', async () => {
     const fetchImpl = vi
       .fn()
@@ -212,6 +221,9 @@ describe('createHttpClient when the reply body is lost', () => {
     const error = await client.request(request()).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(XyteError);
     expect((error as XyteError).kind).toBe('timeout');
+    expect((error as XyteError).message).toBe(
+      'Request to organization.devices.getDevices timed out after 20ms'
+    );
   });
 
   it('retries a GET whose body stalls, then reports the timeout', { timeout: STALL_LIMIT_MS }, async () => {
@@ -245,6 +257,29 @@ describe('createHttpClient when the reply body is lost', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
+  it.each(['HEAD', 'OPTIONS'])('treats a %s cut mid-body as a failed read, not a landed write', async (method) => {
+    const fetchImpl = vi.fn<FetchStub>(async () => cutResponse(200));
+
+    const error = await clientWith(fetchImpl).request(request(method)).catch((e: unknown) => e);
+    expect((error as XyteError).kind).toBe('network');
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['GET', [[250], [500]]],
+    ['PUT', []],
+    ['DELETE', []]
+  ])('waits longer before each repeat of a %s: %j', async (method, waits) => {
+    const sleepImpl = vi.fn(noSleep);
+    const client = createHttpClient({
+      fetchImpl: (async () => jsonResponse(503, { error: 'busy' })) as unknown as typeof fetch,
+      sleepImpl
+    });
+
+    await expect(client.request(request(method))).rejects.toBeInstanceOf(XyteHttpError);
+    expect(sleepImpl.mock.calls).toEqual(waits);
+  });
+
   // A 2xx means the write landed: repeating it could do it twice, and an error would hide it.
   it.each([
     ['POST', 201],
@@ -263,6 +298,7 @@ describe('createHttpClient when the reply body is lost', () => {
   it.each([
     ['POST', 201],
     ['PUT', 200],
+    ['PATCH', 200],
     ['DELETE', 200]
   ])(
     'resolves a %s answered %i whose body stalls, without repeating it',
@@ -283,6 +319,7 @@ describe('createHttpClient when the reply body is lost', () => {
     const error = await clientWith(fetchImpl).request(request()).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(XyteHttpError);
     expect((error as XyteHttpError).status).toBe(404);
+    expect((error as XyteHttpError).body).toBeUndefined();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
@@ -292,6 +329,7 @@ describe('createHttpClient when the reply body is lost', () => {
     const error = await clientWith(fetchImpl, { timeoutMs: 20 }).request(request()).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(XyteHttpError);
     expect((error as XyteHttpError).status).toBe(503);
+    expect((error as XyteHttpError).body).toBeUndefined();
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
@@ -301,6 +339,7 @@ describe('createHttpClient when the reply body is lost', () => {
     const error = await clientWith(fetchImpl, { timeoutMs: 20 }).request(request('POST')).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(XyteHttpError);
     expect((error as XyteHttpError).status).toBe(422);
+    expect((error as XyteHttpError).body).toBeUndefined();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 });
@@ -346,6 +385,7 @@ describe('createHttpClient retry rule', () => {
   const failures: [string, string, FetchStub][] = [
     ['a network error', 'network', () => Promise.reject(new TypeError('fetch failed'))],
     ['a timeout with no headers', 'timeout', noAnswer],
+    ['a 408', 'http', async () => new Response(null, { status: 408 })],
     ['a 503', 'http', async () => new Response(null, { status: 503 })]
   ];
 
@@ -400,6 +440,19 @@ describe('createHttpClient over a real socket', () => {
     const error = await client.request({ ...request(), url }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(XyteError);
     expect((error as XyteError).kind).toBe('timeout');
+  });
+
+  it('closes the connection of an attempt that timed out', { timeout: STALL_LIMIT_MS }, async () => {
+    let closed: Promise<void> | undefined;
+    const url = await listen((req, res) => {
+      closed = new Promise((resolve) => res.on('close', resolve));
+      sendPartialBody(req, res);
+    });
+    const client = createHttpClient({ timeoutMs: 200, retryAttempts: 0 });
+
+    await expect(client.request({ ...request(), url })).rejects.toMatchObject({ kind: 'timeout' });
+    expect(closed).toBeDefined();
+    await closed;
   });
 
   it('retries, then reports a network error, when the server drops the socket mid-body', async () => {

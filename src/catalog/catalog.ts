@@ -21,9 +21,10 @@ export interface EndpointFilter {
   includeMutating?: boolean;
 }
 
-/** Dropped from a search: they match nearly every description. */
+/** Dropped from a search: they say nothing about the endpoint, and the short ones match inside other words. */
 const STOP_WORDS = new Set([
-  'a', 'an', 'the', 'to', 'of', 'for', 'from', 'in', 'on', 'by', 'with', 'and', 'or', 'all'
+  'a', 'an', 'the', 'to', 'of', 'for', 'from', 'in', 'on', 'by', 'with', 'and', 'or', 'all',
+  'i', 'me', 'my', 'is', 'are', 'do', 'how', 'what', 'which'
 ]);
 
 /** Verbs people use -> the verbs the catalog uses for the same action. */
@@ -33,10 +34,10 @@ const VERB_SYNONYMS = new Map([
   ['fetch', ['get']],
   ['find', ['get']],
   ['view', ['get']],
-  ['add', ['create']],
+  ['add', ['create', 'claim']],
   ['create', ['add']],
-  ['remove', ['delete']],
-  ['delete', ['remove']],
+  ['remove', ['delete', 'deactivate']],
+  ['delete', ['remove', 'deactivate']],
   ['edit', ['update']],
   ['change', ['update']],
   ['modify', ['update']],
@@ -79,10 +80,14 @@ const nameOf = (endpoint: EndpointSpec): string =>
 const textOf = (endpoint: EndpointSpec): string =>
   `${nameOf(endpoint)} ${(endpoint.description ?? '').toLowerCase()}`;
 
-const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean);
+const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 
-/** Lets singular and plural match each other: "histories" and "history" both become "histor". */
-const stem = (word: string): string => (word.length < 4 ? word : word.replace(/(ies|y|s)$/, ''));
+/** Lets singular and plural match each other: "devices" looks for "device", "history" also for "histories". */
+const formsOf = (word: string): string[] => {
+  if (word.length < 4) return [word];
+  const base = word.replace(/(ies|y)$/, '');
+  return base === word ? [word.replace(/s$/, '')] : [`${base}y`, `${base}ies`];
+};
 
 /**
  * Endpoints whose key, title and path hold every word of the search (or a synonym), plus those
@@ -94,7 +99,7 @@ function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpe
   const words = wordsOf(search).filter((word) => !STOP_WORDS.has(word));
   if (words.length === 0) return phraseMatches;
 
-  const alternatives = words.map((word) => [word, ...(VERB_SYNONYMS.get(word) ?? [])].map(stem));
+  const alternatives = words.map((word) => [word, ...(VERB_SYNONYMS.get(word) ?? [])].flatMap(formsOf));
   const hasEveryWord = (text: string): boolean =>
     alternatives.every((forms) => forms.some((form) => text.includes(form)));
 
@@ -104,18 +109,20 @@ function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpe
     ? [...matches]
     : endpoints.filter((endpoint) => hasEveryWord(textOf(endpoint)));
 
-  // Every word in the title first, then in the name; then more exact title words, shorter title, key.
+  // The endpoint named in full first, then every word in the title, then in the name; then more exact title words, shorter title, key.
   return found
     .map((endpoint) => {
       const titleWords = wordsOf(endpoint.title);
       return {
         endpoint,
+        whole: [endpoint.key, endpoint.title, endpoint.pathTemplate].some((name) => name.toLowerCase() === search) ? 0 : 1,
         tier: hasEveryWord(endpoint.title.toLowerCase()) ? 0 : hasEveryWord(nameOf(endpoint)) ? 1 : 2,
         exact: words.filter((word) => titleWords.includes(word)).length
       };
     })
     .sort(
       (a, b) =>
+        a.whole - b.whole ||
         a.tier - b.tier ||
         b.exact - a.exact ||
         a.endpoint.title.length - b.endpoint.title.length ||

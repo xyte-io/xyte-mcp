@@ -1,0 +1,129 @@
+# Place behind a TLS proxy for a single app's HTTPS Logplex drain.
+secret:
+  mcp:
+    type: file
+    path: /run/secrets/hosted-mcp.json
+
+sources:
+  mcp_drain:
+    type: heroku_logs
+    address: 127.0.0.1:8088
+    auth:
+      strategy: basic
+      username: hosted-mcp
+      password: "SECRET[mcp.drain_password]"
+
+transforms:
+  mcp_events:
+    type: remap
+    inputs: [mcp_drain]
+    drop_on_abort: true
+    drop_on_error: true
+    source: |
+      if .app_name != "app" || !match(string!(.proc_id), r'^web\.[0-9]+$') { abort }
+      src, err = parse_json(string(.message) ?? "")
+      if err != null || !is_object(src) { abort }
+      src = object!(src)
+      if !includes(["mcp_request", "tool_call", "sign_in", "hub_refresh", "revoke"], src.event) { abort }
+
+      # Build a new event. Never pass the original message or envelope downstream.
+      clean = { "event": src.event }
+      for_each(src) -> |name, value| {
+        if includes(["user", "organization", "request_id"], name) && is_string(value) {
+          if match(string!(value), r'^[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12}$') {
+            clean = set!(clean, [name], value)
+          }
+        } else if includes(["status", "hub_status", "duration_ms", "rpc_code"], name) && is_integer(value) {
+          clean = set!(clean, [name], value)
+        } else if includes(["reason", "tool", "stage", "outcome", "validation_reason", "validation_field", "expected_type", "endpoint", "error_code"], name) && is_string(value) {
+          if match(string!(value), r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$') && !match(string!(value), r'^(xmcp_|xoat_|xort_)') {
+            clean = set!(clean, [name], value)
+          }
+        }
+      }
+      if is_string(src.connection) && match(string!(src.connection), r'^[0-9]{1,20}$') { clean.connection = src.connection }
+      if includes(["mcp_request", "tool_call"], src.event) && includes(["copilot", "chatgpt", "claude", "unknown"], src.client) {
+        clean.client = src.client
+      }
+      if includes(["initialize", "tools/list", "tools/call"], src.method) { clean.method = src.method }
+      if is_boolean(src.handled) { clean.handled = src.handled }
+
+      . = {
+        "applicationName": "xyte-mcp",
+        "subsystemName": "aran",
+        "timestamp": to_unix_timestamp(timestamp(.timestamp) ?? now(), unit: "milliseconds"),
+        "severity": 3,
+        "text": clean
+      }
+
+sinks:
+  coralogix:
+    type: http
+    inputs: [mcp_events]
+    uri: "https://ingress.eu1.coralogix.com/logs/v1/singles"
+    auth:
+      strategy: bearer
+      token: "SECRET[mcp.ingest_key]"
+    encoding:
+      codec: json
+    framing:
+      method: character_delimited
+      character_delimited:
+        delimiter: ","
+    batch:
+      max_bytes: 500000
+      timeout_secs: 1
+    healthcheck:
+      enabled: false
+tests:
+  - name: Drop router logs, unstructured text, malformed JSON and unknown events
+    inputs:
+      - insert_at: mcp_events
+        type: log
+        log_fields: {app_name: heroku, proc_id: router, message: '{"event":"tool_call","body":"discard"}'}
+      - insert_at: mcp_events
+        type: log
+        log_fields: {app_name: app, proc_id: run.1, message: '{"event":"tool_call"}'}
+      - insert_at: mcp_events
+        type: log
+        log_fields: {app_name: app, proc_id: web.1, message: "GET /callback?code=discard"}
+      - insert_at: mcp_events
+        type: log
+        log_fields: {app_name: app, proc_id: web.1, message: '{"event":"future","value":"discard"}'}
+    no_outputs_from: [mcp_events]
+
+  - name: Forward trace identifiers without credentials, payloads, free text or nested data
+    input:
+      insert_at: mcp_events
+      type: log
+      log_fields:
+        app_name: app
+        proc_id: web.1
+        host: discard
+        message: '{"event":"mcp_request","method":"tools/call","client":"copilot","organization":"510e2f13-2960-4a71-be86-e20570bd838b","connection":"1","user":"23e691b8-2684-4959-8bc3-6e580ed128be","request_id":"76ef1eb0-bafc-4467-870a-dc96438fba92","outcome":"error","status":200,"handled":false,"validation_reason":"wrong_type","validation_field":"query.status","token":"discard","body":"discard","email":"discard","reason":{"error":"discard"},"arguments":{"key":"discard"},"prompt":"discard"}'
+    outputs:
+      - extract_from: mcp_events
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.applicationName, "xyte-mcp")
+              assert_eq!(.text.client, "copilot")
+              assert_eq!(.text.organization, "510e2f13-2960-4a71-be86-e20570bd838b")
+              assert_eq!(.text.user, "23e691b8-2684-4959-8bc3-6e580ed128be")
+              assert_eq!(.text.request_id, "76ef1eb0-bafc-4467-870a-dc96438fba92")
+              assert_eq!(.text.handled, false)
+              assert_eq!(.text.validation_field, "query.status")
+              assert_eq!(.text.status, 200)
+              assert!(!contains(encode_json(.), "discard"))
+
+  - name: Drop sign-in client IDs and keep unassigned failures visible
+    input:
+      insert_at: mcp_events
+      type: log
+      log_fields: {app_name: app, proc_id: web.2, message: '{"event":"sign_in","outcome":"failed","reason":"expired","client":"discard"}'}
+    outputs:
+      - extract_from: mcp_events
+        conditions:
+          - type: vrl
+            source: |
+              assert_eq!(.text, {"event":"sign_in","outcome":"failed","reason":"expired"})

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `xyte_api_call` refuses `.` and `..` as a path parameter value. Before, `..` as the command ID built Cancel Command as a DELETE to the Delete Device address, with only the Cancel Command confirm.
 - Partner coupons no longer need store coupons enabled for the partner; the Store plan feature alone gates them (hub xyte-io/server#10278, DEV-8685). Catalog descriptions of the coupons, organization tags and Get Organizations endpoints updated to match; the coupon loop's `gates` check now expects the 403 from a partner without the Store plan feature (`XYTE_LOOP_NO_COUPONS_PARTNER_KEY`). An existing `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` set up for a partner with the Store plan feature but store coupons off must now point at a partner without the Store plan feature, or the check fails. The check also asserts the 403 body names the pricing plan, so a read-only key no longer passes it.
 - Lost replies (DEV-9110):
   - `XYTE_MCP_TIMEOUT_MS` now covers the whole reply, not only its headers. A reply that stalled halfway used to hang the call forever. A healthy reply slower than the timeout now fails too; raise the timeout if you hit that, but keep three attempts within your MCP host's own tool-call limit.

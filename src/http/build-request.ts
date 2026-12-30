@@ -98,6 +98,9 @@ export function buildRequest(
   };
 }
 
+const PATH_VALUE_HINT =
+  'Use a value from a list or get call, the endpoint description or the user; do not guess one.';
+
 function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
   return endpoint.pathTemplate.replace(/:(\w+)/g, (_match, name: string) => {
     const value = pathArgs[name];
@@ -105,7 +108,17 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
     if (!text) {
       throw new XyteError(
         'validation',
-        `${endpoint.key}: path parameter "${name}" is empty.`
+        `${endpoint.key}: path parameter "${name}" is empty.`,
+        [PATH_VALUE_HINT]
+      );
+    }
+    // encodeURIComponent leaves dots alone and URL parsing resolves "." and ".." as path
+    // segments, so either would send the call to a different endpoint than the one checked.
+    if (text === '.' || text === '..') {
+      throw new XyteError(
+        'validation',
+        `${endpoint.key}: path parameter "${name}" cannot be "${text}".`,
+        [PATH_VALUE_HINT]
       );
     }
     return encodeURIComponent(text);

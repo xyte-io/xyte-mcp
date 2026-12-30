@@ -15,6 +15,8 @@ export interface HttpResponse {
   durationMs: number;
   attempts: number;
   data: unknown;
+  /** Set when a write was answered 2xx but its reply body never fully arrived, and why. */
+  bodyLost?: 'timeout' | 'network';
 }
 
 export interface HttpClient {
@@ -22,6 +24,7 @@ export interface HttpClient {
 }
 
 export interface HttpClientOptions {
+  /** Per attempt, from sending the request to the last byte of the reply. */
   timeoutMs?: number;
   retryAttempts?: number;
   retryBackoffMs?: number;
@@ -35,10 +38,14 @@ const DEFAULT_RETRY_ATTEMPTS = 2;
 const DEFAULT_RETRY_BACKOFF_MS = 250;
 
 /**
- * Retrying a non-idempotent method can duplicate a side effect — send a command
- * twice, create two records. Only methods that are safe to repeat get retries.
+ * Only reads are retried. Repeating a write can duplicate a side effect — send a
+ * command twice, create two records — or hide one: a DELETE that landed answers
+ * its repeat with 404.
  */
-const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS']);
+const RETRIED_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+const isRetried = (request: HttpRequest): boolean =>
+  RETRIED_METHODS.has(request.method.toUpperCase());
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -54,9 +61,7 @@ export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
 
   return {
     async request(request: HttpRequest): Promise<HttpResponse> {
-      const maxAttempts = IDEMPOTENT_METHODS.has(request.method.toUpperCase())
-        ? retryAttempts + 1
-        : 1;
+      const maxAttempts = isRetried(request) ? retryAttempts + 1 : 1;
       const startedAt = performance.now();
       let lastError: unknown;
 
@@ -90,29 +95,44 @@ async function attemptOnce(
   timeoutMs: number
 ): Promise<Omit<HttpResponse, 'durationMs' | 'attempts'>> {
   const controller = new AbortController();
+  // One timer covers the headers and the body. Racing it means the attempt ends on time
+  // even if a body read ignores the signal.
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason));
+  });
 
-  let response: Response;
+  let response: Response | undefined;
+  let data: unknown;
   try {
-    response = await fetchImpl(request.url, {
-      method: request.method,
-      headers: request.headers,
-      ...(request.body === undefined ? {} : { body: request.body }),
-      signal: controller.signal
-    });
+    response = await Promise.race([
+      fetchImpl(request.url, {
+        method: request.method,
+        headers: request.headers,
+        ...(request.body === undefined ? {} : { body: request.body }),
+        signal: controller.signal
+      }),
+      aborted
+    ]);
+    data = await Promise.race([parseBody(response), aborted]);
   } catch (error) {
-    if (controller.signal.aborted) {
-      throw new XyteError('timeout', `Request to ${request.endpointKey} timed out after ${timeoutMs}ms`);
+    const kind = controller.signal.aborted ? 'timeout' : 'network';
+    if (!response || (response.ok && isRetried(request))) {
+      throw new XyteError(
+        kind,
+        kind === 'timeout'
+          ? `Request to ${request.endpointKey} timed out after ${timeoutMs}ms`
+          : `Network error calling ${request.endpointKey}: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
-    throw new XyteError(
-      'network',
-      `Network error calling ${request.endpointKey}: ${error instanceof Error ? error.message : String(error)}`
-    );
+    // The write landed: report its status rather than an unknown outcome.
+    if (response.ok) {
+      return { status: response.status, statusText: response.statusText, data: undefined, bodyLost: kind };
+    }
+    // An error status is still the answer; it is thrown below without its body.
   } finally {
     clearTimeout(timer);
   }
-
-  const data = await parseBody(response);
 
   if (!response.ok) {
     throw new XyteHttpError(response.status, response.statusText, data, request.endpointKey);

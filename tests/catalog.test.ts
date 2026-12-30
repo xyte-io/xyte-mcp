@@ -194,6 +194,10 @@ describe('listEndpoints phrase search', () => {
     expect(keysFor(search).sort()).toEqual(substringKeys(search).sort());
   });
 
+  it.each(['to the', 'for a', 'from the'])('keeps the whole-phrase rule for the stop words "%s"', (search) => {
+    expect(keysFor(search)).toEqual(substringKeys(search));
+  });
+
   it.each(['', '   '])('treats a blank search (%j) as no search', (search) => {
     expect(listEndpoints({ search })).toEqual(listEndpoints());
   });

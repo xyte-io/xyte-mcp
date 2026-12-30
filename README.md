@@ -74,7 +74,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_READ_ONLY` | Set to `1` to refuse every mutating endpoint. Writes are permitted by default. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. |
+| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, from sending the request to the last byte of the reply. Defaults to `15000`. Reads get up to three attempts, so a read can take about three times this. |
 
 The last three are escape hatches for non-production hubs; the defaults are what you want.
 
@@ -87,7 +87,7 @@ the upgrade. Where the two disagree, the restrictive one wins. New configuration
 
 | Tool | What it does |
 | --- | --- |
-| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search` (matches key, title, path and description), `readOnly`. Returns compact rows. |
+| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search`, `readOnly`. Returns compact rows. |
 | `xyte_endpoint_describe` | Full contract for one endpoint: path params, query params, body shape, required credential. |
 | `xyte_api_call` | Invoke an endpoint by key with `path`, `query` and `body`. |
 
@@ -95,8 +95,19 @@ The intended sequence is list → describe → call. Endpoint keys are stable id
 as `organization.devices.getDevices`; the server rejects unknown keys with suggestions
 rather than guessing.
 
+`search` takes words, such as "list devices" or "send a command". It returns the endpoints
+whose key, title and path hold every word, plus those that hold the exact phrase there or in
+the description, best match first. Small words ("a", "to") are ignored, singular and plural
+match each other, and common verbs have synonyms ("list" finds "get", "remove" finds
+"delete"). If nothing matches, the separate words are looked for in the descriptions too.
+
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
+
+A read (`GET`) that times out, loses its connection or gets a 5xx or 408 is tried up to three
+times. A write is sent once and never repeated. If a write is answered with success but the
+content of the reply is lost on the way, the call still succeeds, with `data: null` and a
+`warning` that the change was made and must not be sent again.
 
 ## Write policy
 
@@ -126,7 +137,7 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
   `[xyte-mcp] write <key> <METHOD> status=<code> duration_ms=<n>` — so you can tell later
   what an agent changed. It never holds the API key or a request or response body.
   `status=error` means no HTTP status came back (timeout, network), so the write may still
-  have landed.
+  have landed. A write whose status arrived but whose reply content was lost logs that status.
 
 `xyte_api_call`'s MCP annotations (`readOnlyHint`, `destructiveHint`) follow the live
 configuration, so a host prompts according to what the server can actually do.

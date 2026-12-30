@@ -15,11 +15,37 @@ export interface EndpointFilter {
   namespace?: Namespace;
   group?: string;
   method?: HttpMethod;
-  /** Case-insensitive substring match over key, title and path. */
+  /** Words to look for; see `searchEndpoints`. Best match first. */
   search?: string;
   /** When false, mutating endpoints are omitted. */
   includeMutating?: boolean;
 }
+
+/** Dropped from a search: they match nearly every description. */
+const STOP_WORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'for', 'from', 'in', 'on', 'by', 'with', 'and', 'or', 'all'
+]);
+
+/** Verbs people use -> the verbs the catalog uses for the same action. */
+const VERB_SYNONYMS = new Map([
+  ['list', ['get']],
+  ['show', ['get']],
+  ['fetch', ['get']],
+  ['find', ['get']],
+  ['view', ['get']],
+  ['add', ['create']],
+  ['create', ['add']],
+  ['remove', ['delete']],
+  ['delete', ['remove']],
+  ['edit', ['update']],
+  ['change', ['update']],
+  ['modify', ['update']],
+  ['resolve', ['close']],
+  ['close', ['resolve']],
+  ['reply', ['comment', 'message']],
+  ['comment', ['reply', 'message']],
+  ['message', ['reply', 'comment']]
+]);
 
 export function getEndpoint(key: string): EndpointSpec | undefined {
   return BY_KEY.get(key);
@@ -37,18 +63,65 @@ export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
   const search = filter.search?.trim().toLowerCase();
   const group = filter.group?.trim().toLowerCase();
 
-  return ENDPOINTS.filter((endpoint) => {
+  const endpoints = ENDPOINTS.filter((endpoint) => {
     if (filter.namespace && endpoint.namespace !== filter.namespace) return false;
     if (group && endpoint.group.toLowerCase() !== group) return false;
     if (filter.method && endpoint.method !== filter.method) return false;
     if (filter.includeMutating === false && endpoint.mutating) return false;
-    if (search) {
-      const haystack =
-        `${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate} ${endpoint.description ?? ''}`.toLowerCase();
-      if (!haystack.includes(search)) return false;
-    }
     return true;
   });
+  return search ? searchEndpoints(endpoints, search) : endpoints;
+}
+
+const nameOf = (endpoint: EndpointSpec): string =>
+  `${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate}`.toLowerCase();
+
+const textOf = (endpoint: EndpointSpec): string =>
+  `${nameOf(endpoint)} ${(endpoint.description ?? '').toLowerCase()}`;
+
+const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9_]+/).filter(Boolean);
+
+/** Lets singular and plural match each other: "histories" and "history" both become "histor". */
+const stem = (word: string): string => (word.length < 4 ? word : word.replace(/(ies|y|s)$/, ''));
+
+/**
+ * Endpoints whose key, title and path hold every word of the search (or a synonym), plus those
+ * that hold the whole phrase anywhere. Descriptions are long and match common words, so their
+ * separate words count only when that finds nothing. `search` is trimmed and lower-case.
+ */
+function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpec[] {
+  const phraseMatches = endpoints.filter((endpoint) => textOf(endpoint).includes(search));
+  const words = wordsOf(search).filter((word) => !STOP_WORDS.has(word));
+  if (words.length === 0) return phraseMatches;
+
+  const alternatives = words.map((word) => [word, ...(VERB_SYNONYMS.get(word) ?? [])].map(stem));
+  const hasEveryWord = (text: string): boolean =>
+    alternatives.every((forms) => forms.some((form) => text.includes(form)));
+
+  const nameMatches = endpoints.filter((endpoint) => hasEveryWord(nameOf(endpoint)));
+  const matches = new Set([...phraseMatches, ...nameMatches]);
+  const found = matches.size
+    ? [...matches]
+    : endpoints.filter((endpoint) => hasEveryWord(textOf(endpoint)));
+
+  // Every word in the title first, then in the name; then more exact title words, shorter title, key.
+  return found
+    .map((endpoint) => {
+      const titleWords = wordsOf(endpoint.title);
+      return {
+        endpoint,
+        tier: hasEveryWord(endpoint.title.toLowerCase()) ? 0 : hasEveryWord(nameOf(endpoint)) ? 1 : 2,
+        exact: words.filter((word) => titleWords.includes(word)).length
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.tier - b.tier ||
+        b.exact - a.exact ||
+        a.endpoint.title.length - b.endpoint.title.length ||
+        a.endpoint.key.localeCompare(b.endpoint.key)
+    )
+    .map(({ endpoint }) => endpoint);
 }
 
 /** Distinct `group` values, for discovery and error messages. */

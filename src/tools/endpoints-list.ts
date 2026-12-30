@@ -18,7 +18,11 @@ const inputSchema = {
   search: z
     .string()
     .optional()
-    .describe('Case-insensitive substring match over key, title, path and description.'),
+    .describe(
+      'Words to look for, e.g. "list devices" or "send a command". Matches every word in key, ' +
+        'title and path (common verbs have synonyms), or the exact phrase there or in the ' +
+        'description. Best match first.'
+    ),
   readOnly: z
     .boolean()
     .optional()
@@ -78,7 +82,7 @@ export const endpointsListTool = defineTool({
 
     if (rows.length === 0) {
       return textResult(
-        `No endpoints matched.\n\nAvailable groups: ${listGroups().join(', ')}`,
+        `No endpoints matched. Search for one word, or filter by group.\n\nAvailable groups: ${listGroups().join(', ')}`,
         structured
       );
     }

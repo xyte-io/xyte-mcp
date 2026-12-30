@@ -41,7 +41,11 @@ const outputSchema = {
   method: z.string(),
   status: z.number(),
   durationMs: z.number(),
-  data: z.unknown()
+  data: z.unknown(),
+  warning: z
+    .string()
+    .optional()
+    .describe('Set when the change was made but the content of the reply was lost.')
 };
 
 export const apiCallTool = defineTool({
@@ -93,21 +97,27 @@ export const apiCallTool = defineTool({
       // A 204 has no body; null keeps `data` in the structured result, which the output schema requires.
       const data = redactValue(response.data ?? null, context.secrets);
 
+      const warning = response.bodyLost
+        ? `Xyte answered ${response.status}, so the change was made, but the content of the reply ` +
+          'did not arrive. Do not send it again. Read it back if you need the result.'
+        : undefined;
+
       const structured = {
         key: endpoint.key,
         method: endpoint.method,
         status: response.status,
         durationMs: response.durationMs,
-        data
+        data,
+        ...(warning ? { warning } : {})
       };
 
       return textResult(
         `${endpoint.method} ${endpoint.key} -> ${response.status} (${response.durationMs}ms)\n\n` +
-          `${JSON.stringify(data, null, 2)}`,
+          (warning ?? JSON.stringify(data, null, 2)),
         structured
       );
     } catch (error) {
-      return toErrorResult(error, endpoint.key, context.secrets);
+      return toErrorResult(error, endpoint, context.secrets);
     }
   }
 });
@@ -142,7 +152,7 @@ async function sendRequest(
 
 function toErrorResult(
   error: unknown,
-  endpointKey: string,
+  endpoint: EndpointSpec,
   secrets: readonly string[]
 ): ReturnType<typeof errorResult> {
   if (error instanceof XyteHttpError) {
@@ -158,18 +168,25 @@ function toErrorResult(
       hints.push('Check the path parameter values — the resource may not exist.');
     }
     if (error.status === 422 || error.status === 400) {
-      hints.push(`Run xyte_endpoint_describe on ${endpointKey} to check the expected body.`);
+      hints.push(`Run xyte_endpoint_describe on ${endpoint.key} to check the expected body.`);
     }
     return errorResult(
-      `${endpointKey} failed: ${error.status} ${error.statusText}\n\n${JSON.stringify(body, null, 2)}`,
+      `${endpoint.key} failed: ${error.status} ${error.statusText}\n\n` +
+        (body === undefined ? '(no error body received)' : JSON.stringify(body, null, 2)),
       hints
     );
   }
 
   if (isXyteError(error)) {
-    return errorResult(error.message, error.hints);
+    const noAnswer = error.kind === 'timeout' || error.kind === 'network';
+    if (!noAnswer || error.hints.length) return errorResult(error.message, error.hints);
+    return errorResult(error.message, [
+      endpoint.mutating
+        ? 'The change may have gone through. Read it back before you repeat it.'
+        : 'Wait a few seconds and try again, or narrow the request (for example a filter or a smaller page).'
+    ]);
   }
 
   const message = error instanceof Error ? error.message : String(error);
-  return errorResult(`${endpointKey} failed: ${redactValue(message, secrets) as string}`);
+  return errorResult(`${endpoint.key} failed: ${redactValue(message, secrets) as string}`);
 }

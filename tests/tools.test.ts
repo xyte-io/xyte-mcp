@@ -3,12 +3,15 @@ import { z } from 'zod';
 import { apiCallTool } from '../src/tools/api-call.js';
 import { endpointDescribeTool } from '../src/tools/endpoint-describe.js';
 import { endpointsListTool } from '../src/tools/endpoints-list.js';
+import { createHttpClient } from '../src/http/client.js';
 import { XyteError, XyteHttpError } from '../src/http/errors.js';
 import { REDACTED } from '../src/redact.js';
 import { stubHttp, testContext } from './support/context.js';
 
 const READ_KEY = 'organization.devices.getDevices';
 const WRITE_KEY = 'organization.commands.sendCommand';
+const PUT_KEY = 'organization.groups.updateGroup';
+const DELETE_KEY = 'organization.devices.deleteDevice';
 
 describe('xyte_endpoints_list', () => {
   it('returns compact rows and a total', async () => {
@@ -35,6 +38,26 @@ describe('xyte_endpoints_list', () => {
     expect(result.isError).toBeUndefined();
     expect(result.content[0]?.text).toContain('No endpoints matched');
     expect(result.content[0]?.text).toContain('devices');
+    expect(result.content[0]?.text).toContain('Search for one word');
+  });
+
+  it.each([{}, { search: ' ' }])('gives no search advice when nothing was searched (%j)', async (search) => {
+    const result = await endpointsListTool.handler({ group: 'zzzznope', ...search }, testContext());
+    expect(result.content[0]?.text).toContain('No endpoints matched');
+    expect(result.content[0]?.text).not.toContain('Search for one word');
+  });
+
+  it('tells the agent how search works', () => {
+    const description = endpointsListTool.inputSchema?.search?.description;
+    expect(description).toContain('Matches every word');
+    expect(description).toContain('Best match first');
+  });
+
+  it('finds an endpoint from a phrase, not only an exact substring', async () => {
+    const result = await endpointsListTool.handler({ search: 'send a command' }, testContext());
+    const structured = result.structuredContent as { endpoints: { key: string }[] };
+    expect(structured.endpoints.map((row) => row.key)).toContain(WRITE_KEY);
+    expect(result.content[0]?.text).toContain(WRITE_KEY);
   });
 
   it('is annotated read-only', () => {
@@ -99,6 +122,7 @@ describe('xyte_api_call', () => {
     const structured = result.structuredContent as { status: number; data: unknown };
     expect(structured.status).toBe(200);
     expect(structured.data).toEqual({ devices: [{ id: 'd1' }] });
+    expect(JSON.parse(result.content[0]?.text.split('\n\n').slice(1).join('\n\n') ?? '')).toEqual(structured.data);
   });
 
   it('refuses a mutating endpoint in read-only mode, without calling out', async () => {
@@ -136,6 +160,8 @@ describe('xyte_api_call', () => {
     expect(result.isError).toBeUndefined();
     const structured = JSON.parse(JSON.stringify(result.structuredContent)) as Record<string, unknown>;
     expect(structured).toHaveProperty('data', null);
+    expect(structured).not.toHaveProperty('warning');
+    expect(result.content[0]?.text).not.toContain('did not arrive');
     expect(z.object(apiCallTool.outputSchema ?? {}).safeParse(structured).success).toBe(true);
   });
 
@@ -178,6 +204,15 @@ describe('xyte_api_call', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('401');
     expect(result.content[0]?.text).toContain('revoked');
+  });
+
+  it('does not print "undefined" for an HTTP error with no body', async () => {
+    const http = stubHttp(() => new XyteHttpError(502, 'Bad Gateway', undefined, READ_KEY));
+    const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('502');
+    expect(result.content[0]?.text).not.toContain('undefined');
+    expect(result.content[0]?.text).toContain('no error body received');
   });
 
   it('never echoes the API key back, even if the API returns it', async () => {
@@ -294,4 +329,119 @@ describe('xyte_api_call write log line', () => {
     expect(invalid.content[0]?.text).toContain('device_id');
     expect(stderr).toEqual([]);
   });
+
+  it.each(['timeout', 'network'] as const)(
+    'reports a write whose reply body was lost (%s) as accepted, and warns against repeating it',
+    async (bodyLost) => {
+      const lostReply = { status: 201, statusText: 'Created', data: undefined, bodyLost };
+      const http = stubHttp(() => lostReply);
+      const result = await apiCallTool.handler(
+        { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
+        testContext({ http })
+      );
+
+      expect(result.isError).toBeUndefined();
+      expect(stderr).toHaveLength(1);
+      expect(stderr[0]).toMatch(new RegExp(` POST status=201 duration_ms=\\d+ body_lost=${bodyLost}\\n$`));
+
+      const text = result.content[0]?.text;
+      expect(text).toContain('201');
+      expect(text).toMatch(/accepted the change/i);
+      expect(text).toContain(bodyLost === 'timeout' ? 'it timed out' : 'the connection dropped');
+      expect(text).toMatch(/(do not|don't|never)[^.]*(again|repeat)/i);
+      expect(text).toMatch(/new id, are unknown/);
+
+      const structured = JSON.parse(JSON.stringify(result.structuredContent)) as Record<string, unknown>;
+      expect(structured).toHaveProperty('data', null);
+      expect(structured.warning).toEqual(expect.any(String));
+      // Hosts validate against the declared schema, which must therefore name `warning`.
+      expect(z.strictObject(apiCallTool.outputSchema ?? {}).safeParse(structured).success).toBe(true);
+    }
+  );
+
+  it.each([
+    ['timeout', () => new ReadableStream<Uint8Array>({})],
+    ['network', () => new ReadableStream<Uint8Array>({ start: (c) => c.error(new TypeError('terminated')) })]
+  ] as const)('warns and logs body_lost=%s through the real client', async (reason, body) => {
+    const http = createHttpClient({
+      fetchImpl: async () => new Response(body(), { status: 201, statusText: 'Created' }),
+      timeoutMs: 20
+    });
+    const result = await apiCallTool.handler(
+      { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
+      testContext({ http })
+    );
+
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({ status: 201, data: null, warning: expect.any(String) });
+    expect(stderr).toHaveLength(1);
+    expect(stderr[0]).toMatch(new RegExp(` POST status=201 duration_ms=\\d+ body_lost=${reason}\\n$`));
+  });
+
+  it.each([
+    ['POST', 'timeout', { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } }],
+    ['POST', 'network', { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } }],
+    ['PUT', 'timeout', { key: PUT_KEY, path: { id: 'g1' }, body: { name: 'g' } }],
+    ['PUT', 'network', { key: PUT_KEY, path: { id: 'g1' }, body: { name: 'g' } }],
+    ['DELETE', 'timeout', { key: DELETE_KEY, path: { device_id: 'd1' }, confirm: DELETE_KEY }],
+    ['DELETE', 'network', { key: DELETE_KEY, path: { device_id: 'd1' }, confirm: DELETE_KEY }]
+  ] as const)('says a %s with no answer (%s) may have gone through', async (method, kind, args) => {
+    const http = stubHttp(() => new XyteError(kind, 'no answer'));
+    const result = await apiCallTool.handler(args, testContext({ http }));
+
+    expect(result.isError).toBe(true);
+    expect(stderr).toHaveLength(1);
+    expect(stderr[0]).toMatch(new RegExp(` ${method} status=error duration_ms=\\d+\\n$`));
+    expect(result.content[0]?.text).toMatch(/may have gone through/i);
+  });
+
+  it.each([
+    ['timeout', 'XYTE_MCP_TIMEOUT_MS', 'hub URL'],
+    ['network', 'hub URL', 'XYTE_MCP_TIMEOUT_MS']
+  ] as const)(
+    'gives a failed read (%s) the advice that fits, and logs nothing',
+    async (kind, advice, otherAdvice) => {
+      const http = stubHttp(() => new XyteError(kind, 'no answer'));
+      const result = await apiCallTool.handler({ key: READ_KEY }, testContext({ http }));
+
+      expect(result.isError).toBe(true);
+      expect(stderr).toEqual([]);
+      expect(result.content[0]?.text).not.toMatch(/may have gone through/i);
+      expect(result.content[0]?.text).toContain('already tried several times');
+      expect(result.content[0]?.text).toContain(advice);
+      expect(result.content[0]?.text).not.toContain(otherAdvice);
+    }
+  );
+
+  it.each([
+    [WRITE_KEY, 408, true],
+    [WRITE_KEY, 502, true],
+    [DELETE_KEY, 503, true],
+    [DELETE_KEY, 422, false],
+    [READ_KEY, 503, false]
+  ])('tells whether %s answered %i may have gone through: %s', async (key, status, mayHaveLanded) => {
+    const http = stubHttp(() => new XyteHttpError(status, 'Failed', undefined, key));
+    const args = key === READ_KEY ? { key } : { key, path: { device_id: 'd1' }, confirm: key };
+    const result = await apiCallTool.handler(args, testContext({ http }));
+
+    expect(http.calls).toHaveLength(1);
+    expect(result.isError).toBe(true);
+    expect(/may have gone through/.test(result.content[0]?.text ?? '')).toBe(mayHaveLanded);
+  });
+
+  it.each([
+    ['has its own hint', new XyteError('timeout', 'no answer', ['own hint'])],
+    ['is not a lost answer', new XyteError('config', 'never sent')]
+  ])(
+    'does not say a write may have gone through when the error %s',
+    async (_case, failure) => {
+      const http = stubHttp(() => failure);
+      const args = { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } };
+      const result = await apiCallTool.handler(args, testContext({ http }));
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain([failure.message, ...failure.hints].at(-1));
+      expect(result.content[0]?.text).not.toMatch(/may have gone through/i);
+    }
+  );
 });

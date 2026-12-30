@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
 import { sdkValidation, TOOLS } from '@xyteai/mcp/server.js';
 import { logEvent } from '../log-event.js';
 
@@ -31,7 +32,7 @@ export function clientClassifier(env: NodeJS.ProcessEnv): (clientId: string) => 
 
 function version(value: unknown): string | undefined {
   if (value === undefined) return undefined;
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : 'other';
+  return typeof value === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(value) ? value : 'other';
 }
 
 function shape(value: unknown): string {
@@ -49,7 +50,7 @@ function describeRequest(trace: Trace, body: unknown): void {
   trace.handled ??= false;
   const args = params?.arguments;
   // The SDK rejects a malformed argument container before the tool schema runs.
-  if (tool && !trace.handled && trace.rpc_code === -32603 && args !== undefined &&
+  if (tool && !trace.handled && trace.rpc_code === -32603 && !trace.reason && args !== undefined &&
       (args === null || typeof args !== 'object' || Array.isArray(args))) {
     trace.reason = 'invalid_arguments';
     trace.validation_reason = 'wrong_type';
@@ -109,7 +110,8 @@ export function beginTrace(req: Request, res: Response): Trace {
     const failed = status >= 400 || trace.rpc_code !== undefined || trace.is_error === true || missingRpcId;
     logEvent('mcp_request', {
       ...trace,
-      status: res.headersSent ? status : undefined,
+      // Express can mark headers sent after a disconnected client aborts a body upload.
+      status: res.writableFinished ? status : undefined,
       outcome: !res.writableFinished ? 'aborted' : failed ? 'error' : 'ok',
       duration_ms: Math.round(performance.now() - start)
     });
@@ -125,6 +127,7 @@ export function observeTransport(trace: Trace, transport: StreamableHTTPServerTr
       trace.reason = 'unsupported_protocol';
       trace.rpc_code = -32000;
     }
+    // A JSON POST with neither Content-Length nor Transfer-Encoding bypasses express.json.
     if (error.message === 'Parse error: Invalid JSON') trace.rpc_code = -32700;
     if (error.message.startsWith('Parse error: Invalid JSON-RPC')) {
       trace.reason = 'invalid_envelope';

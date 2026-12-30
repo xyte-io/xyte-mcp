@@ -842,8 +842,13 @@ describe('oauth over http, in order', () => {
     expect(unsupported).toMatchObject({
       reason: 'validation', validation_reason: 'unsupported_filter', validation_field: 'query'
     });
+    for (const line of [missing, unsupported]) {
+      expect(line.request_id).toBeTruthy();
+      await vi.waitFor(() => expect(events('mcp_request').filter((event) => event.request_id === line.request_id))
+        .toMatchObject([{ handled: true, is_error: true, reason: 'validation', outcome: 'error' }]));
+    }
     expect(hub.requests.length).toBe(before);
-    expect(JSON.stringify(events('tool_call'))).not.toMatch(/private-field|private-value/);
+    expect(JSON.stringify([...events('tool_call'), ...events('mcp_request')])).not.toMatch(/private-field|private-value/);
   });
 
   it('401s a bearer that is no token of ours, with the challenge', async () => {

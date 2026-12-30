@@ -6,6 +6,7 @@ import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
 import { XyteError, XyteHttpError } from '../src/http/errors.js';
 import { createServer, sdkValidation, TOOLS, type ToolCallRecord } from '../src/server.js';
 import { textResult, type AnyToolDefinition } from '../src/tools/types.js';
+import { toolValidation } from '../src/validation.js';
 import { stubHttp, testContext } from './support/context.js';
 import type { ToolContext } from '../src/context.js';
 import type { HttpRequest } from '../src/http/client.js';
@@ -349,6 +350,19 @@ describe('createServer onToolCall', () => {
     ]);
   });
 
+  it.each([undefined, 'unknown.key'])('drops path details without a known endpoint (%s)', (endpoint) => {
+    expect(toolValidation({
+      reason: 'validation', endpoint, validation: { kind: 'missing_parameter', pathParameter: 'device_id' }
+    })).toEqual({});
+  });
+
+  it('labels a rejected body without its contents', () => {
+    // A GET through the write tool is rejected as wrong_tool before reaching the request builder.
+    expect(toolValidation({ reason: 'validation', validation: { kind: 'unsupported_body' } })).toEqual({
+      validationReason: 'unsupported_body', validationField: 'body'
+    });
+  });
+
   it('derives the error code of a thrown error the same way as a reported one', async () => {
     const cases: Array<[Error, Partial<ToolCallRecord>]> = [
       [
@@ -402,6 +416,22 @@ describe('SDK validation diagnostics', () => {
     });
     expect(sdkValidation('xyte_endpoints_list', { method: 'customer data' })).toEqual({
       validationReason: 'invalid_value', validationField: 'method', expectedType: 'string'
+    });
+  });
+
+  it('distinguishes a malformed path from a mistyped path parameter', () => {
+    const key = 'organization.devices.getDevice';
+    expect(sdkValidation('xyte_api_read', { key, path: 'x' })).toEqual({
+      validationReason: 'wrong_type', validationField: 'path', expectedType: 'object'
+    });
+    expect(sdkValidation('xyte_api_read', { key, path: { device_id: {} } })).toEqual({
+      validationReason: 'wrong_type', validationField: 'path.device_id', expectedType: 'string_or_number'
+    });
+  });
+
+  it('reports the first schema issue when more than one input is invalid', () => {
+    expect(sdkValidation('xyte_api_read', { query: 'x' })).toEqual({
+      validationReason: 'missing_parameter', validationField: 'key', expectedType: 'string'
     });
   });
 
@@ -510,6 +540,18 @@ describe('createServer onToolCall: failure reasons', () => {
       reason: 'validation', validationReason: 'unsupported_filter', validationField: 'query'
     }]);
     expect(JSON.stringify(unsupported)).not.toContain('private');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('reports an unsupported path without the caller-supplied parameter name or value', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
+      key: 'organization.devices.getDevices', path: { 'private-field': 'private-value' }
+    });
+    expect(records).toMatchObject([{
+      reason: 'validation', validationReason: 'unsupported_path', validationField: 'path'
+    }]);
+    expect(JSON.stringify(records)).not.toContain('private');
     expect(http.calls).toHaveLength(0);
   });
 

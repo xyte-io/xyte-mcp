@@ -732,7 +732,13 @@ function matches(presented: string, expected: string): boolean {
 
 function respondJsonRpcError(res: Response, status: number, code: number, message: string): void {
   const trace = res.locals.mcpTrace as Trace | undefined;
-  if (trace) trace.rpc_code = code;
+  if (trace) {
+    trace.rpc_code = code;
+    // Distinguish our failures from the SDK's -32603 for malformed tool arguments.
+    if (code === -32603 && status !== 503) {
+      trace.reason = trace.stage === 'body' ? 'body_read_failed' : 'internal_error';
+    }
+  }
   // Shaped as JSON-RPC even on a transport-level rejection, so an MCP client
   // surfaces the reason instead of "unexpected response".
   res

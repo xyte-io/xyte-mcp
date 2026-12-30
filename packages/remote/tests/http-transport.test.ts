@@ -3,10 +3,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { XyteOAuthProvider } from '../src/oauth/provider.js';
 import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { MemoryOAuthStore } from '../src/oauth/store.js';
-import { clientClassifier } from '../src/transports/mcp-trace.js';
+import { clientClassifier, observeTransport, type Trace } from '../src/transports/mcp-trace.js';
 import { startHttpServer } from '../src/transports/http.js';
 import { allEndpoints, listEndpoints } from '@xyteai/mcp/catalog/catalog.js';
 import { createTestSchema, listDevices, newTokenKey, serverEnv, signIn, startFakeHub } from './support/two-process.js';
@@ -226,6 +227,76 @@ describe('http transport', () => {
     }
   });
 
+  it('disables both OAuth traces and request ID propagation with XYTE_MCP_TRACE=0', async () => {
+    const hub = await startFakeHub();
+    const port = await freePort();
+    const base = 'http://127.0.0.1:' + port;
+    const secret = 'rate-bucket-test-secret';
+    const requests = vi.spyOn(globalThis, 'fetch');
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const listener = await startHttpServer({
+      PORT: String(port), XYTE_MCP_ISSUER_URL: base, XYTE_HUB_URL: hub.url,
+      XYTE_MCP_HUB_OAUTH_CLIENT_ID: 'test', XYTE_MCP_HUB_OAUTH_CLIENT_SECRET: 'secret',
+      XYTE_MCP_TRACE: '0', XYTE_MCP_RATE_BUCKET_SECRET: secret
+    });
+    try {
+      const { accessToken } = await signIn(base);
+      const response = await listDevices(base, accessToken);
+      expect(await response.json()).toMatchObject({ result: expect.anything() });
+      expect(hub.apiRateBucketSecrets).toEqual([secret]);
+      const call = requests.mock.calls.find(([input]) => String(input).startsWith(hub.url + '/core/'));
+      const headers = new Headers(call?.[1]?.headers);
+      expect(headers.get('x-mcp-rate-bucket-secret')).toBe(secret);
+      expect(headers.has('x-mcp-request-id')).toBe(false);
+      const logs = stderr.mock.calls.map(([s]) => String(s)).join('');
+      expect(logs).toContain('"event":"tool_call"');
+      expect(logs).not.toContain('"request_id"');
+      expect(logs).not.toContain('"event":"mcp_request"');
+    } finally {
+      requests.mockRestore();
+      stderr.mockRestore();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+      await hub.close();
+    }
+  });
+
+  it('does not blame malformed arguments for a server failure', async () => {
+    const port = await freePort();
+    const fail = vi.spyOn(StreamableHTTPServerTransport.prototype, 'handleRequest')
+      .mockRejectedValueOnce(new Error('transport unavailable'));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const listener = await startHttpServer({
+      PORT: String(port), XYTE_MCP_HTTP_TOKEN: TOKEN, XYTE_ORG_API_KEY: ORG_KEY, XYTE_MCP_TRACE: '1'
+    });
+    try {
+      const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
+        method: 'POST', headers: { ...MCP_HEADERS, Authorization: 'Bearer ' + TOKEN },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'xyte_api_read', arguments: null } })
+      });
+      expect(response.status).toBe(500);
+      const logs = stderr.mock.calls.map(([s]) => String(s)).join('');
+      expect(logs).toContain('"reason":"internal_error"');
+      expect(logs).not.toContain('"validation_reason"');
+    } finally {
+      fail.mockRestore();
+      stderr.mockRestore();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
+
+  it('classifies SDK errors without recording unrecognized error text', async () => {
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    vi.spyOn(transport, 'send').mockResolvedValue(undefined);
+    const trace: Trace = { request_id: 'test' };
+    observeTransport(trace, transport);
+    await transport.send({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'private' } });
+    expect(trace).toMatchObject({ stage: 'sdk', rpc_code: -32602, reason: 'invalid_params' });
+    await transport.send({ jsonrpc: '2.0', id: 2, result: { isError: true, content: [{ type: 'text', text: 'private' }] } });
+    expect(trace).toMatchObject({ stage: 'sdk', is_error: true, reason: 'sdk_rejected' });
+    expect(JSON.stringify(trace)).not.toContain('private');
+  });
+
   it('records an interrupted body without logging submitted content', async () => {
     const server = await start({ XYTE_MCP_TRACE: '1' });
     const socket = connect(Number(new URL(server.base).port), '127.0.0.1');
@@ -239,6 +310,9 @@ describe('http transport', () => {
       ].join('\r\n'));
     });
     await server.waitForStderr('"outcome":"aborted"');
+    const trace = server.events().find((line) => line.event === 'mcp_request');
+    expect(trace).toMatchObject({ outcome: 'aborted', stage: 'body', reason: 'body_read_failed' });
+    expect(trace).not.toHaveProperty('status');
     expect(server.stderr.join('')).not.toContain('truncated');
   });
 
@@ -328,6 +402,8 @@ describe('http transport', () => {
     const headers = { ...MCP_HEADERS, Authorization: 'Bearer ' + TOKEN };
     const request = { jsonrpc: '2.0', id: secret, method: 'tools/list' };
     expect((await fetch(url)).status).toBe(401);
+    expect((await server.post(request, { token: secret })).status).toBe(401);
+    expect((await server.post({ data: 'x'.repeat(1024 * 1024) })).status).toBe(413);
     expect((await fetch(url, { headers })).status).toBe(405);
     expect((await fetch(url, { method: 'POST', headers, body: '{' + secret })).status).toBe(400);
     expect((await server.post([request])).status).toBe(400);
@@ -335,6 +411,9 @@ describe('http transport', () => {
       method: 'POST', headers: { ...headers, 'MCP-Protocol-Version': '2026-01-01' },
       body: JSON.stringify(request)
     })).status).toBe(400);
+    await server.call(0, 'initialize', {
+      protocolVersion: '7777-77-77', clientInfo: { name: secret, version: secret }, capabilities: {}
+    });
     await server.call(1, 'initialize', {
       protocolVersion: '2025-06-18', clientInfo: { name: secret, version: secret }, capabilities: {}
     });
@@ -345,27 +424,30 @@ describe('http transport', () => {
     await server.call(4, 'tools/call', { name: 'xyte_api_read', arguments: { key: [secret] } });
     await server.call(5, 'tools/call', { name: 'xyte_endpoints_list', arguments: { search: secret } });
     const traces = () => server.events().filter((line) => line.event === 'mcp_request');
-    await vi.waitFor(() => expect(traces()).toHaveLength(12));
+    await vi.waitFor(() => expect(traces()).toHaveLength(15));
     expect(traces()).toMatchObject([
-      { http_method: 'GET', status: 401, reason: 'missing_token' },
-      { http_method: 'GET', status: 405, reason: 'post_only' },
+      { stage: 'auth', http_method: 'GET', status: 401, reason: 'missing_token' },
+      { stage: 'auth', status: 401, reason: 'invalid_token' },
+      { stage: 'body', status: 413, reason: 'body_too_large' },
+      { stage: 'http', http_method: 'GET', status: 405, reason: 'post_only' },
       { status: 400, rpc_code: -32700, reason: 'invalid_json' },
       { status: 400, rpc_code: -32600, reason: 'batch' },
-      { status: 400, method: 'tools/list', protocol_header: '2026-01-01', reason: 'unsupported_protocol' },
+      { stage: 'transport', status: 400, method: 'tools/list', protocol_header: 'other', reason: 'unsupported_protocol' },
+      { method: 'initialize', requested_version: 'other' },
       { method: 'initialize', requested_version: '2025-06-18', negotiated_version: '2025-06-18' },
       { method: 'notifications/initialized', status: 202 },
       { method: 'tools/list', tools: 'xyte_endpoints_list,xyte_endpoint_describe,xyte_api_read' },
-      { method: 'resources/list', status: 200, rpc_code: -32601 },
+      { stage: 'sdk', method: 'resources/list', status: 200, rpc_code: -32601, reason: 'method_not_found' },
       { method: 'tools/call', status: 200, tool: 'unknown', handled: false, reason: 'unknown_tool' },
       { status: 200, tool: 'xyte_api_read', arguments: 'key:array', handled: false, reason: 'invalid_arguments' },
-      { status: 200, tool: 'xyte_endpoints_list', arguments: 'search:string', handled: true, outcome: 'ok' }
+      { stage: 'tool', status: 200, tool: 'xyte_endpoints_list', arguments: 'search:string', handled: true, outcome: 'ok' }
     ]);
     expect(traces()[0]).not.toHaveProperty('organization');
     expect(traces()[0]).not.toHaveProperty('client');
-    expect(traces().at(-2)).toMatchObject({ validation_field: 'key', expected_type: 'string' });
+    expect(traces().at(-2)).toMatchObject({ validation_reason: 'wrong_type', validation_field: 'key', expected_type: 'string' });
     expect(server.events().find((e) => e.event === 'tool_call')?.request_id).toBe(traces().at(-1)?.request_id);
-    expect(new Set(traces().map((line) => line.request_id)).size).toBe(12);
-    for (const value of [secret, TOKEN, ORG_KEY]) expect(server.stderr.join('')).not.toContain(value);
+    expect(new Set(traces().map((line) => line.request_id)).size).toBe(traces().length);
+    for (const value of [secret, TOKEN, ORG_KEY, '2026-01-01', '7777-77-77']) expect(server.stderr.join('')).not.toContain(value);
   });
 
   it('answers the health probe without a token', async () => {
@@ -729,6 +811,10 @@ describe('http transport: token store outage', () => {
       }
       const logged = stderr.mock.calls.map(([line]) => String(line)).join('');
       expect(logged).toContain('token check failed: 57P01');
+      const traces = stderr.mock.calls.map(([s]) => String(s)).filter((s) => s.startsWith('{"event":"mcp_request"'));
+      expect(traces.map((s) => JSON.parse(s))).toMatchObject(
+        ['POST', 'GET'].map((method) => ({ http_method: method, stage: 'auth', status: 503, reason: 'unavailable' }))
+      );
       expect(logged).not.toContain('db.internal');
     } finally {
       getToken.mockRestore();

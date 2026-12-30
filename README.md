@@ -94,6 +94,8 @@ Everything below is about running the server itself.
 | `XYTE_MCP_TRACE_COPILOT_CLIENT_ID` | **Hosted OAuth, optional.** Comma-separated verified MCP OAuth registration IDs for Copilot. |
 | `XYTE_MCP_TRACE_CHATGPT_CLIENT_ID` | **Hosted OAuth, optional.** Comma-separated verified MCP OAuth registration IDs for ChatGPT. |
 | `XYTE_MCP_TRACE_CLAUDE_CLIENT_ID` | **Hosted OAuth, optional.** Comma-separated verified MCP OAuth registration IDs for Claude. Unmapped or conflicting IDs across these lists are labelled `unknown`. |
+| `XYTE_MCP_CORALOGIX_APPLICATION` | **Hosted server only, optional.** Application label for [filtered event export](packages/remote/OPERATIONS.md#optional-event-export). Requires the key below. |
+| `XYTE_MCP_CORALOGIX_KEY` | **Hosted server only, optional.** Dedicated Coralogix EU1 Send-Your-Data key. Store in the deployment secret manager. |
 | `PORT` | **Hosted server only.** Port to listen on. Defaults to `3000`; set by the platform on Heroku. |
 
 `XYTE_HUB_URL`, `XYTE_ENTRY_URL` and `XYTE_MCP_TIMEOUT_MS` are escape hatches for

@@ -108,6 +108,29 @@ gives the time. The lines never hold a token, a request or response body, an ema
 argument value. Only schema or catalog names, value types and counts of extra arguments
 can appear in argument diagnostics. A field without a value is left out.
 
+### Optional event export
+
+For Coralogix EU1, configure both `XYTE_MCP_CORALOGIX_APPLICATION` and
+`XYTE_MCP_CORALOGIX_KEY` at startup. Use a dedicated Send-Your-Data key and an
+application label of 1–64 letters, digits, hyphens, underscores or dots, beginning
+with a letter or digit. Without both settings export is off. Remove the key and
+restart to stop export. Keep this separate from any platform drain to avoid duplicates.
+
+The server posts a filtered copy of `mcp_request`, `tool_call`, `sign_in`, `hub_refresh`
+and `revoke` to `https://ingress.eu1.coralogix.com/logs/v1/singles` under subsystem
+`web`. It sends known labels, timing, status, the request UUID and verified account
+and connection identifiers where available. Restrict access and retention accordingly.
+Argument diagnostics are limited to predefined categories, fields and types. Raw registration
+IDs, HTTP headers, argument shapes, error codes from exceptions or response bodies,
+process crash details and plain text stay local. The original stderr stream is unchanged.
+
+Check a controlled request against the same UUID in both places. Delivery is best effort.
+There is one batch in flight and space for 100 more events. Each batch waits 250 ms before
+sending and times out after two seconds. Failures, queue overflow or process exit can lose
+events. There are no retries or shutdown delays. A dropped batch or full queue emits a
+fixed warning on stderr at most once per minute. Use platform monitoring for delivery
+gaps and service health.
+
 ### Trace a support request
 
 The OAuth server traces requests to `/mcp` by default. Set `XYTE_MCP_TRACE=0` to

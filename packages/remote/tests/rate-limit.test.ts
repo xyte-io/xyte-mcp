@@ -98,6 +98,20 @@ async function expectRateLimited(response: Response): Promise<void> {
   expect(await response.json()).toMatchObject({ jsonrpc: '2.0', id: null, error: { code: -32000 } });
 }
 
+async function expectSingleThrottleTrace(nextGrant: string): Promise<void> {
+  // Traces are written on close. Wait for the next successful grant's trace before counting refusals.
+  const response = await mcp(nextGrant);
+  expect(response.status).toBe(200);
+  await response.arrayBuffer();
+  await vi.waitFor(() => {
+    const traces = vi.mocked(process.stderr.write).mock.calls.map(([line]) => String(line))
+      .filter((line) => line.startsWith('{"event":"mcp_request"'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(traces.at(-1)).toMatchObject({ connection: nextGrant, status: 200 });
+    expect(traces.filter((trace) => trace.status === 429)).toMatchObject([{ reason: 'rate_limit' }]);
+  });
+}
+
 describe('/mcp rate limit', () => {
   it('allows 60 calls a minute per grant, then 429s that grant only', async () => {
     await start('oauth');
@@ -120,7 +134,7 @@ describe('/mcp rate limit', () => {
       .mock.calls.filter(([line]) => String(line).includes('429 POST /mcp — rate limited (grant grant-a)'));
     expect(logged).toHaveLength(1);
     // A second sign-in from the same IP has its own budget.
-    expect((await mcp('grant-b')).status).toBe(200);
+    await expectSingleThrottleTrace('grant-b');
   });
 
   it('allows 300 calls a minute per IP without a valid token, then 429s instead of 401', async () => {
@@ -130,8 +144,9 @@ describe('/mcp rate limit', () => {
     expect(statuses).toEqual(Array(300).fill(401));
 
     await expectRateLimited(await mcp('junk-token'));
+    await expectRateLimited(await mcp(null));
     // The IP bucket does not block a valid grant from the same IP, on any method.
-    expect((await mcp('grant-a')).status).toBe(200);
+    await expectSingleThrottleTrace('grant-a');
     const get = await fetch(`${base}/mcp`, { headers: { Authorization: 'Bearer grant-a' } });
     expect(get.status).toBe(405);
   });

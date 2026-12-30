@@ -29,6 +29,7 @@ import { redactText } from '@xyteai/mcp/redact.js';
 import { createServer } from '@xyteai/mcp/server.js';
 import { log, logError } from '@xyteai/mcp/log.js';
 import { errorCodeOf, logEvent } from '../log-event.js';
+import { beginTrace, clientClassifier, observeTransport, type Trace } from './mcp-trace.js';
 
 /**
  * Remote Streamable HTTP transport.
@@ -122,11 +123,18 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   const config = resolveConfig(env, { requireCredentials: !oauth, writesByDefault: false });
 
   const hubFetch = withRateBucketSecret(config.baseUrls.hub, rateBucketSecret);
-  // One HTTP client for every context: it holds the keep-alive pool and no
-  // user credentials, so sharing it across identities is safe and cheap.
-  const upstream = createHttpClient({ timeoutMs: config.timeoutMs, fetchImpl: hubFetch });
+  // Node shares the connection pool. Keep each request's trace ID out of shared state
+  // and off the OAuth token and revoke requests that also use hubFetch.
+  const upstream = (requestId?: string) => createHttpClient({
+    timeoutMs: config.timeoutMs,
+    fetchImpl: requestId
+      ? withRateBucketSecret(config.baseUrls.hub, rateBucketSecret, fetch, requestId)
+      : hubFetch
+  });
+  const classifyClient = clientClassifier(env);
+  const traceRequests = env.XYTE_MCP_TRACE === '1' || (!!oauth && env.XYTE_MCP_TRACE !== '0');
   const staticContext = staticToken
-    ? withSecret(createToolContext(config, upstream), staticToken)
+    ? withSecret(createToolContext(config, upstream()), staticToken)
     : undefined;
 
   const app = express();
@@ -287,8 +295,15 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // per-IP limit in front would also throttle valid users on a shared claude.ai or
   // ChatGPT egress IP. Add a pre-auth IP guard if production shows store floods.
   const resolveCaller = (req: Request, res: Response, next: NextFunction) => {
-    resolveIdentity(req, mcpAuth).then(
+    const trace = traceRequests ? beginTrace(req, res) : undefined;
+    res.locals.mcpTrace = trace;
+    resolveIdentity(req, mcpAuth, trace?.request_id).then(
       (identity) => {
+        if (trace && identity) {
+          trace.stage = 'http';
+          Object.assign(trace, identity.who);
+          if (identity.clientId) trace.client = classifyClient(identity.clientId);
+        }
         res.locals.identity = identity;
         next();
       },
@@ -304,7 +319,8 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   // A flooded IP sees this instead of the 401 until its window ends.
   const refuseRateLimited = (req: Request, res: Response) => {
     const { used, limit, resetTime } = (req as Request & { rateLimit: RateLimitInfo }).rateLimit;
-    // Only the first refusal per key per window: a flood would otherwise log every call.
+    // Bound both structured traces and text logs to the first refusal per key per window.
+    res.locals.suppressMcpTrace = used > limit + 1;
     if (used === limit + 1) {
       const grantId = identityOf(res)?.who.connection;
       logError(`429 ${req.method} ${MCP_PATH} — rate limited (${grantId ? `grant ${grantId}` : 'per IP'})`);
@@ -373,6 +389,7 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   app.post(MCP_PATH, stampArrival, resolveCaller, mcpIpRateLimit, mcpGrantRateLimit, (req, res) => {
     const identity = identityOf(res);
     if (!identity) return respondUnauthorized(req, res, mcpAuth);
+    if (res.locals.mcpTrace) res.locals.mcpTrace.stage = 'body';
     parseMcpBody(req, res, (error?: unknown) => {
       // body-parser's errors, in the JSON-RPC shape the SDK used for them.
       const { status, type } = (error ?? {}) as { status?: number; type?: string };
@@ -530,7 +547,7 @@ interface McpAuth {
   staticContext?: ToolContext;
   provider?: XyteOAuthProvider;
   config: ServerConfig;
-  upstream: ReturnType<typeof createHttpClient>;
+  upstream: (requestId?: string) => ReturnType<typeof createHttpClient>;
   oauth?: { issuerUrl: string };
 }
 
@@ -543,11 +560,23 @@ async function handleMcp(
   hostedIcons: Icon[] | undefined
 ): Promise<void> {
   const { who } = caller;
+  const trace = res.locals.mcpTrace as Trace | undefined;
   const context = withToolCallDeadline(caller.context, deadlineAt);
   const server = createServer(context, {
-    onToolCall: (call) =>
+    onToolCall: (call) => {
+      if (trace) {
+        trace.stage = 'tool';
+        trace.handled = true;
+        trace.reason = call.reason;
+        trace.is_error = call.isError;
+      }
       logEvent('tool_call', {
         ...who,
+        request_id: trace?.request_id,
+        client: trace?.client,
+        validation_reason: call.validationReason,
+        validation_field: call.validationField,
+        expected_type: call.expectedType,
         tool: call.tool,
         endpoint: call.endpoint,
         status: call.status,
@@ -555,7 +584,8 @@ async function handleMcp(
         reason: call.reason,
         error_code: call.errorCode,
         duration_ms: call.durationMs
-      })
+      });
+    }
   }, { icons: hostedIcons });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -569,6 +599,7 @@ async function handleMcp(
   });
 
   try {
+    if (trace) observeTransport(trace, transport);
     await server.connect(transport);
     // The transport still rejects a bad Accept/Content-Type per spec, and reads
     // the body itself when none was parsed.
@@ -601,6 +632,7 @@ function respondUnauthorized(req: Request, res: Response, auth: McpAuth): void {
 
 /** An authenticated caller: its tool context, and who it is for the logs (nobody in static mode). */
 interface Caller {
+  clientId?: string;
   context: ToolContext;
   who: { connection?: string; organization?: string; user?: string };
 }
@@ -611,7 +643,7 @@ interface Caller {
  * per-request context carrying its grant's hub token (refreshed on demand by
  * the provider's hub client).
  */
-async function resolveIdentity(req: Request, auth: McpAuth): Promise<Caller | undefined> {
+async function resolveIdentity(req: Request, auth: McpAuth, requestId?: string): Promise<Caller | undefined> {
   // The auth scheme is case-insensitive (RFC 7235 2.1).
   const header = req.headers.authorization ?? '';
   if (!/^bearer\s+/i.test(header)) return undefined;
@@ -623,15 +655,17 @@ async function resolveIdentity(req: Request, auth: McpAuth): Promise<Caller | un
 
   if (!auth.provider) return undefined;
   try {
-    const hub = hubIdentityOf(await auth.provider.verifyAccessToken(presented));
+    const verified = await auth.provider.verifyAccessToken(presented);
+    const hub = hubIdentityOf(verified);
     // hubHttp replaces this token with the grant's current one, and adds every
     // token it sends here, so a refreshed one is redacted like the original.
     const secrets = [hub.accessToken];
     const context = createToolContext(
       { ...auth.config, credentials: { organization: { accessToken: hub.accessToken } } },
-      auth.provider.hubHttp(hub.grantId, auth.upstream, secrets)
+      auth.provider.hubHttp(hub.grantId, auth.upstream(requestId), secrets)
     );
     return {
+      clientId: verified.clientId,
       context: { ...context, secrets },
       who: { connection: hub.grantId, organization: hub.tenantId, user: hub.sub }
     };
@@ -697,6 +731,14 @@ function matches(presented: string, expected: string): boolean {
 }
 
 function respondJsonRpcError(res: Response, status: number, code: number, message: string): void {
+  const trace = res.locals.mcpTrace as Trace | undefined;
+  if (trace) {
+    trace.rpc_code = code;
+    // Distinguish our failures from the SDK's -32603 for malformed tool arguments.
+    if (code === -32603 && status !== 503) {
+      trace.reason = trace.stage === 'body' ? 'body_read_failed' : 'internal_error';
+    }
+  }
   // Shaped as JSON-RPC even on a transport-level rejection, so an MCP client
   // surfaces the reason instead of "unexpected response".
   res

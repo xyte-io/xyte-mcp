@@ -105,11 +105,120 @@ Besides plain `[xyte-mcp] ...` lines, the server writes one JSON line per event 
 The event lines are the ones whose message starts with `{`; a query parses only those. They
 carry no time or level of their own: the platform's line prefix (`app[web.1]:` on Heroku)
 gives the time. The lines never hold a token, a request or response body, an email or a tool
-argument. A field without a value is left out.
+argument value. Only schema or catalog names, value types and counts of extra arguments
+can appear in argument diagnostics. A field without a value is left out.
+
+### Optional event export
+
+For Coralogix EU1, configure both `XYTE_MCP_CORALOGIX_APPLICATION` and
+`XYTE_MCP_CORALOGIX_KEY` at startup. Use a dedicated Send-Your-Data key and an
+application label of 1–64 letters, digits, hyphens, underscores or dots, beginning
+with a letter or digit. Without both settings export is off. Remove the key and
+restart to stop export. Keep this separate from any platform drain to avoid duplicates.
+
+The server posts a filtered copy of `mcp_request`, `tool_call`, `sign_in`, `hub_refresh`
+and `revoke` to `https://ingress.eu1.coralogix.com/logs/v1/singles` under subsystem
+`web`. It sends known labels, timing, status, the request UUID and verified account
+and connection identifiers where available. Restrict access and retention accordingly.
+Argument diagnostics are limited to predefined categories, fields and types. Raw registration
+IDs, HTTP headers, argument shapes, error codes from exceptions or response bodies,
+process crash details and plain text stay local. The original stderr stream is unchanged.
+
+Check a controlled request against the same UUID in both places. Delivery is best effort.
+There is one batch in flight and space for 100 more events. Each batch waits 250 ms before
+sending and times out after two seconds. Failures, queue overflow or process exit can lose
+events. There are no retries or shutdown delays. A dropped batch or full queue emits a
+fixed warning on stderr at most once per minute. Use platform monitoring for delivery
+gaps and service health.
+
+### Trace a support request
+
+The OAuth server traces requests to `/mcp` by default. Set `XYTE_MCP_TRACE=0` to
+disable transport events and propagation. Static bearer tests require `1` for local events.
+Only OAuth tool requests propagate an ID to Hub. Refresh and revoke use the connection ID
+for diagnosis, since a refresh may serve several concurrent requests.
+Only the first 429 response per key per window is traced. Use router counts for total throttled traffic.
+The existing `tool_call` log remains available either way. The internal Hub support runbook links to the
+restricted dashboard configuration, collector and saved queries for service and tenant health.
+
+1. Ask for the organization, member, client and approximate time with timezone. Resolve
+   the Hub IDs through Server Admin. Filter `mcp_request` by `organization` and `user`,
+   then by `connection`. A connection spans many chats. A successful `tools/list` proves
+   discovery. If no `tools/call` follows, check the time range, connection and log coverage.
+   The server cannot tell why a client stopped.
+2. Follow the fresh `request_id` on each request through `mcp_request` and `tool_call`.
+   Transport `status` is the MCP HTTP response. Tool `status` is the final Hub HTTP status.
+   Check `stage`, `handled`, `outcome`, `reason` and `rpc_code` even on HTTP 200.
+   `handled` records a completed handler by response close. For an aborted connection,
+   a tool may still finish later. `validation_reason`, `validation_field` and `expected_type`
+   describe rejected input when known. Unknown field names and argument values are omitted.
+3. For authenticated Hub API traffic, configure the same rate bucket secret on both
+   services. The server sends `X-MCP-Request-Id` to the configured Hub origin with that
+   secret. Each attempt shares the MCP ID and retains its own Hub `request_id`.
+   First verify the deployed Hub supports the `mcp_request_id` column and filter.
+   Older versions may ignore the filter and return unrelated rows.
+   As an administrator in the affected organization, use
+   `GET /ui/api_call_logs?mcp_request_id=<uuid>` after the log worker has run. Confirm
+   the OAuth application, user and all matching rows. There is no row for discovery,
+   pre-Hub validation errors or unauthenticated requests. A missing row alone cannot
+   distinguish a service outage, worker delay or a missing or mismatched secret.
+4. For authentication failures before verification, search by time and `stage=auth`. No
+   organization or user is known at that point. Failures before Express require router
+   logs. For refresh and revocation history, use the connection and the events below.
+
+Set `XYTE_MCP_TRACE_COPILOT_CLIENT_ID`, `XYTE_MCP_TRACE_CHATGPT_CLIENT_ID` and
+`XYTE_MCP_TRACE_CLAUDE_CLIENT_ID` to comma-separated, independently verified MCP OAuth
+registration IDs for this deployment. Use the registration associated with a confirmed
+sign-in, never a client secret, an app name, a User-Agent or the Hub OAuth client ID.
+Check mappings after reconnects and remove retired registrations. Only verified grants
+get a client label. Unmapped or ambiguous IDs are `unknown`. Labels are diagnostic
+only and confer no permissions. The `client` field of older `sign_in` failures has a
+different meaning (registration ID), so scope client charts to the two request events.
+
+### Reading a request trace
+
+`stage` is the last point reached when the response closes.
+
+| Stage | Meaning |
+| --- | --- |
+| `auth` | Identity lookup, including a missing or refused bearer. No verified identity yet. |
+| `http` | Identity verified. Includes rate checks and the HTTP method check. |
+| `body` | Reading or checking the request body. |
+| `transport` | Passed to the SDK transport for content negotiation and envelope checks. |
+| `sdk` | SDK reply without a completed tool handler, including discovery and early rejections. |
+| `tool` | The handler reported its result. |
+
+Both events below can carry a server-generated UUID (`request_id`) and the verified
+`client` label (`copilot`, `chatgpt`, `claude` or `unknown`) when tracing is on.
+Validation fields appear on `mcp_request` for SDK rejections and on `tool_call` for
+handler refusals. Join by `request_id` to see both sides.
+
+| Validation field | Values when known |
+| --- | --- |
+| `validation_reason` | `missing_parameter`, `wrong_type`, `invalid_value`, `unsupported_filter`, `unsupported_path`, `unsupported_body`, `wrong_tool` |
+| `validation_field` | `arguments`, a schema field such as `key`, `readOnly`, `search`, `path`, `query`, `body`, or a catalog name in `path.<name>` or `query.<name>` |
+| `expected_type` | `object`, `boolean`, `string`, `string_or_number` or `string_or_number_or_boolean` |
+
+For `handled=true`, `reason` uses the `tool_call` vocabulary below. In particular,
+`auth` points to a failed Hub refresh or ended sign-in. For earlier failures, use this table.
+
+| Request reason | Trigger |
+| --- | --- |
+| `missing_token`, `invalid_token` | HTTP 401 without or with an authorization header, respectively. |
+| `unavailable`, `rate_limit`, `post_only` | Service temporarily unavailable (503), limit reached (429), or unsupported HTTP method (405). |
+| `body_too_large`, `body_read_failed`, `invalid_json`, `batch` | Size limit, body read failure, JSON parse failure, or a refused batch. |
+| `unsupported_media_type`, `not_acceptable`, `unsupported_protocol` | Content type or encoding rejected, Accept header rejected, or unsupported protocol version. |
+| `invalid_envelope`, `missing_rpc_id` | Malformed JSON-RPC message, or a known request method acknowledged as a notification (202) without an ID. |
+| `method_not_found`, `invalid_params` | RPC method unavailable (-32601) or invalid parameters (-32602). |
+| `unknown_tool`, `invalid_arguments`, `sdk_rejected` | Tool unavailable, malformed arguments, or other SDK tool rejection. |
+| `internal_error` | Internal server failure. |
+
+### Event fields
 
 | Event | When | Fields |
 | --- | --- | --- |
-| `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first, for an unknown tool or invalid arguments, are not logged; on a read-only server that includes `xyte_api_write`, which it does not list) | `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool` (`xyte_endpoints_list`, `xyte_endpoint_describe`, `xyte_api_read` or `xyte_api_write`; before 0.6.0 one `xyte_api_call` did both, so a saved query on `tool="xyte_api_call"` no longer matches); `endpoint` (catalog key of the hub request, or of the endpoint a refusal named; never an unknown key the caller sent); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `reason` on every `error` line, never on `ok` (an error result whose tool gave no reason is logged as `exception`): `http` (hub answered with an error status), `network` or `timeout` (no hub answer: on the tool's own hub request, which the line's `endpoint` names, the write may still have landed; with no `status`, when it came from a hub token refresh (see below), a busy sign-in or a restarting server, the tool's hub request was never sent; `timeout` is also the 25 s limit on a whole tool call, counted from the request's arrival: it can come before the tool's hub request was sent (nothing sent, e.g. while the call waits on a hub token refresh, which carries on and writes its own `hub_refresh` line, possibly `ok`) or while that request is in flight (a write may have landed); the line carries the `endpoint` either way), `auth` (the hub refresh was refused (including rate-limited or a paused app) or the sign-in ended; no status, see below), `validation` (an argument was refused before any hub call, including a key sent to the wrong tool: one that makes a change sent to `xyte_api_read` on a write-enabled server, or one that only reads sent to `xyte_api_write`; and `xyte_endpoint_describe` of a key that makes a change on a read-only server), `write-blocked` (a change refused by the write policy: a key that makes a change sent to `xyte_api_read` on a read-only server, or a DELETE without `confirm`), `unknown-endpoint`, `config` (no credential for that endpoint), `exception` (an error that is not one of the server's own kinds — for example a database error while reading the sign-in — or a bug); `error_code` (on `http`: hub's `error_code` from the error body, e.g. `no_access_to_resource`, only when it is lowercase letters, digits and `_`, starting with a letter, at most 64 characters; on `exception`: the error's own code, e.g. a Postgres SQLSTATE such as `28P01` or `ECONNRESET`, which tells a database or network failure from a bug, or else its class name, e.g. `TypeError`, so a bug is visible; only when it is letters, digits and `_`, at most 64 characters; never a message or other body text; `hub_refresh` lines use `error_code` too (for a connect errno), so a query on it filters on `event` = `tool_call`); `duration_ms` (from the tool handler's start, not from the request's arrival: a call stopped by the 25 s limit shows a little under 25000) |
+| `mcp_request` | A traced HTTP response closes, including an early failure or disconnect | `request_id`, `client` and validation fields above. Verified OAuth IDs `organization`, `user`, `connection`. Last `stage` and optional `reason` as above. `http_method`, HTTP `status` on completed responses, numeric `rpc_code` on an observed error, `outcome` (`ok`, `error`, `aborted`), `duration_ms` from ingress. `method` and `tool` are recognized names or `unknown`. `tools` lists advertised names. `arguments` describes the container type or schema names and types, `extra_arguments` counts unrecognized keys. `handled` and `is_error` indicate handler completion and tool error when known. `protocol_header`, `requested_version`, `negotiated_version` use supported protocol versions or `other`. `accepts_json`, `accepts_sse` flag the advertised media types. `diagnostic_error=true` means inspection failed and method, tool or validation fields may be incomplete. |
+| `tool_call` | Every tool call that reaches a tool handler (calls the MCP library rejects first are visible only in the transport event; on a read-only server that includes `xyte_api_write`, which it does not list) | `request_id`, `client`, `validation_reason`, `validation_field`, `expected_type` when known (values in [Reading a request trace](#reading-a-request-trace)). `connection`, `organization` (hub tenant id), `user` (hub user id) — OAuth mode only; `tool` (`xyte_endpoints_list`, `xyte_endpoint_describe`, `xyte_api_read` or `xyte_api_write`; before 0.6.0 one `xyte_api_call` did both, so a saved query on `tool="xyte_api_call"` no longer matches); `endpoint` (catalog key of the hub request, or of the endpoint a refusal named; never an unknown key the caller sent); `status` (final hub HTTP status; absent when there was no hub call, no answer, or a failed hub token refresh — see below); `outcome` (`ok` or `error`; a tool that throws is `error`); `reason` on every `error` line, never on `ok` (an error result whose tool gave no reason is logged as `exception`): `http` (hub answered with an error status), `network` or `timeout` (no hub answer: on the tool's own hub request, which the line's `endpoint` names, the write may still have landed; with no `status`, when it came from a hub token refresh (see below), a busy sign-in or a restarting server, the tool's hub request was never sent; `timeout` is also the 25 s limit on a whole tool call, counted from the request's arrival: it can come before the tool's hub request was sent (nothing sent, e.g. while the call waits on a hub token refresh, which carries on and writes its own `hub_refresh` line, possibly `ok`) or while that request is in flight (a write may have landed); the line carries the `endpoint` either way), `auth` (the hub refresh was refused (including rate-limited or a paused app) or the sign-in ended; no status, see below), `validation` (an argument was refused before any hub call, including a key sent to the wrong tool: one that makes a change sent to `xyte_api_read` on a write-enabled server, or one that only reads sent to `xyte_api_write`; and `xyte_endpoint_describe` of a key that makes a change on a read-only server), `write-blocked` (a change refused by the write policy: a key that makes a change sent to `xyte_api_read` on a read-only server, or a DELETE without `confirm`), `unknown-endpoint`, `config` (no credential for that endpoint), `exception` (an error that is not one of the server's own kinds — for example a database error while reading the sign-in — or a bug); `error_code` (on `http`: hub's `error_code` from the error body, e.g. `no_access_to_resource`, only when it is lowercase letters, digits and `_`, starting with a letter, at most 64 characters; on `exception`: the error's own code, e.g. a Postgres SQLSTATE such as `28P01` or `ECONNRESET`, which tells a database or network failure from a bug, or else its class name, e.g. `TypeError`, so a bug is visible; only when it is letters, digits and `_`, at most 64 characters; never a message or other body text; `hub_refresh` lines use `error_code` too (for a connect errno), so a query on it filters on `event` = `tool_call`); `duration_ms` (from the tool handler's start, not from the request's arrival: a call stopped by the 25 s limit shows a little under 25000) |
 | `sign_in` | The end of a sign-in | `outcome`: `ok` (with `connection`, `organization`, `user`), `denied` (the user said no on our consent page or at the hub), `already_complete` (a repeat from a browser whose sign-in already finished, below; with `step`: `callback` or `consent`, the request that repeated), `failed` (with `reason`, below); `client` (the registered client id) on `denied` and `failed` when the sign-in got far enough to know it; `live_sign_ins` (sign-ins in progress at the time) on `failed` `ip_limit` and `pool_full` |
 | `hub_refresh` | The server refreshes a hub token | `connection`, `organization`, `user`; `outcome`: `ok`, `rate_limited` (hub `429`, the connection is kept), `rejected` (other hub `4xx` (not `429`, not `401` `invalid_client`), or a `3xx`: token requests never follow a redirect; the connection is kept), `client_rejected` (hub `401` `invalid_client`: the hub refuses this server's own OAuth client; the connection is kept and its refreshes pause for 5 minutes, see [Hub refuses this server's OAuth client](#hub-refuses-this-servers-oauth-client)), `unreachable` (the DNS lookup or connect failed, before the request was sent — decided by where the error came from, not its code alone: the hub never saw it, the connection is kept and the call fails with a retryable error; `error_code` names it, e.g. `ECONNREFUSED`, `ENOTFOUND`, or a connect timeout: `UND_ERR_CONNECT_TIMEOUT`, or `ETIMEDOUT` during a dual-stack connect), `invalid_grant` (the hub chain is dead), `unknown` (a request timeout, a network error after the request was sent, hub `5xx` or an unreadable answer: the connection ends); `hub_status` when known |
 | `process_crash` | The server process ends on an error; the platform restarts it | `reason`: `unhandled_rejection` or `uncaught_exception` (an error nothing handled), `listener_error` (the HTTP listener failed after boot, e.g. `EMFILE`), `startup` (boot failed for a reason other than configuration, e.g. `EADDRINUSE`; a configuration error keeps its plain `[xyte-mcp] error:` line and hints); `error_code` (the error's own code, e.g. `ECONNRESET`, else its class name, e.g. `TypeError`; `unknown error` for a thrown value that is not an Error, with no `stack`); `value_type` (for such a value: its type, e.g. `string`, or its class name); `kind` (for one of the server's own errors: its kind, e.g. `network`); `cause_code` (the code of the error's `cause`, when it has one); `stack` (up to 5 `at …` frames, the server's own before `node_modules` and Node's internals, joined with ` \| `). Never the error's message or the value |
@@ -452,6 +561,10 @@ It is one-way: the plain secrets are gone and cannot be restored.
   re-hashes it (not scheduled yet).
 
 ## Hub rate limit
+
+The same shared secret authenticates `X-MCP-Request-Id` for Hub API log correlation.
+An unset secret or `XYTE_MCP_TRACE=0` prevents the OAuth tool client from sending the
+header. Hub records `mcp_request_id` only if the secret matches.
 
 `XYTE_MCP_RATE_BUCKET_SECRET` (optional) must equal `MCP_RATE_BUCKET_SECRET` on the hub. When
 it is set, the server sends it on every hub call, and the hub moves the API calls and the hub

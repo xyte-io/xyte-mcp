@@ -13,7 +13,8 @@ export const RATE_BUCKET_SECRET_HEADER = 'X-MCP-Rate-Bucket-Secret';
 export function withRateBucketSecret(
   hubUrl: string,
   secret: string | undefined,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  requestId?: string
 ): typeof fetch {
   if (!secret) return fetchImpl;
   let hubOrigin: string;
@@ -26,6 +27,7 @@ export function withRateBucketSecret(
     if (new URL(String(input)).origin !== hubOrigin) return fetchImpl(input, init);
     const headers = new Headers(init?.headers);
     headers.set(RATE_BUCKET_SECRET_HEADER, secret);
+    if (requestId) headers.set('X-MCP-Request-Id', requestId);
     return fetchImpl(input, { ...init, headers, redirect: 'manual' });
   };
 }

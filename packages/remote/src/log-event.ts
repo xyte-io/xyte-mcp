@@ -1,16 +1,14 @@
+import { exportEvent, type EventFields } from './event-export.js';
+
 /**
- * One JSON line on stderr per operational event (tool_call, sign_in,
- * hub_refresh, revoke), for log queries and alerts — see OPERATIONS.md.
- * No `[xyte-mcp]` prefix, so the line parses as JSON on its own.
- *
- * Ids, outcomes and numbers only: never a token, a body, an email or a tool
- * argument. Undefined fields are left out.
+ * One JSON line on stderr per operational event, including request traces
+ * and crash diagnostics. See OPERATIONS.md for the fields on each event.
+ * Never include credentials, request bodies or tool argument values.
+ * External delivery uses its own allowlist, never the full stderr line.
  */
-export function logEvent(
-  event: string,
-  fields: Record<string, string | number | boolean | undefined>
-): void {
+export function logEvent(event: string, fields: EventFields): void {
   process.stderr.write(`${JSON.stringify({ event, ...fields })}\n`);
+  exportEvent(event, fields);
 }
 
 /**

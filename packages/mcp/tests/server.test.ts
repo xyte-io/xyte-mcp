@@ -4,8 +4,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
 import { XyteError, XyteHttpError } from '../src/http/errors.js';
-import { createServer, TOOLS, type ToolCallRecord } from '../src/server.js';
+import { createServer, sdkValidation, TOOLS, type ToolCallRecord } from '../src/server.js';
 import { textResult, type AnyToolDefinition } from '../src/tools/types.js';
+import { toolValidation } from '../src/validation.js';
 import { stubHttp, testContext } from './support/context.js';
 import type { ToolContext } from '../src/context.js';
 import type { HttpRequest } from '../src/http/client.js';
@@ -332,6 +333,36 @@ describe('createServer onToolCall', () => {
     ]);
   });
 
+  it('drops a path parameter reported by a tool when it is absent from the endpoint contract', async () => {
+    const endpoint = 'organization.devices.getDevice';
+    const records = await withTestTool(
+      async (_args, context) => {
+        context.recordToolFailure?.({
+          reason: 'validation', endpoint,
+          validation: { kind: 'invalid_value', pathParameter: 'private@example.com' }
+        });
+        return { content: [{ type: 'text', text: 'private content' }], isError: true };
+      },
+      () => callWithHook(testContext(), 'test_tool', {})
+    );
+    expect(records).toEqual([
+      { tool: 'test_tool', endpoint, isError: true, reason: 'validation', durationMs: expect.any(Number) }
+    ]);
+  });
+
+  it.each([undefined, 'unknown.key'])('drops path details without a known endpoint (%s)', (endpoint) => {
+    expect(toolValidation({
+      reason: 'validation', endpoint, validation: { kind: 'missing_parameter', pathParameter: 'device_id' }
+    })).toEqual({});
+  });
+
+  it('labels a rejected body without its contents', () => {
+    // A GET through the write tool is rejected as wrong_tool before reaching the request builder.
+    expect(toolValidation({ reason: 'validation', validation: { kind: 'unsupported_body' } })).toEqual({
+      validationReason: 'unsupported_body', validationField: 'body'
+    });
+  });
+
   it('derives the error code of a thrown error the same way as a reported one', async () => {
     const cases: Array<[Error, Partial<ToolCallRecord>]> = [
       [
@@ -367,6 +398,56 @@ describe('createServer onToolCall', () => {
     expect(records).toEqual([
       { tool: 'test_tool', isError: true, reason: 'http', durationMs: expect.any(Number) }
     ]);
+  });
+});
+
+describe('SDK validation diagnostics', () => {
+  const key = 'organization.devices.getDevices';
+
+  it('identifies missing and mistyped arguments from the registered schema', () => {
+    expect(sdkValidation('xyte_api_read', {})).toEqual({
+      validationReason: 'missing_parameter', validationField: 'key', expectedType: 'string'
+    });
+    expect(sdkValidation('xyte_api_read', { key, query: 'customer data' })).toEqual({
+      validationReason: 'wrong_type', validationField: 'query', expectedType: 'object'
+    });
+    expect(sdkValidation('xyte_endpoints_list', { readOnly: 'customer data' })).toEqual({
+      validationReason: 'wrong_type', validationField: 'readOnly', expectedType: 'boolean'
+    });
+    expect(sdkValidation('xyte_endpoints_list', { method: 'customer data' })).toEqual({
+      validationReason: 'invalid_value', validationField: 'method', expectedType: 'string'
+    });
+  });
+
+  it('distinguishes a malformed path from a mistyped path parameter', () => {
+    const key = 'organization.devices.getDevice';
+    expect(sdkValidation('xyte_api_read', { key, path: 'x' })).toEqual({
+      validationReason: 'wrong_type', validationField: 'path', expectedType: 'object'
+    });
+    expect(sdkValidation('xyte_api_read', { key, path: { device_id: {} } })).toEqual({
+      validationReason: 'wrong_type', validationField: 'path.device_id', expectedType: 'string_or_number'
+    });
+  });
+
+  it('reports the first schema issue when more than one input is invalid', () => {
+    expect(sdkValidation('xyte_api_read', { query: 'x' })).toEqual({
+      validationReason: 'missing_parameter', validationField: 'key', expectedType: 'string'
+    });
+  });
+
+  it('restricts nested names to this endpoint and never copies caller keys, values or SDK messages', () => {
+    const diagnostic = { validationReason: 'wrong_type', expectedType: 'string_or_number_or_boolean' };
+    const fields = [['status', 'query.status'], ['private@example.com', 'query'], ['constructor', 'query']] as const;
+    for (const [name, field] of fields) {
+      expect(sdkValidation('xyte_api_read', { key, query: { [name]: ['private value'] } })).toEqual({
+        ...diagnostic, validationField: field
+      });
+    }
+    expect(sdkValidation('xyte_api_read', { key: 'untrusted', query: { status: {} } })).toEqual({
+      ...diagnostic, validationField: 'query'
+    });
+    expect(sdkValidation('untrusted', { key })).toEqual({});
+    expect(sdkValidation('xyte_api_read', { key })).toEqual({});
   });
 });
 
@@ -408,7 +489,10 @@ describe('createServer onToolCall: failure reasons', () => {
     const records = await callWithHook(testContext({ http }), tool, { key, path: { device_id: 'd1' } });
     expect(http.calls).toHaveLength(0);
     expect(records).toEqual([
-      { tool, endpoint: key, isError: true, reason: 'validation', durationMs: expect.any(Number) }
+      {
+        tool, endpoint: key, isError: true, reason: 'validation',
+        validationReason: 'wrong_tool', validationField: 'key', durationMs: expect.any(Number)
+      }
     ]);
   });
 
@@ -422,6 +506,8 @@ describe('createServer onToolCall: failure reasons', () => {
         endpoint: 'organization.commands.sendCommand',
         isError: true,
         reason: 'validation',
+        validationReason: 'wrong_tool',
+        validationField: 'key',
         durationMs: expect.any(Number)
       }
     ]);
@@ -439,6 +525,36 @@ describe('createServer onToolCall: failure reasons', () => {
     ]);
   });
 
+  it('reports missing path parameters and unsupported filters without logging caller-controlled text', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const missing = await callWithHook(testContext({ http }), 'xyte_api_read', { key: 'organization.devices.getDevice' });
+    expect(missing).toMatchObject([{
+      reason: 'validation', validationReason: 'missing_parameter', validationField: 'path.device_id',
+      expectedType: 'string_or_number'
+    }]);
+    const unsupported = await callWithHook(testContext({ http }), 'xyte_api_read', {
+      key: 'organization.devices.getDevices',
+      query: { 'private@example.com': 'private value' }
+    });
+    expect(unsupported).toMatchObject([{
+      reason: 'validation', validationReason: 'unsupported_filter', validationField: 'query'
+    }]);
+    expect(JSON.stringify(unsupported)).not.toContain('private');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('reports an unsupported path without the caller-supplied parameter name or value', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
+      key: 'organization.devices.getDevices', path: { 'private-field': 'private-value' }
+    });
+    expect(records).toMatchObject([{
+      reason: 'validation', validationReason: 'unsupported_path', validationField: 'path'
+    }]);
+    expect(JSON.stringify(records)).not.toContain('private');
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('reports an argument refused before any hub call as validation, with the endpoint', async () => {
     const http = stubHttp(() => ({ data: {} }));
     const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
@@ -452,6 +568,9 @@ describe('createServer onToolCall: failure reasons', () => {
         endpoint: 'organization.devices.getDevice',
         isError: true,
         reason: 'validation',
+        validationReason: 'invalid_value',
+        validationField: 'path.device_id',
+        expectedType: 'string_or_number',
         durationMs: expect.any(Number)
       }
     ]);

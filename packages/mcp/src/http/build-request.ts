@@ -51,7 +51,8 @@ export function buildRequest(
     throw new XyteError(
       'validation',
       `${endpoint.key} is missing required path parameter(s): ${missing.join(', ')}`,
-      [`Required: ${endpoint.pathParams.join(', ') || '(none)'}`]
+      [`Required: ${endpoint.pathParams.join(', ') || '(none)'}`],
+      { kind: 'missing_parameter', pathParameter: missing[0]! }
     );
   }
 
@@ -62,7 +63,8 @@ export function buildRequest(
     throw new XyteError(
       'validation',
       `${endpoint.key} does not accept path parameter(s): ${unexpectedPath.join(', ')}`,
-      [`Accepted: ${endpoint.pathParams.join(', ') || '(none)'}`]
+      [`Accepted: ${endpoint.pathParams.join(', ') || '(none)'}`],
+      { kind: 'unsupported_path' }
     );
   }
 
@@ -73,7 +75,8 @@ export function buildRequest(
     throw new XyteError(
       'validation',
       `${endpoint.key} does not accept query parameter(s): ${unexpectedQuery.join(', ')}`,
-      [`Accepted: ${endpoint.queryParams.join(', ') || '(none)'}`]
+      [`Accepted: ${endpoint.queryParams.join(', ') || '(none)'}`],
+      { kind: 'unsupported_filter' }
     );
   }
 
@@ -82,7 +85,8 @@ export function buildRequest(
     throw new XyteError(
       'validation',
       `${endpoint.key} is a ${endpoint.method} and does not take a request body.`,
-      ['Use query parameters instead.']
+      ['Use query parameters instead.'],
+      { kind: 'unsupported_body' }
     );
   }
 
@@ -127,7 +131,9 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
     if (!text) {
       throw new XyteError(
         'validation',
-        `${endpoint.key}: path parameter "${name}" is empty.`
+        `${endpoint.key}: path parameter "${name}" is empty.`,
+        [],
+        { kind: 'invalid_value', pathParameter: name }
       );
     }
     // encodeURIComponent leaves dots alone, and URL normalisation then turns
@@ -135,7 +141,9 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
     if (text === '.' || text === '..') {
       throw new XyteError(
         'validation',
-        `${endpoint.key}: path parameter "${name}" cannot be "${text}".`
+        `${endpoint.key}: path parameter "${name}" cannot be "${text}".`,
+        [],
+        { kind: 'invalid_value', pathParameter: name }
       );
     }
     // Encoded, "../users" still reaches the hub as "..%2Fusers", and a server
@@ -145,7 +153,8 @@ function substitutePath(endpoint: EndpointSpec, pathArgs: PathArgs): string {
       throw new XyteError(
         'validation',
         `${endpoint.key}: path parameter "${name}" cannot contain "/", "\\" or "%".`,
-        ['Pass the bare id, as returned by the hub.']
+        ['Pass the bare id, as returned by the hub.'],
+        { kind: 'invalid_value', pathParameter: name }
       );
     }
     return encodeURIComponent(text);

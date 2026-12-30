@@ -127,11 +127,11 @@ async function callEndpoint(
 
   // On a read-only server the write policy below refuses it, naming no tool: there is no write tool.
   if (tool === 'read' && endpoint.mutating && context.allowWrites) {
-    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key });
+    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key, validation: { kind: 'wrong_tool' } });
     return errorResult(`${endpoint.key} makes a change. Use xyte_api_write for it.`);
   }
   if (tool === 'write' && !endpoint.mutating) {
-    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key });
+    context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key, validation: { kind: 'wrong_tool' } });
     return errorResult(`${endpoint.key} only reads data. Use xyte_api_read for it.`);
   }
 
@@ -174,6 +174,7 @@ async function callEndpoint(
     context.recordToolFailure?.({
       reason: isXyteError(error) ? error.kind : 'exception',
       endpoint: endpoint.key,
+      validation: isXyteError(error) ? error.validation : undefined,
       ...(errorCode ? { errorCode } : {})
     });
     return toErrorResult(

@@ -55,7 +55,7 @@ export const endpointDescribeTool = defineTool({
 
     if (endpoint.mutating && !context.allowWrites) {
       // Nothing was attempted, so not write-blocked: the key does not fit this connection.
-      context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key });
+      context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key, validation: { kind: 'wrong_tool' } });
       return errorResult(`${endpoint.key} makes a change. Changes are not available on this connection.`, [
         LOOK_ONLY_HINT
       ]);

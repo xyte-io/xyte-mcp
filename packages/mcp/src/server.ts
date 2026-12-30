@@ -6,6 +6,7 @@ import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
 import { EMBEDDED_ICONS } from './embedded-icons.js';
 import { eraseTool } from './tools/types.js';
+import { schemaValidation, toolValidation, type ValidationDetails } from './validation.js';
 import { VERSION } from './version.js';
 import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 import type { ToolContext, ToolFailure } from './context.js';
@@ -25,8 +26,14 @@ export const TOOLS: AnyToolDefinition[] = [
   eraseTool(apiWriteTool)
 ];
 
+/** SDK input failures occur before the tool handler can call onToolCall. */
+export function sdkValidation(toolName: string, args: unknown): ValidationDetails {
+  const tool = TOOLS.find((candidate) => candidate.name === toolName);
+  return tool ? schemaValidation(tool, args) : {};
+}
+
 /** One finished tool call, for the hosted server's logs. */
-export interface ToolCallRecord {
+export interface ToolCallRecord extends ValidationDetails {
   tool: string;
   /** Catalog key the call resolved to (the last hub request's, or the one a refusal named). */
   endpoint?: string;
@@ -170,6 +177,7 @@ export function createServer(
           const errorCode = loggableErrorCode(reported.reason, reported.errorCode);
           failure = {
             reason: reported.reason,
+            validation: reported.validation,
             ...(reported.endpoint && getEndpoint(reported.endpoint) ? { endpoint: reported.endpoint } : {}),
             ...(errorCode ? { errorCode } : {})
           };
@@ -207,6 +215,7 @@ export function createServer(
             isError,
             reason,
             errorCode: failure?.errorCode,
+            ...toolValidation(failure),
             durationMs: Math.round(performance.now() - startedAt)
           });
         }

@@ -20,17 +20,21 @@ function sent(fetchImpl: ReturnType<typeof stubFetch>) {
 }
 
 describe('withRateBucketSecret', () => {
-  it('sends the secret header to the hub origin, without following redirects', async () => {
+  it('sends the secret and request ID to the hub origin, without following redirects', async () => {
     const fetchImpl = stubFetch();
-    await withRateBucketSecret(HUB, SECRET, fetchImpl)(`${HUB}/core/v1/organization/devices`);
+    await withRateBucketSecret(HUB, SECRET, fetchImpl, 'test-request-id')(`${HUB}/core/v1/organization/devices`);
     const { headers, redirect } = sent(fetchImpl);
     expect(headers.get(RATE_BUCKET_SECRET_HEADER)).toBe(SECRET);
+    expect(headers.get('X-MCP-Request-Id')).toBe('test-request-id');
     expect(redirect).toBe('manual');
   });
 
-  it('returns the fetch unchanged when no secret is configured', () => {
+  it('returns fetch unchanged and omits the request ID when no secret is configured', async () => {
     const fetchImpl = stubFetch();
-    expect(withRateBucketSecret(HUB, undefined, fetchImpl)).toBe(fetchImpl);
+    const request = withRateBucketSecret(HUB, undefined, fetchImpl, 'test-request-id');
+    expect(request).toBe(fetchImpl);
+    await request(HUB);
+    expect(sent(fetchImpl).headers.has('X-MCP-Request-Id')).toBe(false);
   });
 
   it.each([
@@ -43,7 +47,7 @@ describe('withRateBucketSecret', () => {
     async (url) => {
       const fetchImpl = stubFetch();
       const init = { method: 'GET', headers: { Accept: 'application/json' } };
-      await withRateBucketSecret(HUB, SECRET, fetchImpl)(url, init);
+      await withRateBucketSecret(HUB, SECRET, fetchImpl, 'test-request-id')(url, init);
       expect(fetchImpl).toHaveBeenCalledWith(url, init);
     }
   );

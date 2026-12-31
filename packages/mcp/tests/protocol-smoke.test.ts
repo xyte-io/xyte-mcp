@@ -2,7 +2,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:chil
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
+import { allEndpoints } from '../src/catalog/catalog.js';
 
 /**
  * Drives a real server process over stdio, exercising the actual protocol
@@ -104,6 +104,7 @@ let harness: ServerHarness | undefined;
 function start(env: Record<string, string> = {}): ServerHarness {
   harness = new ServerHarness({
     XYTE_ORG_API_KEY: 'org-key-abcdef123456',
+    XYTE_PARTNER_API_KEY: '',
     ...env
   });
   return harness;
@@ -132,13 +133,12 @@ describe('stdio protocol', () => {
     expect(response.result?.instructions).toContain('ENABLED');
     // D4: no destructive change or removal before the user's own yes in the conversation.
     expect(response.result?.instructions).toContain("explicit yes");
-    expect(response.result?.instructions).toContain('already exists');
-    expect(response.result?.instructions).toContain('read back the customers');
+    expect(response.result?.instructions).toContain('any removal or any change to something active or scheduled: first tell the user');
     expect(response.result?.instructions).toContain('API times are UTC');
     expect(response.result?.instructions).toContain('Before you propose any DELETE or removal');
     expect(response.result?.instructions).toContain('no ids');
     expect(response.result?.instructions).toContain('do not pre-encode "+" as "%2B"');
-    expect(response.result?.instructions).toContain('approving an order (it cannot be undone)');
+    expect(response.result?.instructions).not.toMatch(/approving an order|live coupon|tag off an organization/);
     expect(response.result?.instructions).not.toContain('XYTE_');
   });
 
@@ -201,31 +201,30 @@ describe('stdio protocol', () => {
     expect(result.content[0]?.text).toContain('Tool xyte_api_write not found');
   });
 
-  it.each([
-    [{}, allEndpoints().length],
-    [{ XYTE_MCP_READ_ONLY: '1' }, listEndpoints({ includeMutating: false }).length]
-  ])('prints the usable endpoint count at boot (%j)', async (env, count) => {
+  it.each<{ env: Record<string, string>; scopes: string[]; writes: boolean }>([
+    { env: {}, scopes: ['organization'], writes: true },
+    { env: { XYTE_MCP_READ_ONLY: '1' }, scopes: ['organization'], writes: false },
+    { env: { XYTE_ORG_API_KEY: '', XYTE_PARTNER_API_KEY: 'partner-key' }, scopes: ['partner'], writes: true },
+    { env: { XYTE_PARTNER_API_KEY: 'partner-key' }, scopes: ['organization', 'partner'], writes: true }
+  ])('discovers only configured scopes over stdio ($scopes, writes: $writes)', async ({ env, scopes, writes }) => {
+    const expected = allEndpoints().filter((endpoint) =>
+      scopes.includes(endpoint.authScope) && (writes || !endpoint.mutating)
+    );
     const server = start(env);
-    await server.handshake();
-    expect(server.stderr.join('')).toContain(`xyte-mcp ready over stdio — ${count} endpoints,`);
-  });
-
-  it('runs a discovery tool end to end', async () => {
-    const server = start();
-    await server.handshake();
+    const init = await server.handshake();
+    expect(server.stderr.join('')).toContain(`xyte-mcp ready over stdio — ${expected.length} endpoints,`);
+    expect(init.result?.instructions).toContain(`over ${expected.length} public endpoints`);
+    if (writes && scopes.includes('partner')) {
+      expect(init.result?.instructions).toContain('read back the customers');
+      expect(init.result?.instructions).toContain('approving an order (it cannot be undone)');
+    }
     const response = await server.request(3, 'tools/call', {
       name: 'xyte_endpoints_list',
-      arguments: { namespace: 'partner' }
+      arguments: {}
     });
-
-    const result = response.result as {
-      isError?: boolean;
-      structuredContent?: { count: number };
-      content: Array<{ type: string; text: string }>;
-    };
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent?.count).toBeGreaterThan(0);
-    expect(result.content[0]?.text).toContain('partner.');
+    const rows = response.result?.structuredContent as { endpoints: Array<{ key: string }> };
+    expect(rows).toMatchObject({ count: expected.length, totalAvailable: expected.length });
+    expect(rows.endpoints.map((row) => row.key)).toEqual(expected.map((endpoint) => endpoint.key));
   });
 
   it('rejects a mutating call through the real protocol path when read-only', async () => {

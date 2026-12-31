@@ -8,7 +8,7 @@ import { endpointsListTool } from '../src/tools/endpoints-list.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '../src/http/errors.js';
 import { createHttpClient } from '../src/http/client.js';
 import { REDACTED } from '../src/redact.js';
-import { allEndpoints, getEndpoint, listEndpoints } from '../src/catalog/catalog.js';
+import { allEndpoints, getEndpoint } from '../src/catalog/catalog.js';
 import { stubHttp, testContext } from './support/context.js';
 
 const READ_KEY = 'organization.devices.getDevices';
@@ -30,6 +30,9 @@ function suggestedKeys(text: string | undefined): string[] {
 }
 
 describe('xyte_endpoints_list', () => {
+  const organization = allEndpoints().filter((endpoint) => endpoint.authScope === 'organization');
+  const lookups = organization.filter((endpoint) => !endpoint.mutating).length;
+
   it('returns compact rows and a total', async () => {
     // Handlers may be sync or async; awaiting covers both.
     const result = await endpointsListTool.handler({}, testContext());
@@ -37,6 +40,25 @@ describe('xyte_endpoints_list', () => {
     expect(structured.count).toBeGreaterThan(50);
     expect(structured.endpoints).toHaveLength(structured.count);
     expect(result.isError).toBeUndefined();
+  });
+
+  it('keeps hidden scopes out of search, group hints and write advice', async () => {
+    const search = await endpointsListTool.handler({ search: 'list devices' }, READ_ONLY);
+    expect(search.content[0]?.text).toContain(READ_KEY);
+    expect(search.content[0]?.text).not.toContain('partner.');
+    const hidden = await endpointsListTool.handler({ namespace: 'partner', readOnly: false }, READ_ONLY);
+    expect(hidden.structuredContent).toEqual({ count: 0, totalAvailable: lookups, endpoints: [] });
+    const groups = [...new Set(organization.filter((e) => !e.mutating && e.group).map((e) => e.group))].sort();
+    expect(hidden.content[0]?.text).toContain(`Available groups: ${groups.join(', ')}`);
+    expect(hidden.content[0]?.text).not.toContain('make a change');
+    expect(hidden.content[0]?.text).not.toContain('coupons');
+  });
+
+  it('includes both scopes in a dual-key group hint', async () => {
+    const context = testContext({ credentials: { organization: 'org-key', partner: 'partner-key' } });
+    const result = await endpointsListTool.handler({ group: 'no-such-group' }, context);
+    expect(result.content[0]?.text).toContain('coupons');
+    expect(result.content[0]?.text).toContain('spaces');
   });
 
   it('narrows by search', async () => {
@@ -87,7 +109,6 @@ describe('xyte_endpoints_list', () => {
   });
 
   it('lists and counts only lookups on a read-only server', async () => {
-    const lookups = listEndpoints({ includeMutating: false }).length;
     const result = await endpointsListTool.handler({}, READ_ONLY);
     const structured = result.structuredContent as {
       count: number;
@@ -130,8 +151,8 @@ describe('xyte_endpoints_list', () => {
   it('lists and counts every endpoint, marking writes, on a write-enabled server', async () => {
     const result = await endpointsListTool.handler({}, testContext());
     const structured = result.structuredContent as { count: number; totalAvailable: number };
-    expect(structured.count).toBe(allEndpoints().length);
-    expect(structured.totalAvailable).toBe(allEndpoints().length);
+    expect(structured.count).toBe(organization.length);
+    expect(structured.totalAvailable).toBe(organization.length);
     expect(result.content[0]?.text).toContain(`${WRITE_KEY}  [POST write]`);
   });
 
@@ -143,8 +164,56 @@ describe('xyte_endpoints_list', () => {
       endpoints: Array<{ mutating: boolean }>;
     };
     expect(structured.endpoints.every((row) => !row.mutating)).toBe(true);
-    expect(structured.count).toBe(listEndpoints({ includeMutating: false }).length);
-    expect(structured.totalAvailable).toBe(allEndpoints().length);
+    expect(structured.count).toBe(lookups);
+    expect(structured.totalAvailable).toBe(organization.length);
+  });
+});
+
+describe('credential-scoped discovery', () => {
+  it('withholds the contract and limits suggestions from both tools', async () => {
+    const recordToolFailure = vi.fn();
+    const key = 'partner.coupons.getCoupons';
+    const hidden = await endpointDescribeTool.handler({ key }, { ...READ_ONLY, recordToolFailure });
+    expect(recordToolFailure).toHaveBeenCalledWith({ reason: 'config', endpoint: key });
+    expect(hidden.isError).toBe(true);
+    expect(hidden.structuredContent).toBeUndefined();
+    expect(hidden.content[0]?.text).not.toContain('/core/v1/partner');
+    for (const tool of [endpointDescribeTool, apiReadTool]) {
+      const result = await tool.handler({ key: 'partner.devices.getDevic' }, READ_ONLY);
+      const keys = suggestedKeys(result.content[0]?.text);
+      expect(keys).toContain(READ_KEY);
+      expect(keys.every((key) => key.startsWith('organization.') && !getEndpoint(key)?.mutating)).toBe(true);
+    }
+  });
+
+  it('refuses a missing partner key on a read-only local server before a request', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiReadTool.handler({ key: 'partner.coupons.getCoupons' }, { ...READ_ONLY, http });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('no partner access');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('does not recommend a write or ask for confirmation without a partner credential', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    for (const tool of [apiReadTool, apiWriteTool]) {
+      const result = await tool.handler({ key: 'partner.coupons.deleteCoupon' }, testContext({ http }));
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('no partner access');
+      expect(result.content[0]?.text).not.toMatch(/xyte_api_write|confirm/);
+    }
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('describes and runs a partner read with a partner key', async () => {
+    const http = stubHttp(() => ({ data: [] }));
+    const context = testContext({ http, credentials: { partner: 'partner-key' }, allowWrites: false });
+    const args = { key: 'partner.coupons.getCoupons' };
+    expect((await endpointDescribeTool.handler(args, context)).structuredContent).toMatchObject(args);
+    expect((await apiReadTool.handler(args, context)).isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    expect(http.calls[0]?.endpointKey).toBe(args.key);
+    expect((await endpointDescribeTool.handler({ key: READ_KEY }, context)).isError).toBe(true);
   });
 });
 

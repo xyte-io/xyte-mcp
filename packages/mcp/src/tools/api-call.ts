@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { getEndpoint, suggestKeys } from '../catalog/catalog.js';
+import { discoveryAccess, getEndpoint, suggestKeys } from '../catalog/catalog.js';
 import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
-import { buildRequest } from '../http/build-request.js';
+import { buildRequest, missingCredentialError } from '../http/build-request.js';
 import type { HttpRequest, HttpResponse } from '../http/client.js';
 import {
   APPLICATION_PAUSED_HINT,
@@ -31,7 +31,7 @@ const querySchema = z
 const readInputSchema = {
   key: z
     .string()
-    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.devices.getDevices".'),
+    .describe('Endpoint key from xyte_endpoints_list.'),
   path: pathSchema,
   query: querySchema
 };
@@ -39,7 +39,7 @@ const readInputSchema = {
 const writeInputSchema = {
   key: z
     .string()
-    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.commands.sendCommand".'),
+    .describe('Write endpoint key from xyte_endpoints_list.'),
   path: pathSchema,
   query: querySchema,
   body: z.unknown().optional().describe('JSON request body.'),
@@ -124,13 +124,20 @@ async function callEndpoint(
   if (!endpoint) {
     // Never the caller's key: it is free text.
     context.recordToolFailure?.({ reason: 'unknown-endpoint' });
-    const suggestions = suggestKeys(args.key, { includeMutating: context.allowWrites });
+    const suggestions = suggestKeys(args.key, discoveryAccess(context));
     return errorResult(
       `Unknown endpoint key: ${args.key}`,
       suggestions.length
         ? [`Did you mean: ${suggestions.join(', ')}`]
         : ['Use xyte_endpoints_list to see available endpoints.']
     );
+  }
+
+  // With writes enabled, avoid recommending a tool or confirmation the caller cannot use.
+  // Read-only servers refuse changes first. For lookups, buildRequest reports missing credentials.
+  if (context.allowWrites && !context.credentials[endpoint.authScope]) {
+    context.recordToolFailure?.({ reason: 'config', endpoint: endpoint.key });
+    return toErrorResult(missingCredentialError(endpoint, context), endpoint, context);
   }
 
   // On a read-only server the write policy below refuses it, naming no tool: there is no write tool.

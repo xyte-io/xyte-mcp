@@ -558,7 +558,8 @@ describe('xyte_api_read filtered totals', () => {
     { data: { items: [], next_page: null }, expected: 0 },
     { data: { items: [{ id: 1 }, { id: 2 }], next_page: null }, expected: 2 },
     { data: { items: [{ id: 1 }], next_page: 2, total_count: 2300 }, expected: 2300 },
-    { data: { items: [], has_next_page: false }, expected: 0 }
+    { data: { items: [], has_next_page: false }, expected: 0 },
+    { data: { items: [{ id: 1 }, { id: 2 }], has_next_page: false }, expected: 2 }
   ])('uses complete pages and native counts without extra calls ($expected)', async ({ data, expected }) => {
     const http = stubHttp(() => ({ data }));
     const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
@@ -577,11 +578,23 @@ describe('xyte_api_read filtered totals', () => {
   });
 
   it.each([-1, 1.2, '10'])('never promotes an invalid total %s to an exact count', async (total_count) => {
-    const data = { items: [{ id: 1 }], next_page: null, total_count };
+    for (const next_page of [null, 2]) {
+      const data = { items: [{ id: 1 }], next_page, total_count };
+      const http = stubHttp(() => ({ data }));
+      const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
+      expect(result.content[0]!.text).toContain('total_count unavailable');
+      expect(result.structuredContent?.data).toEqual(data);
+    }
+  });
+
+  it('keeps paging on Hub versions without device totals', async () => {
+    const data = { items: [{ id: 1 }], next_page: 2 };
     const http = stubHttp(() => ({ data }));
     const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
-    expect(result.content[0]!.text).toContain('total_count unavailable');
     expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('total_count unavailable');
+    expect(result.content[0]!.text).toContain('query.page=2');
+    expect(http.calls).toHaveLength(1);
   });
 
   it('suggests the next page for boolean pagination without inferring a partial total', async () => {
@@ -589,6 +602,7 @@ describe('xyte_api_read filtered totals', () => {
     const http = stubHttp(() => ({ data }));
     const result = await apiReadTool.handler({ key: 'organization.devices.getHistories' }, testContext({ http }));
     expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('total_count unavailable');
     expect(result.content[0]!.text).toContain('query.page=2');
     expect(http.calls).toHaveLength(1);
   });

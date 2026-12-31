@@ -245,8 +245,8 @@ describe('createServer onToolCall', () => {
     expect(records).toMatchObject([{ status: 200, isError: true, reason: 'exception', errorCode: 'unexpected_response' }]);
   });
 
-  it('distinguishes a derived count from an actual Hub count', async () => {
-    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page: null } }));
+  it.each([2, null])('only reports totals supplied by Hub (next_page=%s)', async (next_page) => {
+    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page } }));
     const records = await callWithHook(testContext({ http }), 'xyte_api_read', { key: 'organization.devices.getDevices' });
     expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: false, projected: false }]);
   });

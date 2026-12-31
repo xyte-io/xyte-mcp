@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { allEndpoints, listEndpoints } from '../src/catalog/catalog.js';
+import { allEndpoints } from '../src/catalog/catalog.js';
 import { XyteError, XyteHttpError } from '../src/http/errors.js';
 import { createServer, sdkValidation, TOOLS, type ToolCallRecord } from '../src/server.js';
 import { textResult, type AnyToolDefinition } from '../src/tools/types.js';
@@ -64,8 +64,7 @@ function hubRequest(endpointKey: string): HttpRequest {
 }
 
 describe('createServer tools and instructions', () => {
-  const LOOKUPS = listEndpoints({ includeMutating: false }).length;
-  const ALL = allEndpoints().length;
+  const organization = allEndpoints().filter((endpoint) => endpoint.authScope === 'organization');
 
   it('lists only the three lookup tools on a read-only server', async () => {
     const tools = await withClient(createServer(testContext({ allowWrites: false })), (client) => client.listTools());
@@ -129,7 +128,7 @@ describe('createServer tools and instructions', () => {
     const instructions = await withClient(createServer(testContext({ allowWrites: false })), async (client) =>
       client.getInstructions()
     );
-    expect(instructions).toContain(`Xyte platform API access over ${LOOKUPS} public endpoints.`);
+    expect(instructions).toContain(`Xyte platform API access over ${organization.filter((endpoint) => !endpoint.mutating).length} public endpoints.`);
     expect(instructions).toContain(
       'Start with xyte_endpoints_list to find an endpoint, then xyte_endpoint_describe to check its ' +
         'parameters, then xyte_api_read to look something up.'
@@ -138,11 +137,11 @@ describe('createServer tools and instructions', () => {
     expect(instructions).not.toContain('xyte_api_write');
   });
 
-  it('names both tools and counts every endpoint in the write-enabled instructions', async () => {
+  it('names both tools and counts all organization endpoints in the write-enabled instructions', async () => {
     const instructions = await withClient(createServer(testContext({ allowWrites: true })), async (client) =>
       client.getInstructions()
     );
-    expect(instructions).toContain(`Xyte platform API access over ${ALL} public endpoints.`);
+    expect(instructions).toContain(`Xyte platform API access over ${organization.length} public endpoints.`);
     expect(instructions).toContain(
       'then xyte_api_read to look something up, or xyte_api_write to make a change.'
     );

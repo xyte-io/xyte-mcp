@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { getEndpoint, suggestKeys } from '../catalog/catalog.js';
+import { discoveryAccess, getEndpoint, suggestKeys } from '../catalog/catalog.js';
 import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
 import { buildRequest } from '../http/build-request.js';
@@ -31,7 +31,7 @@ const querySchema = z
 const readInputSchema = {
   key: z
     .string()
-    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.devices.getDevices".'),
+    .describe('Endpoint key from xyte_endpoints_list.'),
   path: pathSchema,
   query: querySchema
 };
@@ -39,7 +39,7 @@ const readInputSchema = {
 const writeInputSchema = {
   key: z
     .string()
-    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.commands.sendCommand".'),
+    .describe('Write endpoint key from xyte_endpoints_list.'),
   path: pathSchema,
   query: querySchema,
   body: z.unknown().optional().describe('JSON request body.'),
@@ -124,7 +124,7 @@ async function callEndpoint(
   if (!endpoint) {
     // Never the caller's key: it is free text.
     context.recordToolFailure?.({ reason: 'unknown-endpoint' });
-    const suggestions = suggestKeys(args.key, { includeMutating: context.allowWrites });
+    const suggestions = suggestKeys(args.key, discoveryAccess(context));
     return errorResult(
       `Unknown endpoint key: ${args.key}`,
       suggestions.length

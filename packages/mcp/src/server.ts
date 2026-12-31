@@ -1,5 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { getEndpoint, usableEndpointCount } from './catalog/catalog.js';
+import { discoveryAccess, getEndpoint, listEndpoints } from './catalog/catalog.js';
 import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
 import { apiReadTool, apiWriteTool } from './tools/api-call.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
@@ -90,7 +90,7 @@ export function createServer(
     },
     {
       instructions:
-        `Xyte platform API access over ${usableEndpointCount(context.allowWrites)} public endpoints.\n\n` +
+        `Xyte platform API access over ${listEndpoints(discoveryAccess(context)).length} public endpoints.\n\n` +
         'Start with xyte_endpoints_list to find an endpoint, then ' +
         'xyte_endpoint_describe to check its parameters, then ' +
         (context.allowWrites

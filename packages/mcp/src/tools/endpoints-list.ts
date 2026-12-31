@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
+import { discoveryAccess, listEndpoints, listGroups } from '../catalog/catalog.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
@@ -10,7 +10,7 @@ const inputSchema = {
   group: z
     .string()
     .optional()
-    .describe('Restrict to one resource group, e.g. "devices" or "spaces".'),
+    .describe('Restrict to one resource group, e.g. "devices".'),
   method: z
     .enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
     .optional()
@@ -19,7 +19,7 @@ const inputSchema = {
     .string()
     .optional()
     .describe(
-      'Words to look for, e.g. "list devices" or "send a command". Matches every word in key, ' +
+      'Words to look for, e.g. "list devices". Matches every word in key, ' +
         'title and path (common verbs have synonyms), or the exact phrase there or in the ' +
         'description. Best match first. "list" or "show" alone returns every Get endpoint, so ' +
         'add a noun or a group.'
@@ -59,17 +59,16 @@ export const endpointsListTool = defineTool({
     openWorldHint: false
   }),
   handler: (args, context) => {
+    const access = discoveryAccess(context);
+    const visible = { ...access, includeMutating: access.includeMutating && !args.readOnly };
     const filter = {
+      ...visible,
       ...(args.namespace ? { namespace: args.namespace } : {}),
       ...(args.group ? { group: args.group } : {}),
       ...(args.method ? { method: args.method } : {}),
       ...(args.search ? { search: args.search } : {})
     };
-    // A read-only server never lists what it would refuse.
-    const matches = listEndpoints({
-      ...filter,
-      ...(args.readOnly || !context.allowWrites ? { includeMutating: false } : {})
-    });
+    const matches = listEndpoints(filter);
 
     const rows = matches.map((endpoint) => ({
       key: endpoint.key,
@@ -81,18 +80,18 @@ export const endpointsListTool = defineTool({
 
     const structured = {
       count: rows.length,
-      totalAvailable: usableEndpointCount(context.allowWrites),
+      totalAvailable: listEndpoints(access).length,
       endpoints: rows
     };
 
     if (rows.length === 0) {
-      const onlyChangesMatched = !context.allowWrites && listEndpoints(filter).length > 0;
+      const onlyChangesMatched = !context.allowWrites && listEndpoints({ ...filter, includeMutating: true }).length > 0;
       return textResult(
         (onlyChangesMatched
           ? 'No endpoints matched.\n\nEndpoints that make a change are not available on this connection. ' +
             'Look for an endpoint that only reads data instead.'
           : `No endpoints matched. ${args.search?.trim() ? 'Search for one word, or filter by group.' : 'Drop a filter.'}`) +
-          `\n\nAvailable groups: ${listGroups().join(', ')}`,
+          `\n\nAvailable groups: ${listGroups(undefined, visible).join(', ')}`,
         structured
       );
     }

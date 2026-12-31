@@ -8,7 +8,7 @@ import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.
 import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 import { isJsonContentType } from '@modelcontextprotocol/sdk/shared/mediaType.js';
-import { usableEndpointCount } from '@xyteai/mcp/catalog/catalog.js';
+import { discoveryAccess, usableEndpointCount } from '@xyteai/mcp/catalog/catalog.js';
 import {
   DEFAULT_HUB_URL,
   resolveConfig,
@@ -523,9 +523,11 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 
+  // OAuth replaces process credentials with the signed-in organization's token on every request.
+  const scopes = oauth ? (['organization'] as const) : discoveryAccess(config).authScopes;
   const auth = oauth ? `oauth (${oauth.issuerUrl}, sign-in: hub oauth)` : 'static bearer';
   log(
-    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${usableEndpointCount(config.allowWrites)} endpoints, ` +
+    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${usableEndpointCount(config.allowWrites, scopes)} endpoints, ` +
       `auth: ${auth}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
   );
   if (config.baseUrls.hub !== DEFAULT_HUB_URL) {

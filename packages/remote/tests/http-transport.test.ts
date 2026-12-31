@@ -9,7 +9,7 @@ import { PgOAuthStore } from '../src/oauth/pg-store.js';
 import { MemoryOAuthStore } from '../src/oauth/store.js';
 import { clientClassifier, observeTransport, type Trace } from '../src/transports/mcp-trace.js';
 import { startHttpServer } from '../src/transports/http.js';
-import { allEndpoints, listEndpoints } from '@xyteai/mcp/catalog/catalog.js';
+import { allEndpoints } from '@xyteai/mcp/catalog/catalog.js';
 import { createTestSchema, listDevices, newTokenKey, serverEnv, signIn, startFakeHub } from './support/two-process.js';
 
 /**
@@ -63,6 +63,7 @@ class HttpHarness {
         PORT: String(port),
         XYTE_MCP_HTTP_TOKEN: TOKEN,
         XYTE_ORG_API_KEY: ORG_KEY,
+        XYTE_PARTNER_API_KEY: '',
         ...env
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -646,8 +647,8 @@ describe('http transport', () => {
   });
 
   it.each([
-    [{}, listEndpoints({ includeMutating: false }).length],
-    [{ XYTE_MCP_ALLOW_WRITES: '1' }, allEndpoints().length]
+    [{}, allEndpoints().filter((endpoint) => endpoint.authScope === 'organization' && !endpoint.mutating).length],
+    [{ XYTE_MCP_ALLOW_WRITES: '1' }, allEndpoints().filter((endpoint) => endpoint.authScope === 'organization').length]
   ])('prints the usable endpoint count at boot (%j)', async (env, count) => {
     const server = await start(env);
     expect(server.stderr.join('')).toContain(`/mcp — ${count} endpoints,`);

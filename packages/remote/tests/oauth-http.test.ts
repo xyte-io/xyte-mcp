@@ -14,6 +14,7 @@ import { connect } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import { allEndpoints } from '@xyteai/mcp/catalog/catalog.js';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -228,6 +229,7 @@ beforeAll(async () => {
     XYTE_MCP_HUB_OAUTH_CLIENT_ID: 'mcp-client',
     XYTE_MCP_HUB_OAUTH_CLIENT_SECRET: 'mcp-secret',
     XYTE_ORG_API_KEY: ORG_KEY,
+    XYTE_PARTNER_API_KEY: 'unused-process-partner-key',
     XYTE_HUB_URL: `http://127.0.0.1:${hubPort}`,
     XYTE_MCP_READ_ONLY: '1',
     DATABASE_URL: databaseUrl,
@@ -754,6 +756,41 @@ describe('oauth over http, in order', () => {
       reason: 'http'
     });
     expect(events('tool_call')[1]!.error_code).toBeUndefined();
+  });
+
+  it('advertises only organization lookups for a signed-in read-only connection', async () => {
+    const expected = allEndpoints().filter((endpoint) => endpoint.authScope === 'organization' && !endpoint.mutating);
+    const init = await mcp(accessToken, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
+    });
+    const { result } = (await init.json()) as { result: { instructions: string } };
+    expect(result.instructions).toContain(`over ${expected.length} public endpoints`);
+    expect(result.instructions).not.toContain('xyte_api_write');
+    const listed = await mcp(accessToken, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const tools = (await listed.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(tools.result.tools.map((tool) => tool.name).sort()).toEqual([
+      'xyte_api_read', 'xyte_endpoint_describe', 'xyte_endpoints_list'
+    ]);
+
+    const before = hub.requests.length;
+    const response = await mcp(accessToken, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'xyte_endpoints_list', arguments: {} }
+    });
+    const list = (await response.json()) as { result: { structuredContent: { endpoints: Array<{ key: string }> } } };
+    const rows = list.result.structuredContent;
+    expect(rows).toMatchObject({ count: expected.length, totalAvailable: expected.length });
+    expect(rows.endpoints.map((row) => row.key)).toEqual(expected.map((endpoint) => endpoint.key));
+
+    for (const name of ['xyte_endpoint_describe', 'xyte_api_read']) {
+      const denied = await mcp(accessToken, {
+        jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: { name, arguments: { key: 'partner.coupons.getCoupons' } }
+      });
+      expect(await denied.json()).toMatchObject({ result: { isError: true } });
+    }
+    expect(hub.requests).toHaveLength(before);
   });
 
   /** One xyte_api_read; returns the tool_call line it wrote. */

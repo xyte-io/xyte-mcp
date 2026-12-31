@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { getEndpoint, suggestKeys } from '../catalog/catalog.js';
+import { discoveryAccess, getEndpoint, suggestKeys } from '../catalog/catalog.js';
 import { LOOK_ONLY_HINT } from '../write-policy.js';
 import { defineTool, errorResult, textResult } from './types.js';
 
 const inputSchema = {
   key: z
     .string()
-    .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.devices.getDevices".')
+    .describe('Endpoint key from xyte_endpoints_list.')
 };
 
 const outputSchema = {
@@ -41,10 +41,10 @@ export const endpointDescribeTool = defineTool({
   }),
   handler: (args, context) => {
     const endpoint = getEndpoint(args.key);
-    if (!endpoint) {
+    if (!endpoint || !context.credentials[endpoint.authScope]) {
       // Never the caller's key: it is free text.
       context.recordToolFailure?.({ reason: 'unknown-endpoint' });
-      const suggestions = suggestKeys(args.key, { includeMutating: context.allowWrites });
+      const suggestions = suggestKeys(args.key, discoveryAccess(context));
       return errorResult(
         `Unknown endpoint key: ${args.key}`,
         suggestions.length

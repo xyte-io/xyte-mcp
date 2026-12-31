@@ -1,5 +1,6 @@
 import catalog from './endpoints.generated.json' with { type: 'json' };
-import type { EndpointSpec, GeneratedCatalog, HttpMethod, Namespace } from './types.js';
+import type { ServerConfig } from '../config.js';
+import type { AuthScope, EndpointSpec, GeneratedCatalog, HttpMethod, Namespace } from './types.js';
 
 const generated = catalog as GeneratedCatalog;
 
@@ -11,14 +12,24 @@ const BY_KEY = new Map<string, EndpointSpec>(
   ENDPOINTS.map((endpoint) => [endpoint.key, endpoint])
 );
 
-export interface EndpointFilter {
+interface EndpointAccess {
+  /** Omitted for catalog-wide queries. An empty set of credentials exposes nothing. */
+  authScopes?: readonly AuthScope[];
+  /** When false, mutating endpoints are omitted. */
+  includeMutating?: boolean;
+}
+
+export function discoveryAccess({ credentials, allowWrites }: Pick<ServerConfig, 'credentials' | 'allowWrites'>) {
+  const scopes: AuthScope[] = ['organization', 'partner'];
+  return { authScopes: scopes.filter((scope) => credentials[scope]), includeMutating: allowWrites };
+}
+
+export interface EndpointFilter extends EndpointAccess {
   namespace?: Namespace;
   group?: string;
   method?: HttpMethod;
   /** Words to look for; see `searchEndpoints`. Best match first. */
   search?: string;
-  /** When false, mutating endpoints are omitted. */
-  includeMutating?: boolean;
 }
 
 /** Dropped from a search: they say nothing about the endpoint, and the short ones match inside other words. */
@@ -56,9 +67,9 @@ export function allEndpoints(): readonly EndpointSpec[] {
   return ENDPOINTS;
 }
 
-/** Endpoints this server can call: every one when writes are on, else only the lookups. */
-export function usableEndpointCount(allowWrites: boolean): number {
-  return allowWrites ? ENDPOINTS.length : ENDPOINTS.filter((endpoint) => !endpoint.mutating).length;
+/** Count the accessible catalog before applying user-supplied filters. */
+export function usableEndpointCount(allowWrites: boolean, authScopes?: readonly AuthScope[]): number {
+  return listEndpoints({ includeMutating: allowWrites, authScopes }).length;
 }
 
 export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
@@ -66,6 +77,7 @@ export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
   const group = filter.group?.trim().toLowerCase();
 
   const endpoints = ENDPOINTS.filter((endpoint) => {
+    if (filter.authScopes && !filter.authScopes.includes(endpoint.authScope)) return false;
     if (filter.namespace && endpoint.namespace !== filter.namespace) return false;
     if (group && endpoint.group.toLowerCase() !== group) return false;
     if (filter.method && endpoint.method !== filter.method) return false;
@@ -139,10 +151,9 @@ function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpe
 }
 
 /** Distinct `group` values, for discovery and error messages. */
-export function listGroups(namespace?: Namespace): string[] {
+export function listGroups(namespace?: Namespace, access: EndpointAccess = {}): string[] {
   const groups = new Set<string>();
-  for (const endpoint of ENDPOINTS) {
-    if (namespace && endpoint.namespace !== namespace) continue;
+  for (const endpoint of listEndpoints({ ...access, namespace })) {
     if (endpoint.group) groups.add(endpoint.group);
   }
   return [...groups].sort();
@@ -155,12 +166,12 @@ export function listGroups(namespace?: Namespace): string[] {
  */
 export function suggestKeys(
   key: string,
-  { includeMutating = true, limit = 5 }: { includeMutating?: boolean; limit?: number } = {}
+  { limit = 5, ...access }: EndpointAccess & { limit?: number } = {}
 ): string[] {
   const needle = key.toLowerCase();
   const tokens = needle.split('.').filter(Boolean);
 
-  return listEndpoints({ includeMutating }).map((endpoint) => {
+  return listEndpoints(access).map((endpoint) => {
     const candidate = endpoint.key.toLowerCase();
     let score = 0;
     if (candidate.includes(needle)) score += 10;

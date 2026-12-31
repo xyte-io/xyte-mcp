@@ -2,7 +2,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { DEFAULT_HUB_URL, resolveConfig } from '../config.js';
 import { createToolContext } from '../context.js';
 import { createServer } from '../server.js';
-import { usableEndpointCount } from '../catalog/catalog.js';
+import { discoveryAccess, usableEndpointCount } from '../catalog/catalog.js';
 import { log } from '../log.js';
 
 /**
@@ -19,10 +19,10 @@ export async function startStdioServer(env: NodeJS.ProcessEnv = process.env): Pr
   const context = createToolContext(config);
   const server = createServer(context);
 
-  const scopes = Object.keys(config.credentials).join(', ');
+  const scopes = discoveryAccess(config).authScopes;
   log(
-    `xyte-mcp ready over stdio — ${usableEndpointCount(config.allowWrites)} endpoints, ` +
-      `credentials: ${scopes}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
+    `xyte-mcp ready over stdio — ${usableEndpointCount(config.allowWrites, scopes)} endpoints, ` +
+      `credentials: ${scopes.join(', ')}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
   );
   if (config.baseUrls.hub !== DEFAULT_HUB_URL) {
     log(`hub base URL overridden: ${config.baseUrls.hub}`);

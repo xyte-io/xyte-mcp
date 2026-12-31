@@ -258,7 +258,7 @@ async function main() {
 
     const tools = await client.rpc(2, 'tools/list');
     const names = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
-    check('four tools advertised', names.length === 4, names.join(', '));
+    check('five tools advertised', names.length === 5 && names.includes('xyte_count_devices'), names.join(', '));
 
     const list = await client.call(3, 'xyte_endpoints_list', { readOnly: true });
     check(
@@ -293,8 +293,8 @@ async function main() {
     const readOnlyTools = await readOnlyClient.rpc(2, 'tools/list');
     const readOnlyNames = (readOnlyTools.result?.tools ?? []).map((tool) => tool.name).sort();
     check(
-      'read-only mode advertises three tools',
-      readOnlyNames.length === 3 && !readOnlyNames.includes('xyte_api_write'),
+      'read-only mode advertises four tools',
+      readOnlyNames.length === 4 && readOnlyNames.includes('xyte_count_devices') && !readOnlyNames.includes('xyte_api_write'),
       readOnlyNames.join(', ')
     );
     const blocked = await readOnlyClient.call(3, 'xyte_api_read', {

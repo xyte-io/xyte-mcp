@@ -317,13 +317,13 @@ check(
 );
 
 check(
-  'tools/list returns three tools (four with --expect-writes)',
+  'tools/list returns four tools (five with --expect-writes)',
   async (ctx) => {
     const { tools } = await call(ctx.base, ctx.token, 'tools/list');
     const names = tools.map((tool) => tool.name).sort();
     const expected = ctx.expectWrites
-      ? ['xyte_api_read', 'xyte_api_write', 'xyte_endpoint_describe', 'xyte_endpoints_list']
-      : ['xyte_api_read', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
+      ? ['xyte_api_read', 'xyte_api_write', 'xyte_count_devices', 'xyte_endpoint_describe', 'xyte_endpoints_list']
+      : ['xyte_api_read', 'xyte_count_devices', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
     if (names.join(',') !== expected.join(',')) throw new Error(`got ${names.join(', ')}`);
     return names.join(', ');
   },

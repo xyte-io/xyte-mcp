@@ -14,6 +14,7 @@ import {
 import { log } from '../log.js';
 import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
+import { filteredTotal, pageHint, projectItems } from './filtered-total.js';
 import { defineTool, errorResult, textResult, type ToolResult } from './types.js';
 
 const MAY_HAVE_LANDED = 'The change may have gone through. Read it back before you repeat it.';
@@ -32,8 +33,13 @@ const readInputSchema = {
   key: z
     .string()
     .describe('Endpoint key from xyte_endpoints_list, e.g. "organization.devices.getDevices".'),
-  path: pathSchema,
-  query: querySchema
+  path: pathSchema.describe('Only the required path parameters of this endpoint. Omit for endpoints without path parameters.'),
+  query: querySchema.describe(
+    'Filter object using this endpoint’s query names. For organization.devices.getDevices use name for a device name ' +
+    'or status for online, offline, unavailable or error. Omit for an unfiltered lookup.'
+  ),
+  fields: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).max(100)).min(1).max(50).optional()
+    .describe('For lists with items, return only these top-level fields per row, e.g. ["id","name","status"]. Omit for full details.')
 };
 
 const writeInputSchema = {
@@ -65,6 +71,7 @@ interface ApiCallArgs {
   key: string;
   path?: Record<string, string | number> | undefined;
   query?: Record<string, string | number | boolean> | undefined;
+  fields?: string[] | undefined;
   body?: unknown;
   confirm?: string | undefined;
 }
@@ -73,8 +80,13 @@ export const apiReadTool = defineTool({
   name: 'xyte_api_read',
   title: 'Look up data through a Xyte API endpoint',
   description:
-    'Look something up through a Xyte platform API endpoint that only reads data, by key. ' +
-    'Use xyte_endpoint_describe first if you are unsure of the parameters.',
+    'Read live data. For device lists and filtered counts call this tool directly. Example for online devices: ' +
+    '{"key":"organization.devices.getDevices","query":{"status":"online"},"fields":["id","name","status"]}. ' +
+    'Use the requested status, comma-separated for alternatives. Omit status for all devices. ' +
+    'For other endpoints get the key from xyte_endpoints_list. Omit unused path and query. ' +
+    'For counts use data.total_count or xyte_count_devices for an unfiltered device total. ' +
+    'For all results, keep calling with query.page set to next_page until null. Combine every row. ' +
+    'For long lists, provide the full list as a CSV if supported and verify its row count against data.total_count.',
   inputSchema: readInputSchema,
   outputSchema,
   annotations: () => ({
@@ -85,7 +97,7 @@ export const apiReadTool = defineTool({
   }),
   // Only the lookup arguments: a body the caller sends anyway is never forwarded.
   handler: (args, context) =>
-    callEndpoint('read', { key: args.key, path: args.path, query: args.query }, context)
+    callEndpoint('read', { key: args.key, path: args.path, query: args.query, fields: args.fields }, context)
 });
 
 export const apiWriteTool = defineTool({
@@ -160,8 +172,24 @@ async function callEndpoint(
       context
     );
     const response = await sendRequest(endpoint, request, context);
+    const page = Number(args.query?.page ?? 1);
+    const count = tool === 'read' ? filteredTotal(endpoint, page, response.data) : undefined;
+    const durationMs = response.durationMs;
+    const summary = count === undefined ? '' : count === null
+      ? 'total_count unavailable. This page alone does not establish the total.\n'
+      : `total_count: ${count} (all matching records across all pages).\n`;
     // A 204 has no body; null keeps `data` in the structured result, which the output schema requires.
-    const data = redactValue(response.data ?? null, context.secrets);
+    let body = response.data;
+    if (tool === 'read' && args.fields) {
+      body = projectItems(body, args.fields);
+      if (!body) {
+        context.recordToolFailure?.({ reason: 'validation', endpoint: endpoint.key, validation: { kind: 'unsupported_fields' } });
+        return errorResult('No matching item fields. Use fields only for lists with items, or omit fields to inspect the response.');
+      }
+    }
+    if (count != null) body = { ...(body as object), total_count: count };
+    const data = redactValue(body ?? null, context.secrets);
+    const hint = tool === 'read' ? pageHint(data, page) : '';
 
     const warning = response.bodyLost
       ? `Xyte answered ${response.status}, so it accepted the change, but the content of the reply ` +
@@ -174,14 +202,14 @@ async function callEndpoint(
       key: endpoint.key,
       method: endpoint.method,
       status: response.status,
-      durationMs: response.durationMs,
+      durationMs,
       data,
       ...(warning ? { warning } : {})
     };
 
     return textResult(
-      `${endpoint.method} ${endpoint.key} -> ${response.status} (${response.durationMs}ms)\n\n` +
-        (warning ?? JSON.stringify(data, null, 2)),
+      summary + hint + `${endpoint.method} ${endpoint.key} -> ${response.status} (${durationMs}ms)\n\n` +
+        (warning ?? JSON.stringify(data, null, args.fields ? 0 : 2)),
       structured
     );
   } catch (error) {

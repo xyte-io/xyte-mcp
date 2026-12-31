@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { getEndpoint, usableEndpointCount } from './catalog/catalog.js';
 import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './http/errors.js';
 import { apiReadTool, apiWriteTool } from './tools/api-call.js';
+import { countDevicesTool } from './tools/count-devices.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
 import { EMBEDDED_ICONS } from './embedded-icons.js';
@@ -23,6 +24,7 @@ export const TOOLS: AnyToolDefinition[] = [
   eraseTool(endpointsListTool),
   eraseTool(endpointDescribeTool),
   eraseTool(apiReadTool),
+  eraseTool(countDevicesTool),
   eraseTool(apiWriteTool)
 ];
 
@@ -35,6 +37,10 @@ export function sdkValidation(toolName: string, args: unknown): ValidationDetail
 /** One finished tool call, for the hosted server's logs. */
 export interface ToolCallRecord extends ValidationDetails {
   tool: string;
+  /** Present for paginated counts. Never log the count or filters themselves. */
+  hubRequests?: number;
+  hasTotalCount?: boolean;
+  projected?: boolean;
   /** Catalog key the call resolved to (the last hub request's, or the one a refusal named). */
   endpoint?: string;
   /** Final HTTP status of the last hub request; absent if it made none or got no answer. */
@@ -91,11 +97,19 @@ export function createServer(
     {
       instructions:
         `Xyte platform API access over ${usableEndpointCount(context.allowWrites)} public endpoints.\n\n` +
-        'Start with xyte_endpoints_list to find an endpoint, then ' +
+        'For the total number of devices in the connected organization, call xyte_count_devices directly ' +
+        'with {}. Use its deviceCount. Do not count rows of a paginated device list.\n\n' +
+        'For an organization device list or filtered device count, call xyte_api_read directly with key ' +
+        'organization.devices.getDevices. For a count, use data.total_count. For a complete list, ' +
+        'use fields for the requested columns and follow next_page until null. Combine all pages and ' +
+        'verify the number of rows. For long lists include a CSV if supported. If incomplete, say how many rows you have.\n\n' +
+        'For other requests, use xyte_endpoints_list to find an endpoint, then ' +
         'xyte_endpoint_describe to check its parameters, then ' +
         (context.allowWrites
           ? 'xyte_api_read to look something up, or xyte_api_write to make a change. '
           : 'xyte_api_read to look something up. ') +
+        'Listing and describing endpoints only return documentation. To retrieve live data, pass the ' +
+        'exact endpoint key as the top-level key argument to xyte_api_read. ' +
         'Endpoint keys are stable identifiers — never guess one, and never guess a ' +
         'path or parameter name that describe did not report.\n\n' +
         'Answer the user in plain words: names and dates such as "Dec 1, 2026", with no ids, ' +
@@ -157,8 +171,11 @@ export function createServer(
         let endpoint: string | undefined;
         let status: number | undefined;
         let bodyLost: HttpResponse['bodyLost'];
+        let hubRequests = 0;
+        let hasTotalCount: boolean | undefined;
         const http: HttpClient = {
           request: async (request) => {
+            hubRequests++;
             endpoint = request.endpointKey;
             status = undefined;
             bodyLost = undefined;
@@ -196,6 +213,11 @@ export function createServer(
             recordToolFailure
           });
           isError = result.isError === true;
+          const data = result.structuredContent?.data;
+          if (tool.name === 'xyte_api_read' && data && typeof data === 'object' &&
+              ('total_count' in data || 'next_page' in data || 'has_next_page' in data)) {
+            hasTotalCount = 'total_count' in data && typeof data.total_count === 'number';
+          }
           // A tool that reported nothing still gets a reason on its error line.
           if (isError) reason = failure?.reason ?? 'exception';
           else failure = undefined;
@@ -214,6 +236,7 @@ export function createServer(
         } finally {
           onToolCall({
             tool: tool.name,
+            ...(hasTotalCount === undefined ? {} : { hubRequests, hasTotalCount, projected: Array.isArray(args.fields) }),
             endpoint: endpoint ?? failure?.endpoint,
             status,
             ...(bodyLost ? { bodyLost } : {}),

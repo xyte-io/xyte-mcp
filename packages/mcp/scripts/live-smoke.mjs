@@ -164,7 +164,7 @@ async function main() {
     const tools = await client.rpc(2, 'tools/list');
     const names = (tools.result?.tools ?? []).map((tool) => tool.name).sort();
     // Read-only: the write tool is not listed.
-    check('three tools advertised', names.length === 3, names.join(', '));
+    check('four tools advertised', names.length === 4 && names.includes('xyte_count_devices'), names.join(', '));
 
     // Catalog only — no network yet. Isolates wiring from connectivity.
     const list = await client.call(3, 'xyte_endpoints_list', { readOnly: true });

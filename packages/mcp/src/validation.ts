@@ -8,7 +8,7 @@ import type { AnyToolDefinition } from './tools/types.js';
 export interface ValidationDetails {
   validationReason?: RequestValidation['kind'] | 'wrong_type';
   validationField?: string;
-  expectedType?: 'string' | 'boolean' | 'object' | 'string_or_number' | 'string_or_number_or_boolean';
+  expectedType?: 'string' | 'boolean' | 'object' | 'string_array' | 'string_or_number' | 'string_or_number_or_boolean';
 }
 
 export function toolValidation(failure: ToolFailure | undefined): ValidationDetails {
@@ -24,6 +24,7 @@ export function toolValidation(failure: ToolFailure | undefined): ValidationDeta
     }
     case 'unsupported_filter': return { validationReason, validationField: 'query' };
     case 'unsupported_path': return { validationReason, validationField: 'path' };
+    case 'unsupported_fields': return { validationReason, validationField: 'fields', expectedType: 'string_array' };
     case 'unsupported_body': return { validationReason, validationField: 'body' };
     case 'wrong_tool': return { validationReason, validationField: 'key' };
     default: return {};
@@ -39,6 +40,13 @@ export function schemaValidation(tool: AnyToolDefinition, args: unknown): Valida
   if (!issue) return {};
   const [field, nested] = issue.path;
   if (typeof field !== 'string' || !Object.hasOwn(tool.inputSchema, field)) return {};
+  if (field === 'fields') {
+    return {
+      validationReason: issue.code === 'invalid_type' ? 'wrong_type' : 'invalid_value',
+      validationField: field,
+      expectedType: 'string_array'
+    };
+  }
   if (field === 'query' || field === 'path') {
     if (nested === undefined) return { validationReason: 'wrong_type', validationField: field, expectedType: 'object' };
     const endpoint = typeof input.key === 'string' ? getEndpoint(input.key) : undefined;

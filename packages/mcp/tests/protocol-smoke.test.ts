@@ -142,7 +142,7 @@ describe('stdio protocol', () => {
     expect(response.result?.instructions).not.toContain('XYTE_');
   });
 
-  it('advertises exactly the four tools by default, with schemas', async () => {
+  it('advertises exactly the five tools by default, with schemas', async () => {
     const server = start();
     await server.handshake();
     const response = await server.request(2, 'tools/list');
@@ -155,6 +155,7 @@ describe('stdio protocol', () => {
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'xyte_api_read',
       'xyte_api_write',
+      'xyte_count_devices',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);
@@ -164,7 +165,7 @@ describe('stdio protocol', () => {
     }
 
     const read = tools.find((tool) => tool.name === 'xyte_api_read');
-    expect(Object.keys(read?.inputSchema.properties ?? {}).sort()).toEqual(['key', 'path', 'query']);
+    expect(Object.keys(read?.inputSchema.properties ?? {}).sort()).toEqual(['fields', 'key', 'path', 'query']);
     expect(read?.annotations?.readOnlyHint).toBe(true);
     expect(read?.annotations?.destructiveHint).toBe(false);
 
@@ -177,13 +178,14 @@ describe('stdio protocol', () => {
     expect(confirm.description).toContain('explicit yes');
   });
 
-  it('advertises only the three lookup tools when read-only', async () => {
+  it('advertises only the four lookup tools when read-only', async () => {
     const server = start({ XYTE_MCP_READ_ONLY: '1' });
     await server.handshake();
     const response = await server.request(2, 'tools/list');
     const tools = response.result?.tools as Array<{ name: string }>;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'xyte_api_read',
+      'xyte_count_devices',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);

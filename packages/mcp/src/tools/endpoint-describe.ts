@@ -29,9 +29,9 @@ export const endpointDescribeTool = defineTool({
   name: 'xyte_endpoint_describe',
   title: 'Describe a Xyte API endpoint',
   description:
-    'Show the full contract for one endpoint: required path parameters, accepted ' +
-    'query parameters, body shape and which credential it needs. Call this before ' +
-    'you run an endpoint when you are unsure of its arguments.',
+    'Show documentation for one endpoint, including parameters and credentials. ' +
+    'For live data, follow a lookup description with xyte_api_read using the same key. ' +
+    'For the device total call xyte_count_devices directly.',
   inputSchema,
   outputSchema,
   annotations: () => ({
@@ -102,7 +102,10 @@ export const endpointDescribeTool = defineTool({
         ? `\nThis endpoint mutates data. Writes are enabled; run it with xyte_api_write${
             requiresConfirm ? ` and pass confirm: "${endpoint.key}".` : '.'
           }`
-        : '\nRun it with xyte_api_read.'
+        : `\nRun it with xyte_api_read. Pass "${endpoint.key}" as the top-level key argument.`,
+      endpoint.key === 'organization.devices.getDevices'
+        ? 'For the overall device count call xyte_count_devices with {}.'
+        : ''
     ].filter(Boolean);
 
     return textResult(lines.join('\n'), structured);

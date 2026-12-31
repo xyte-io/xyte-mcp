@@ -15,11 +15,38 @@ export interface EndpointFilter {
   namespace?: Namespace;
   group?: string;
   method?: HttpMethod;
-  /** Case-insensitive substring match over key, title and path. */
+  /** Words to look for; see `searchEndpoints`. Best match first. */
   search?: string;
   /** When false, mutating endpoints are omitted. */
   includeMutating?: boolean;
 }
+
+/** Dropped from a search: they say nothing about the endpoint, and the short ones match inside other words. */
+const STOP_WORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'for', 'from', 'in', 'on', 'by', 'with', 'and', 'or', 'all',
+  'i', 'me', 'my', 'is', 'are', 'do', 'how', 'what', 'which'
+]);
+
+/** Verbs people use -> the verbs the catalog uses for the same action. */
+const VERB_SYNONYMS = new Map([
+  ['list', ['get']],
+  ['show', ['get']],
+  ['fetch', ['get']],
+  ['find', ['get']],
+  ['view', ['get']],
+  ['add', ['create', 'claim']],
+  ['create', ['add']],
+  ['remove', ['delete', 'deactivate']],
+  ['delete', ['remove', 'deactivate']],
+  ['edit', ['update']],
+  ['change', ['update']],
+  ['modify', ['update']],
+  ['resolve', ['close']],
+  ['close', ['resolve']],
+  ['reply', ['comment', 'message']],
+  ['comment', ['reply', 'message']],
+  ['message', ['reply', 'comment']]
+]);
 
 export function getEndpoint(key: string): EndpointSpec | undefined {
   return BY_KEY.get(key);
@@ -38,18 +65,77 @@ export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
   const search = filter.search?.trim().toLowerCase();
   const group = filter.group?.trim().toLowerCase();
 
-  return ENDPOINTS.filter((endpoint) => {
+  const endpoints = ENDPOINTS.filter((endpoint) => {
     if (filter.namespace && endpoint.namespace !== filter.namespace) return false;
     if (group && endpoint.group.toLowerCase() !== group) return false;
     if (filter.method && endpoint.method !== filter.method) return false;
     if (filter.includeMutating === false && endpoint.mutating) return false;
-    if (search) {
-      const haystack =
-        `${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate} ${endpoint.description ?? ''}`.toLowerCase();
-      if (!haystack.includes(search)) return false;
-    }
     return true;
   });
+  return search ? searchEndpoints(endpoints, search) : endpoints;
+}
+
+const nameOf = (endpoint: EndpointSpec): string =>
+  `${endpoint.key} ${endpoint.title} ${endpoint.pathTemplate}`.toLowerCase();
+
+const textOf = (endpoint: EndpointSpec): string =>
+  `${nameOf(endpoint)} ${(endpoint.description ?? '').toLowerCase()}`;
+
+const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+
+/**
+ * Lets most singulars and plurals match each other: "devices" looks for "device", "statuses" for
+ * "status", "history" also for "histories". Words under 4 characters are left as they are.
+ */
+const formsOf = (word: string): string[] => {
+  if (word.length < 4) return [word];
+  const base = word.replace(/(ies|y)$/, '');
+  return base === word ? [word.replace(/(?<=s|x|z|ch|sh)es$|s$/, '')] : [`${base}y`, `${base}ies`];
+};
+
+/**
+ * Endpoints whose key, title and path hold every word of the search (or a synonym), plus those
+ * that hold the whole phrase anywhere. Descriptions are long and match common words, so their
+ * separate words count only when that finds nothing. `search` is trimmed and lower-case.
+ */
+function searchEndpoints(endpoints: EndpointSpec[], search: string): EndpointSpec[] {
+  const phraseMatches = endpoints.filter((endpoint) => textOf(endpoint).includes(search));
+  const allWords = wordsOf(search);
+  const contentWords = allWords.filter((word) => !STOP_WORDS.has(word));
+  // Only stop words: nothing to look for word by word, but the phrase matches are still ranked.
+  const words = contentWords.length ? contentWords : allWords;
+
+  const alternatives = words.map((word) => [word, ...(VERB_SYNONYMS.get(word) ?? [])].flatMap(formsOf));
+  const hasEveryWord = (text: string): boolean =>
+    alternatives.every((forms) => forms.some((form) => text.includes(form)));
+
+  const nameMatches = endpoints.filter((endpoint) => hasEveryWord(nameOf(endpoint)));
+  const matches = new Set([...phraseMatches, ...nameMatches]);
+  let found = phraseMatches;
+  if (contentWords.length) {
+    found = matches.size ? [...matches] : endpoints.filter((endpoint) => hasEveryWord(textOf(endpoint)));
+  }
+
+  // The endpoint named in full first, then every word in the title, then in the name; then more exact title words, shorter title, key.
+  return found
+    .map((endpoint) => {
+      const titleWords = wordsOf(endpoint.title);
+      return {
+        endpoint,
+        whole: [endpoint.key, endpoint.title, endpoint.pathTemplate].some((name) => name.toLowerCase() === search) ? 0 : 1,
+        tier: hasEveryWord(endpoint.title.toLowerCase()) ? 0 : hasEveryWord(nameOf(endpoint)) ? 1 : 2,
+        exact: words.filter((word) => titleWords.includes(word)).length
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.whole - b.whole ||
+        a.tier - b.tier ||
+        b.exact - a.exact ||
+        a.endpoint.title.length - b.endpoint.title.length ||
+        a.endpoint.key.localeCompare(b.endpoint.key)
+    )
+    .map(({ endpoint }) => endpoint);
 }
 
 /** Distinct `group` values, for discovery and error messages. */

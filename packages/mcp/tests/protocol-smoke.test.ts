@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -313,5 +313,13 @@ describe('stdio protocol', () => {
 
     expect(server.stdoutLines.join('\n')).not.toContain('org-key-abcdef123456');
     expect(server.stderr.join('')).not.toContain('org-key-abcdef123456');
+  });
+});
+
+describe('xyte-mcp --help', () => {
+  it('says the timeout is per attempt and that reads get several', () => {
+    const { stderr } = spawnSync(process.execPath, [DIST_ENTRY, '--help'], { encoding: 'utf8' });
+    expect(stderr).toMatch(/XYTE_MCP_TIMEOUT_MS\s+Timeout in ms for each attempt/);
+    expect(stderr).toContain('Reads get up to three attempts');
   });
 });

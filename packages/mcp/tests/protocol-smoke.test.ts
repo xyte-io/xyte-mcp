@@ -133,8 +133,7 @@ describe('stdio protocol', () => {
     expect(response.result?.instructions).toContain('ENABLED');
     // D4: no destructive change or removal before the user's own yes in the conversation.
     expect(response.result?.instructions).toContain("explicit yes");
-    expect(response.result?.instructions).toContain('already exists');
-    expect(response.result?.instructions).toContain('any removal or any change to something active or scheduled');
+    expect(response.result?.instructions).toContain('any removal or any change to something active or scheduled: first tell the user');
     expect(response.result?.instructions).toContain('API times are UTC');
     expect(response.result?.instructions).toContain('Before you propose any DELETE or removal');
     expect(response.result?.instructions).toContain('no ids');

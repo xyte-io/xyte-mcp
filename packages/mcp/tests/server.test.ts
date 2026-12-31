@@ -137,11 +137,14 @@ describe('createServer tools and instructions', () => {
     expect(instructions).not.toContain('xyte_api_write');
   });
 
-  it('names both tools and counts all organization endpoints in the write-enabled instructions', async () => {
-    const instructions = await withClient(createServer(testContext({ allowWrites: true })), async (client) =>
-      client.getInstructions()
-    );
-    expect(instructions).toContain(`Xyte platform API access over ${organization.length} public endpoints.`);
+  it.each([false, true])('scopes write instructions and endpoint totals (partner key: %s)', async (partner) => {
+    const credentials = { organization: 'org-key', ...(partner && { partner: 'partner-key' }) };
+    const context = testContext({ allowWrites: true, credentials });
+    const instructions = await withClient(createServer(context), async (client) => client.getInstructions());
+    const expected = partner ? allEndpoints() : organization;
+    expect(instructions).toContain(`Xyte platform API access over ${expected.length} public endpoints.`);
+    expect(instructions?.includes('read back the customers')).toBe(partner);
+    expect(instructions?.includes('approving an order')).toBe(partner);
     expect(instructions).toContain(
       'then xyte_api_read to look something up, or xyte_api_write to make a change.'
     );

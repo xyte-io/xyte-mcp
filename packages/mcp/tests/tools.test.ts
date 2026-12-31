@@ -54,6 +54,13 @@ describe('xyte_endpoints_list', () => {
     expect(hidden.content[0]?.text).not.toContain('coupons');
   });
 
+  it('includes both scopes in a dual-key group hint', async () => {
+    const context = testContext({ credentials: { organization: 'org-key', partner: 'partner-key' } });
+    const result = await endpointsListTool.handler({ group: 'no-such-group' }, context);
+    expect(result.content[0]?.text).toContain('coupons');
+    expect(result.content[0]?.text).toContain('spaces');
+  });
+
   it('narrows by search', async () => {
     const result = await endpointsListTool.handler({ search: 'incident' }, testContext());
     const structured = result.structuredContent as { count: number };
@@ -164,7 +171,10 @@ describe('xyte_endpoints_list', () => {
 
 describe('credential-scoped discovery', () => {
   it('withholds the contract and limits suggestions from both tools', async () => {
-    const hidden = await endpointDescribeTool.handler({ key: 'partner.coupons.getCoupons' }, READ_ONLY);
+    const recordToolFailure = vi.fn();
+    const key = 'partner.coupons.getCoupons';
+    const hidden = await endpointDescribeTool.handler({ key }, { ...READ_ONLY, recordToolFailure });
+    expect(recordToolFailure).toHaveBeenCalledWith({ reason: 'config', endpoint: key });
     expect(hidden.isError).toBe(true);
     expect(hidden.structuredContent).toBeUndefined();
     expect(hidden.content[0]?.text).not.toContain('/core/v1/partner');
@@ -174,6 +184,14 @@ describe('credential-scoped discovery', () => {
       expect(keys).toContain(READ_KEY);
       expect(keys.every((key) => key.startsWith('organization.') && !getEndpoint(key)?.mutating)).toBe(true);
     }
+  });
+
+  it('refuses a missing partner key on a read-only local server before a request', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const result = await apiReadTool.handler({ key: 'partner.coupons.getCoupons' }, { ...READ_ONLY, http });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('no partner access');
+    expect(http.calls).toHaveLength(0);
   });
 
   it('does not recommend a write or ask for confirmation without a partner credential', async () => {

@@ -791,7 +791,11 @@ describe('oauth over http, in order', () => {
       });
       const refusal = await denied.json();
       expect(refusal).toMatchObject({ result: { isError: true } });
-      if (name === 'xyte_api_read') expect(JSON.stringify(refusal)).toContain('not available through a Xyte sign-in');
+      if (name === 'xyte_api_read') {
+        expect(JSON.stringify(refusal)).toContain('not available through a Xyte sign-in');
+      } else {
+        expect(JSON.stringify(refusal)).not.toContain('/core/v1/partner');
+      }
     }
     expect(hub.requests).toHaveLength(before);
   });

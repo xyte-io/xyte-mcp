@@ -524,10 +524,12 @@ export async function startHttpServer(env: NodeJS.ProcessEnv = process.env): Pro
   process.once('SIGINT', shutdown);
 
   // OAuth replaces process credentials with the signed-in organization's token on every request.
-  const scopes = oauth ? (['organization'] as const) : discoveryAccess(config).authScopes;
+  const access = oauth
+    ? { authScopes: ['organization'] as const, includeMutating: config.allowWrites }
+    : discoveryAccess(config);
   const auth = oauth ? `oauth (${oauth.issuerUrl}, sign-in: hub oauth)` : 'static bearer';
   log(
-    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${usableEndpointCount(config.allowWrites, scopes)} endpoints, ` +
+    `xyte-mcp ready over http on :${port}${MCP_PATH} — ${usableEndpointCount(access)} endpoints, ` +
       `auth: ${auth}, writes: ${config.allowWrites ? 'ENABLED' : 'disabled'}`
   );
   if (config.baseUrls.hub !== DEFAULT_HUB_URL) {

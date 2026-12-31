@@ -12,8 +12,8 @@ const BY_KEY = new Map<string, EndpointSpec>(
   ENDPOINTS.map((endpoint) => [endpoint.key, endpoint])
 );
 
-interface EndpointAccess {
-  /** Omitted for catalog-wide queries. An empty set of credentials exposes nothing. */
+export interface EndpointAccess {
+  /** Omitted for catalog-wide queries. An empty list exposes nothing. */
   authScopes?: readonly AuthScope[];
   /** When false, mutating endpoints are omitted. */
   includeMutating?: boolean;
@@ -67,9 +67,10 @@ export function allEndpoints(): readonly EndpointSpec[] {
   return ENDPOINTS;
 }
 
-/** Count the accessible catalog before applying user-supplied filters. */
-export function usableEndpointCount(allowWrites: boolean, authScopes?: readonly AuthScope[]): number {
-  return listEndpoints({ includeMutating: allowWrites, authScopes }).length;
+/** Count endpoints allowed by credentials and write policy. A boolean alone selects all scopes. */
+export function usableEndpointCount(access: EndpointAccess | boolean): number {
+  const { includeMutating, authScopes } = typeof access === 'boolean' ? { includeMutating: access } : access;
+  return listEndpoints({ includeMutating, authScopes }).length;
 }
 
 export function listEndpoints(filter: EndpointFilter = {}): EndpointSpec[] {
@@ -161,8 +162,8 @@ export function listGroups(namespace?: Namespace, access: EndpointAccess = {}): 
 
 /**
  * Keys closest to `key` by simple token overlap — used to make an
- * unknown-endpoint error actionable instead of a dead end. A read-only server
- * passes `includeMutating: false`, so it never suggests a key it refuses.
+ * unknown-endpoint error actionable. Pass the connection's access to exclude
+ * unavailable scopes and writes the connection would refuse.
  */
 export function suggestKeys(
   key: string,

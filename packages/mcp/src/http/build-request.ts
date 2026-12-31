@@ -14,13 +14,14 @@ export interface CallArgs {
   body?: unknown;
 }
 
+/** Shared refusal for a direct tool call and the independent check before sending a request. */
 export function missingCredentialError(endpoint: EndpointSpec, context: ToolContext): XyteError {
   if (typeof context.credentials.organization === 'object') {
     // A Xyte sign-in yields an organization token only; no key to set fixes that.
     return new XyteError(
       'config',
       `${endpoint.key} needs a ${endpoint.authScope} API key; ${endpoint.authScope} endpoints are not available through a Xyte sign-in.`,
-      ['Use an organization endpoint, or a local server configured with a partner API key.']
+      [`Use an organization endpoint, or a local server configured with a ${endpoint.authScope} API key.`]
     );
   }
   return new XyteError(

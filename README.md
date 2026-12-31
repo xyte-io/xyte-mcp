@@ -111,6 +111,11 @@ From 0.6.0, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 
 ## Tools
 
+Discovery covers the credentials on this connection. A Hub sign-in exposes organization
+endpoints only. Locally, set a partner key for partner endpoints or both keys for both scopes.
+`xyte_endpoints_list` reports `count` for the current filters and `totalAvailable` for the
+connection before filters. Hub still checks access to each requested resource.
+
 | Tool | What it does |
 | --- | --- |
 | `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search`, `readOnly`. Returns compact rows. |

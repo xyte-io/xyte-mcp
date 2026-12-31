@@ -1,12 +1,12 @@
 import { z } from 'zod';
-import { discoveryAccess, listEndpoints, listGroups } from '../catalog/catalog.js';
+import { discoveryAccess, listEndpoints, listGroups, usableEndpointCount } from '../catalog/catalog.js';
 import { defineTool, textResult } from './types.js';
 
 const inputSchema = {
   namespace: z
     .enum(['organization', 'partner'])
     .optional()
-    .describe('Restrict to one credential scope.'),
+    .describe('Restrict to one API namespace.'),
   group: z
     .string()
     .optional()
@@ -59,6 +59,7 @@ export const endpointsListTool = defineTool({
     openWorldHint: false
   }),
   handler: (args, context) => {
+    // totalAvailable counts the whole connection. Group hints also respect the requested readOnly filter.
     const access = discoveryAccess(context);
     const visible = { ...access, includeMutating: access.includeMutating && !args.readOnly };
     const filter = {
@@ -80,7 +81,7 @@ export const endpointsListTool = defineTool({
 
     const structured = {
       count: rows.length,
-      totalAvailable: listEndpoints(access).length,
+      totalAvailable: usableEndpointCount(access),
       endpoints: rows
     };
 

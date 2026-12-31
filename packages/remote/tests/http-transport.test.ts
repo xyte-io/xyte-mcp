@@ -648,6 +648,7 @@ describe('http transport', () => {
 
   it.each([
     [{}, allEndpoints().filter((endpoint) => endpoint.authScope === 'organization' && !endpoint.mutating).length],
+    [{ XYTE_PARTNER_API_KEY: 'partner-key' }, allEndpoints().filter((endpoint) => !endpoint.mutating).length],
     [{ XYTE_MCP_ALLOW_WRITES: '1' }, allEndpoints().filter((endpoint) => endpoint.authScope === 'organization').length]
   ])('prints the usable endpoint count at boot (%j)', async (env, count) => {
     const server = await start(env);

@@ -42,8 +42,10 @@ export const endpointDescribeTool = defineTool({
   handler: (args, context) => {
     const endpoint = getEndpoint(args.key);
     if (!endpoint || !context.credentials[endpoint.authScope]) {
-      // Never the caller's key: it is free text.
-      context.recordToolFailure?.({ reason: 'unknown-endpoint' });
+      // Withhold unavailable contracts. Only catalog keys are safe to log.
+      context.recordToolFailure?.(endpoint
+        ? { reason: 'config', endpoint: endpoint.key }
+        : { reason: 'unknown-endpoint' });
       const suggestions = suggestKeys(args.key, discoveryAccess(context));
       return errorResult(
         `Unknown endpoint key: ${args.key}`,

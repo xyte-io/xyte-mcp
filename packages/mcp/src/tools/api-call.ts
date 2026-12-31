@@ -133,7 +133,8 @@ async function callEndpoint(
     );
   }
 
-  // Do not direct callers to a different tool or prompt for a confirmation they cannot use.
+  // With writes enabled, avoid recommending a tool or confirmation the caller cannot use.
+  // Read-only servers refuse changes first. For lookups, buildRequest reports missing credentials.
   if (context.allowWrites && !context.credentials[endpoint.authScope]) {
     context.recordToolFailure?.({ reason: 'config', endpoint: endpoint.key });
     return toErrorResult(missingCredentialError(endpoint, context), endpoint, context);

@@ -10,7 +10,7 @@ const enabled = key && applicationName && key !== applicationName &&
 const EVENTS = new Set(['mcp_request', 'tool_call', 'sign_in', 'hub_refresh', 'revoke']);
 const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 const VALIDATION_FIELDS = new Set([
-  'arguments', 'key', 'path', 'query', 'body', 'confirm', 'namespace', 'group', 'method', 'search', 'readOnly',
+  'arguments', 'key', 'path', 'query', 'fields', 'body', 'confirm', 'namespace', 'group', 'method', 'search', 'readOnly',
   ...allEndpoints().flatMap((endpoint) => [
     ...endpoint.pathParams.map((name) => 'path.' + name),
     ...endpoint.queryParams.map((name) => 'query.' + name)
@@ -30,7 +30,7 @@ const LABELS = {
     'hub_error', 'client_unregistered', 'exchange'
   ],
   stage: ['auth', 'http', 'body', 'transport', 'sdk', 'tool'],
-  tool: ['xyte_endpoints_list', 'xyte_endpoint_describe', 'xyte_api_read', 'xyte_api_write', 'unknown'],
+  tool: ['xyte_endpoints_list', 'xyte_endpoint_describe', 'xyte_api_read', 'xyte_count_devices', 'xyte_api_write', 'unknown'],
   method: [
     'initialize', 'notifications/initialized', 'notifications/cancelled', 'notifications/progress',
     'ping', 'tools/list', 'tools/call', 'resources/list', 'resources/templates/list', 'resources/read',
@@ -38,8 +38,8 @@ const LABELS = {
     'completion/complete', 'tasks/list', 'tasks/get', 'tasks/result', 'tasks/cancel', 'unknown'
   ],
   validation_reason: ['missing_parameter', 'invalid_value', 'unsupported_path', 'unsupported_filter',
-    'unsupported_body', 'wrong_tool', 'wrong_type'],
-  expected_type: ['object', 'string', 'boolean', 'string_or_number', 'string_or_number_or_boolean']
+    'unsupported_body', 'unsupported_fields', 'wrong_tool', 'wrong_type'],
+  expected_type: ['object', 'string', 'boolean', 'string_array', 'string_or_number', 'string_or_number_or_boolean']
 };
 
 // Construct a new record. Log messages, argument shapes, error codes and stacks stay local.
@@ -55,6 +55,11 @@ function cleanEvent(event: string, fields: EventFields): EventFields {
   for (const [name, labels] of Object.entries(LABELS)) {
     const value = fields[name];
     if (typeof value === 'string' && labels.includes(value)) clean[name] = value;
+  }
+  if (event === 'tool_call') {
+    if (Number.isSafeInteger(fields.hub_requests)) clean.hub_requests = fields.hub_requests;
+    if (typeof fields.has_total_count === 'boolean') clean.has_total_count = fields.has_total_count;
+    if (typeof fields.projected === 'boolean') clean.projected = fields.projected;
   }
   const { connection, client, validation_field, endpoint, handled } = fields;
   if (typeof connection === 'string' && /^\d{1,20}$/.test(connection)) clean.connection = connection;

@@ -317,13 +317,13 @@ check(
 );
 
 check(
-  'tools/list returns three tools (four with --expect-writes)',
+  'tools/list returns four tools (five with --expect-writes)',
   async (ctx) => {
     const { tools } = await call(ctx.base, ctx.token, 'tools/list');
     const names = tools.map((tool) => tool.name).sort();
     const expected = ctx.expectWrites
-      ? ['xyte_api_read', 'xyte_api_write', 'xyte_endpoint_describe', 'xyte_endpoints_list']
-      : ['xyte_api_read', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
+      ? ['xyte_api_read', 'xyte_api_write', 'xyte_count_devices', 'xyte_endpoint_describe', 'xyte_endpoints_list']
+      : ['xyte_api_read', 'xyte_count_devices', 'xyte_endpoint_describe', 'xyte_endpoints_list'];
     if (names.join(',') !== expected.join(',')) throw new Error(`got ${names.join(', ')}`);
     return names.join(', ');
   },
@@ -349,6 +349,11 @@ check(
     if (result.isError) throw new Error(result.content?.[0]?.text ?? 'tool returned isError');
     const status = result.structuredContent?.status;
     if (status !== 200) throw new Error(`hub returned ${status ?? 'no status'}`);
+    if (scope === 'organization') {
+      const total = await call(ctx.base, ctx.token, 'tools/call', { name: 'xyte_count_devices', arguments: {} });
+      const count = total.structuredContent?.deviceCount;
+      if (total.isError || !Number.isSafeInteger(count) || count < 0) throw new Error('invalid organization count');
+    }
     return `${scope} read, hub 200`;
   },
   { mode: 'static' }

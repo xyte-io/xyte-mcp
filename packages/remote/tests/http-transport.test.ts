@@ -436,7 +436,7 @@ describe('http transport', () => {
       { method: 'initialize', requested_version: 'other' },
       { method: 'initialize', requested_version: '2025-06-18', negotiated_version: '2025-06-18' },
       { method: 'notifications/initialized', status: 202 },
-      { method: 'tools/list', tools: 'xyte_endpoints_list,xyte_endpoint_describe,xyte_api_read' },
+      { method: 'tools/list', tools: 'xyte_endpoints_list,xyte_endpoint_describe,xyte_api_read,xyte_count_devices' },
       { stage: 'sdk', method: 'resources/list', status: 200, rpc_code: -32601, reason: 'method_not_found' },
       { method: 'tools/call', status: 200, tool: 'unknown', handled: false, reason: 'unknown_tool' },
       { status: 200, tool: 'xyte_api_read', arguments: 'key:array', handled: false, reason: 'invalid_arguments' },
@@ -585,7 +585,7 @@ describe('http transport', () => {
     );
 
     expect(responses.map((response) => response.id)).toEqual(ids);
-    for (const response of responses) expect(response.result?.tools).toHaveLength(3);
+    for (const response of responses) expect(response.result?.tools).toHaveLength(4);
   });
 
   it('completes the initialize handshake', async () => {
@@ -608,7 +608,7 @@ describe('http transport', () => {
   });
 
   // Stateless: there is no session to establish, so a bare tools/list works.
-  it('lists the three tools without a prior handshake, and sets no session id', async () => {
+  it('lists the four tools without a prior handshake, and sets no session id', async () => {
     const server = await start();
     const raw = await server.post({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(raw.headers.get('mcp-session-id')).toBeNull();
@@ -616,6 +616,7 @@ describe('http transport', () => {
     const tools = ((await raw.json()) as JsonRpcResponse).result?.tools as Array<{ name: string }>;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'xyte_api_read',
+      'xyte_count_devices',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);
@@ -628,6 +629,7 @@ describe('http transport', () => {
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'xyte_api_read',
       'xyte_api_write',
+      'xyte_count_devices',
       'xyte_endpoint_describe',
       'xyte_endpoints_list'
     ]);

@@ -25,7 +25,7 @@ export const RATE_LIMITED_HINT = 'The Xyte API rate limit was reached. Wait a mi
 /** Structured diagnostics travel separately from the message, which may quote user input. */
 export type RequestValidation =
   | { kind: 'missing_parameter' | 'invalid_value'; pathParameter: string }
-  | { kind: 'unsupported_path' | 'unsupported_filter' | 'unsupported_body' | 'wrong_tool' };
+  | { kind: 'unsupported_path' | 'unsupported_filter' | 'unsupported_body' | 'unsupported_fields' | 'wrong_tool' };
 
 export class XyteError extends Error {
   constructor(

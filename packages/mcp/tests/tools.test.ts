@@ -4,7 +4,7 @@ import { apiReadTool, apiWriteTool } from '../src/tools/api-call.js';
 import { evaluateWritePolicy } from '../src/write-policy.js';
 import { errorResult } from '../src/tools/types.js';
 import { endpointDescribeTool } from '../src/tools/endpoint-describe.js';
-import { endpointsListTool } from '../src/tools/endpoints-list.js';
+import { endpointsListOutputSchema, endpointsListTool } from '../src/tools/endpoints-list.js';
 import { APPLICATION_PAUSED_HINT, RATE_LIMITED_HINT, XyteError, XyteHttpError } from '../src/http/errors.js';
 import { createHttpClient } from '../src/http/client.js';
 import { REDACTED } from '../src/redact.js';
@@ -30,13 +30,147 @@ function suggestedKeys(text: string | undefined): string[] {
 }
 
 describe('xyte_endpoints_list', () => {
-  it('returns compact rows and a total', async () => {
+  it('returns endpoint rows and a total', async () => {
     // Handlers may be sync or async; awaiting covers both.
     const result = await endpointsListTool.handler({}, testContext());
     const structured = result.structuredContent as { count: number; endpoints: unknown[] };
     expect(structured.count).toBeGreaterThan(50);
     expect(structured.endpoints).toHaveLength(structured.count);
     expect(result.isError).toBeUndefined();
+  });
+
+  it('shows how to read current devices in both representations without querying Hub', async () => {
+    const http = stubHttp(() => new Error('Discovery must stay local'));
+    const result = await endpointsListTool.handler(
+      { namespace: 'organization', group: 'devices', method: 'GET', readOnly: true },
+      testContext({ http, allowWrites: false })
+    );
+    const rows = result.structuredContent?.endpoints as Array<Record<string, unknown>>;
+    const devices = rows.find((row) => row.key === READ_KEY);
+    const example = { key: READ_KEY, query: { status: 'offline', page: 1, per_page: 100 } };
+    expect(devices).toMatchObject({
+      title: 'Get Devices', method: 'GET', pathTemplate: '/core/v1/organization/devices', mutating: false,
+      pathParams: [], queryParams: getEndpoint(READ_KEY)!.queryParams,
+      description: expect.stringContaining('effective_status'),
+      example: { tool: 'xyte_api_read', arguments: example }
+    });
+    const text = result.content[0]!.text;
+    expect(text).toContain('Get Devices');
+    expect(devices?.description).toContain('data.total_count');
+    expect(text).toContain('data.total_count');
+    expect(text).not.toContain('Count items across all pages');
+    expect(text).toContain('next_page');
+    expect(text).toContain('xyte_api_read');
+    expect(text).toContain(JSON.stringify(example));
+    expect(text).toContain('device_id');
+    expect(text).not.toContain('xyte_api_write');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('keeps lookup guidance aligned with the catalog and leaves change requests alone', async () => {
+    const result = await endpointsListTool.handler({}, testContext());
+    const rows = result.structuredContent?.endpoints as Array<{
+      key: string;
+      description?: string;
+      example?: { tool: string; arguments: { key: string; query: Record<string, string | number> } };
+    }>;
+    for (const row of rows) {
+      const endpoint = getEndpoint(row.key)!;
+      if (endpoint.mutating) {
+        expect(row.example).toBeUndefined();
+        expect(row.description).toBeUndefined();
+        continue;
+      }
+      expect(row.description, row.key).toBeTruthy();
+      expect(row.description, row.key).not.toBe(endpoint.title);
+      expect(row).toMatchObject({ pathParams: endpoint.pathParams, queryParams: endpoint.queryParams });
+      if (row.example) {
+        expect(row.example.tool).toBe('xyte_api_read');
+        expect(row.example.arguments.key).toBe(row.key);
+        expect(endpoint.pathParams).toEqual([]);
+        expect(endpoint.queryParams).toEqual(expect.arrayContaining(Object.keys(row.example.arguments.query)));
+      }
+    }
+  });
+
+  it('shows how to count all active incidents regardless of creation date', async () => {
+    const result = await endpointsListTool.handler({ namespace: 'organization', group: 'incidents' }, READ_ONLY);
+    const { endpoints } = z.object(endpointsListOutputSchema).parse(result.structuredContent);
+    const key = 'organization.incidents.getIncidents';
+    const incident = endpoints.find((row) => row.key === key)!;
+    const args = { key, query: { status: 'active', from: 0, per_page: 1 } };
+    expect(incident.example?.arguments).toEqual(args);
+    expect(incident.description).toContain('seven days');
+    expect(result.content[0]!.text).toContain(JSON.stringify(args));
+  });
+
+  it('distinguishes a filtered space count from the overall organization statistic', async () => {
+    const result = await endpointsListTool.handler({ namespace: 'organization', group: 'spaces' }, READ_ONLY);
+    const text = result.content[0]!.text;
+    expect(text).toContain('data.total_count');
+    expect(text).toContain('statistics.spaces');
+    expect(text).toContain('top-level fields to ["id","name","parent_id","space_type"]');
+    expect(text).toContain('next_page');
+    expect(text).toContain('space_type=room');
+  });
+
+  it('documents exactly the parameters of every lookup in both formats, without leaking write hints', async () => {
+    const result = await endpointsListTool.handler({}, testContext());
+    const { endpoints } = z.object(endpointsListOutputSchema).parse(result.structuredContent);
+    const text = result.content[0]!.text;
+    for (const row of endpoints) {
+      const endpoint = getEndpoint(row.key)!;
+      const names = [...endpoint.pathParams, ...endpoint.queryParams];
+      if (endpoint.mutating || !names.length) {
+        expect(row.parameterHints, row.key).toBeUndefined();
+        continue;
+      }
+      const hints = row.parameterHints!;
+      expect(Object.keys(hints), row.key).toEqual(names);
+      const block = text.split(row.key + '  [GET]')[1]!.split('\n\n')[0]!;
+      for (const name of names) {
+        expect(hints[name], row.key + '.' + name).toBeTruthy();
+        expect(block).toContain(name + ': ' + hints[name]);
+      }
+    }
+  });
+
+  it('distinguishes Unix seconds, ISO datetimes and date-only path values', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    const result = await endpointsListTool.handler({}, READ_ONLY);
+    const { endpoints, currentUnixSeconds } = z.object(endpointsListOutputSchema).parse(result.structuredContent);
+    const hints = (key: string) => endpoints.find((row) => row.key === key)!.parameterHints!;
+    expect(currentUnixSeconds).toBeGreaterThanOrEqual(before);
+    expect(currentUnixSeconds).toBeLessThanOrEqual(Math.floor(Date.now() / 1000));
+    expect(result.content[0]!.text).toContain(String(currentUnixSeconds));
+    for (const key of ['organization.incidents.getIncidents', 'organization.devices.getHistories']) {
+      expect(hints(key).from).toContain('integer Unix seconds');
+      expect(hints(key).to).toContain('integer Unix seconds');
+    }
+    expect(hints('partner.devices.getStateHistory').from).toContain('ISO 8601');
+    expect(hints('partner.devices.getStateHistoryMultiDevices').to).toContain('ISO 8601');
+    expect(hints('organization.licenses.getLicenses').expires_before).toContain('ISO 8601');
+    expect(hints('organization.exports.getExport').date).toContain('YYYY-MM-DD');
+    const noEpoch = await endpointsListTool.handler({ namespace: 'partner' }, READ_ONLY);
+    expect(noEpoch.structuredContent).not.toHaveProperty('currentUnixSeconds');
+    expect(noEpoch.content[0]!.text).not.toContain('Unix seconds');
+  });
+
+  it('keeps constraints local to the endpoint even when parameter names repeat', async () => {
+    const result = await endpointsListTool.handler({}, READ_ONLY);
+    const { endpoints } = z.object(endpointsListOutputSchema).parse(result.structuredContent);
+    const hints = (key: string) => endpoints.find((row) => row.key === key)!.parameterHints!;
+    expect(hints(READ_KEY).status).toContain('unavailable');
+    expect(hints(READ_KEY).per_page).toContain('1-100');
+    expect(hints('organization.incidents.getIncidents')).toMatchObject({
+      status: expect.stringContaining('active|closed'), per_page: expect.stringContaining('1-500'),
+      include_suppressed: expect.stringContaining('boolean')
+    });
+    expect(hints('organization.commands.getCommands').device_id).toContain('organization.devices.getDevices');
+    expect(hints('organization.commands.getCommands').status).toContain('comma-separated');
+    expect(hints('partner.devices.getCommands').status).not.toContain('comma-separated');
+    expect(hints('organization.spaces.getSpaces').id).toContain('integer');
+    expect(hints('organization.groups.getGroup').id).toContain('UUID');
   });
 
   it('narrows by search', async () => {
@@ -234,17 +368,16 @@ describe('xyte_endpoint_describe', () => {
     expect(readOnly.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
   });
 
-  it('names no run tool in its description, so it holds on a read-only server too', () => {
-    expect(endpointDescribeTool.description).toBe(
-      'Show the full contract for one endpoint: required path parameters, accepted query parameters, ' +
-        'body shape and which credential it needs. Call this before you run an endpoint when you are ' +
-        'unsure of its arguments.'
-    );
+  it('points to live reads without advertising writes on a read-only server', () => {
+    expect(endpointDescribeTool.description).toContain('xyte_api_read using the same key');
+    expect(endpointDescribeTool.description).not.toContain('xyte_api_write');
   });
 
   it.each([true, false])('names the read tool for a lookup, never the write tool (writes: %s)', async (allowWrites) => {
     const result = await endpointDescribeTool.handler({ key: READ_KEY }, testContext({ allowWrites }));
     expect(result.content[0]?.text).toContain('\nRun it with xyte_api_read.');
+    expect(result.content[0]?.text).toContain(`"${READ_KEY}" as the top-level key`);
+    expect(result.content[0]?.text).toContain('xyte_count_devices with {}');
     expect(result.content[0]?.text).not.toContain('xyte_api_write');
   });
 
@@ -263,8 +396,20 @@ describe('xyte_endpoint_describe', () => {
 });
 
 describe('xyte_api_read and xyte_api_write: the split', () => {
+  it('gives a directly usable filtered read example without requiring a path', () => {
+    const example = apiReadTool.description.match(/[{].*?[}](?=\.)/)?.[0];
+    expect(example).toBeDefined();
+    const args = z.object(apiReadTool.inputSchema).parse(JSON.parse(example!));
+    expect(args.key).toBe(READ_KEY);
+    expect(args.query?.status).toBe('online');
+    expect(args.path).toBeUndefined();
+    expect(apiReadTool.inputSchema.query.description).toContain('name');
+    expect(apiReadTool.inputSchema.path.description).toContain('Omit');
+    expect(apiWriteTool.inputSchema.query.description).not.toContain('getDevices');
+  });
+
   it('gives the read tool no body and no confirm', () => {
-    expect(Object.keys(apiReadTool.inputSchema).sort()).toEqual(['key', 'path', 'query']);
+    expect(Object.keys(apiReadTool.inputSchema).sort()).toEqual(['fields', 'key', 'path', 'query']);
     expect(Object.keys(apiWriteTool.inputSchema).sort()).toEqual(['body', 'confirm', 'key', 'path', 'query']);
   });
 
@@ -360,6 +505,147 @@ describe('xyte_api_read and xyte_api_write: the split', () => {
     const readOnly = suggestedKeys((await apiReadTool.handler({ key: typo }, READ_ONLY)).content[0]?.text);
     expect(readOnly.length).toBeGreaterThan(0);
     expect(readOnly.filter((key) => getEndpoint(key)?.mutating)).toEqual([]);
+  });
+});
+
+describe('xyte_api_read filtered totals', () => {
+  it('projects list rows in text and structured data without changing filters or paging in Hub', async () => {
+    const http = stubHttp(() => ({ data: {
+      items: [{ id: 101, name: 'Panel', status: 'offline', model: 'unused' }, { id: 102, name: null }],
+      next_page: 3, total_count: 232
+    } }));
+    const result = await apiReadTool.handler({
+      key: READ_KEY, query: { status: 'offline,unavailable', page: 2, per_page: 2 },
+      fields: ['id', 'name', 'status']
+    }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual({
+      items: [{ id: 101, name: 'Panel', status: 'offline' }, { id: 102, name: null }],
+      next_page: 3, total_count: 232
+    });
+    expect(result.content[0]!.text).toContain('total_count: 232');
+    expect(result.content[0]!.text).toContain('query.page=3');
+    expect(result.content[0]!.text).toContain('Partial list');
+    expect(result.content[0]!.text).not.toContain('unused');
+    expect(http.calls).toHaveLength(1);
+    expect(Object.fromEntries(new URL(http.calls[0]!.url).searchParams)).toEqual({
+      status: 'offline,unavailable', page: '2', per_page: '2'
+    });
+  });
+
+  it('redacts projected values and handles an empty result', async () => {
+    const fields = ['name', 'token'];
+    const http = stubHttp(() => ({ data: { items: [{ token: 'sensitive', name: 'panel' }], next_page: null } }));
+    const result = await apiReadTool.handler({ key: READ_KEY, fields }, testContext({ http }));
+    expect(result.structuredContent?.data).toMatchObject({ items: [{ token: REDACTED, name: 'panel' }] });
+    expect(JSON.stringify(result)).not.toContain('sensitive');
+    const empty = stubHttp(() => ({ data: { items: [], next_page: null, total_count: 0 } }));
+    const none = await apiReadTool.handler({ key: READ_KEY, fields }, testContext({ http: empty }));
+    expect(none.structuredContent?.data).toMatchObject({ items: [], total_count: 0 });
+    expect(none.content[0]!.text).not.toContain('Partial list');
+  });
+
+  it.each([{ items: [{ id: 'private' }] }, { name: 'private' }, { items: ['private'] }])(
+    'never falls back to full records for an unsupported projection (%#)', async (data) => {
+      const http = stubHttp(() => ({ data }));
+      const result = await apiReadTool.handler({ key: READ_KEY, fields: ['absent'] }, testContext({ http }));
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('private');
+      expect(http.calls).toHaveLength(1);
+    }
+  );
+
+  it.each([
+    { data: { items: [], next_page: null }, expected: 0 },
+    { data: { items: [{ id: 1 }, { id: 2 }], next_page: null }, expected: 2 },
+    { data: { items: [{ id: 1 }], next_page: 2, total_count: 2300 }, expected: 2300 },
+    { data: { items: [], has_next_page: false }, expected: 0 },
+    { data: { items: [{ id: 1 }, { id: 2 }], has_next_page: false }, expected: 2 }
+  ])('uses complete pages and native counts without extra calls ($expected)', async ({ data, expected }) => {
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
+    expect(result.structuredContent?.data).toMatchObject({ total_count: expected });
+    expect(result.content[0]!.text).toContain('total_count: ' + expected);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('labels a capped incident total as a lower bound, preserving the flag', async () => {
+    const data = { items: [], next_page: 2, total_count: 10000, total_count_capped: true };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: 'organization.incidents.getIncidents' }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('at least 10000');
+    expect(result.content[0]!.text).not.toContain('all matching records');
+  });
+
+  it.each([-1, 1.2, '10'])('never promotes an invalid total %s to an exact count', async (total_count) => {
+    for (const next_page of [null, 2]) {
+      const data = { items: [{ id: 1 }], next_page, total_count };
+      const http = stubHttp(() => ({ data }));
+      const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
+      expect(result.content[0]!.text).toContain('total_count unavailable');
+      expect(result.structuredContent?.data).toEqual(data);
+    }
+  });
+
+  it('keeps paging on Hub versions without device totals', async () => {
+    const data = { items: [{ id: 1 }], next_page: 2 };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('total_count unavailable');
+    expect(result.content[0]!.text).toContain('query.page=2');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('suggests the next page for boolean pagination without inferring a partial total', async () => {
+    const data = { items: [{ status: 'offline' }], has_next_page: true };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: 'organization.devices.getHistories' }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('total_count unavailable');
+    expect(result.content[0]!.text).toContain('query.page=2');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([{ page: 1, next_page: 5 }, { page: '', next_page: 1 }, { page: true, next_page: 2 }])(
+    'omits unreliable page hints for $page to $next_page', async ({ page, next_page }) => {
+      const data = { items: [{ id: 1 }], next_page };
+      const http = stubHttp(() => ({ data }));
+      const result = await apiReadTool.handler({ key: READ_KEY, query: { page } }, testContext({ http }));
+      expect(result.content[0]!.text).not.toContain('query.page=');
+      expect(result.structuredContent?.data).toEqual(data);
+    }
+  );
+
+  it('refuses to return unprojected partner data when fields are requested', async () => {
+    const http = stubHttp(() => ({ data: { data: [{ name: 'private' }], page_info: { total_count: 1 } } }));
+    const result = await apiReadTool.handler({ key: 'partner.devices.getDevices', fields: ['name'] },
+      testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } }));
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
+  it('normalizes a partner page_info total without traversing or losing metadata', async () => {
+    const data = { data: [], page_info: { has_next: false, total_count: 0 } };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: 'partner.devices.getDevices' },
+      testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } }));
+    expect(result.structuredContent?.data).toEqual({ ...data, total_count: 0 });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([
+    { page: 1, next_page: 2 },
+    { page: 2, next_page: null }
+  ])('keeps page $page without a partial count or supplemental reads', async ({ page, next_page }) => {
+    const data = { items: [{ id: 1 }], next_page };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({
+      key: 'organization.spaces.getSpaces', query: { page, per_page: 1 }
+    }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('total_count unavailable');
+    expect(http.calls).toHaveLength(1);
   });
 });
 

@@ -13,7 +13,7 @@ read-only server. The hosted HTTP server is read-only unless `XYTE_MCP_ALLOW_WRI
 Xyte is a device management platform: connected device fleets, the spaces they live in,
 their telemetry and incidents, service tickets, commands, models, warranties, maintenance
 schedules and nightly data exports, and for partners the store coupons they give their
-customers. The server offers four tools with writes enabled and three on a read-only server.
+customers. The server offers five tools with writes enabled and four on a read-only server.
 An agent can discover the right endpoint, read its exact contract, and call it with
 arguments validated against that contract before a request goes out.
 
@@ -113,17 +113,18 @@ From 0.6.0, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 
 | Tool | What it does |
 | --- | --- |
-| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search`, `readOnly`. Returns compact rows. |
+| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search` (matches key, title, path and description), `readOnly`. Each lookup lists its required path parameters and supported query parameters. `parameterHints` gives their types, formats and choices (separated by a vertical bar). Results with Unix time filters include `currentUnixSeconds` as a reference for relative dates. Selected lookups include example arguments for `xyte_api_read`. |
 | `xyte_endpoint_describe` | Full contract for one endpoint: path params, query params, body shape, required credential. |
-| `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path` and `query`. |
+| `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path`, `query` and optional `fields` for lists with `items`. |
+| `xyte_count_devices` | Get the total number of devices in the connected organization with `{}`. Returns only `deviceCount` from Hub statistics. Each merged group counts once. |
 | `xyte_api_write` | Make a change: call an endpoint that changes data, by key, with `path`, `query`, `body` and, for a `DELETE`, `confirm`. Listed only when writes are enabled. |
 
-On a read-only server the agent sees three tools, and `xyte_endpoints_list` and
+On a read-only server the agent sees four tools, and `xyte_endpoints_list` and
 `xyte_endpoint_describe` cover only the endpoints that read data. Each of `xyte_api_read` and
 `xyte_api_write` refuses a key that belongs to the other. In 0.6.0 these two replaced
 `xyte_api_call`, so a saved allow rule for `xyte_api_call` no longer matches.
 
-The intended sequence is list → describe → read or write. Endpoint keys are stable identifiers such
+For an organization device total, call `xyte_count_devices` directly. It uses one authenticated read of `organization.getOrganizationInfo`. For other requests, use list → describe → read or write. Endpoint keys are stable identifiers such
 as `organization.devices.getDevices`; the server rejects unknown keys with suggestions
 rather than guessing.
 
@@ -133,6 +134,26 @@ the description, best match first. Small words ("a", "to", "my") are ignored, mo
 plurals match each other, and common verbs have synonyms ("list" finds "get", "remove" finds
 "delete"). If nothing matches, the separate words are looked for in the descriptions too.
 "list" or "show" alone returns every Get endpoint, so add a noun or a `group`.
+
+Read entries in `xyte_endpoints_list` use multiple lines for summaries, parameter formats
+and examples. Use structured content to parse entries. `currentUnixSeconds` is a fresh time
+reference for time filters. The lookup has no side effects and its time reference can change.
+
+Each paginated read fetches one page. Follow `next_page` until null, or increment `page`
+while `has_next_page` or `page_info.has_next` is true. Use `data.total_count` for matching
+rows under the same filters and permissions when available. If `total_count_capped` is true,
+the number is a lower bound. Hub versions with device and space totals include them on each
+page. Device rows may include shadows, while the organization statistic counts each merged
+group once. The organization statistic requires access to organization information.
+MCP also copies partner `page_info.total_count` to `data.total_count` and can derive a
+missing count from `items.length` when page one explicitly ends the list. Otherwise, count
+all pages or state that the count is unknown.
+
+For responses with an `items` array, pass optional top-level `fields` to `xyte_api_read` to keep
+selected properties per row. For example, use `{"key":"organization.devices.getDevices","query":{"status":"offline,unavailable","page":1},"fields":["id","name","status"]}`.
+The server selects these fields locally and preserves the paging metadata. Omit `fields` to get all properties.
+Use `fields` only on reads with `items`. It fails on partner `data` arrays or when no row
+matches any requested field. The write tool ignores `fields`.
 
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
@@ -178,7 +199,7 @@ says the request was not sent.
   have landed. A write whose status arrived but whose reply content was lost logs that status
   and adds `body_lost=<timeout|network>`. The hosted server uses its own tool call log.
 
-Each tool's MCP annotations are fixed: `xyte_api_read` is marked read-only (`readOnlyHint`)
+Each tool's MCP annotations are fixed: `xyte_api_read` and `xyte_count_devices` are marked read-only (`readOnlyHint`)
 and `xyte_api_write` destructive (`destructiveHint`), so a host can prompt for changes only.
 
 **This is guidance, not enforcement.** The ask-first rules and `confirm` are text the model
@@ -325,8 +346,7 @@ The script exits 1 when any check fails.
 ## Remote HTTP transport
 
 The hosted server (`packages/remote`, private: not part of the `@xyteai/mcp` npm package,
-whose binary serves stdio only) serves the same tools over MCP's Streamable HTTP transport (three while
-read-only, its default; four with writes enabled), for
+whose binary serves stdio only) serves the same tools over MCP's Streamable HTTP transport (four by default in read-only mode and five with writes enabled), for
 clients that cannot spawn a local subprocess. A deployment runs one of two authentication
 modes; setting both is a config error, so a shared bearer never sits next to the per-user
 sign-in on the same URL:
@@ -514,7 +534,7 @@ OAuth, and no token is needed or accepted.
   the consent page for a valid PKCE `/authorize`, refusal of an unregistered `redirect_uri`,
   a junk bearer, health, the icon and unknown paths. The hub sign-in needs a browser, so verify the
   rest of the flow by connecting a real client. The `401` must carry rate-limit headers.
-- **Static bearer:** health, the icon, handshake, tool list (three tools, four with `--expect-writes`), a real read with the configured key
+- **Static bearer:** health, the icon, handshake, tool list (four tools, five with `--expect-writes`), a real read with the configured key
   (organization, or partner on a partner-only deploy), and the denials: no token (with
   rate-limit headers), wrong token, unknown path, a body over 1 MiB answered `413` by the
   server itself, and — only on a server that reported itself read-only — a mutating

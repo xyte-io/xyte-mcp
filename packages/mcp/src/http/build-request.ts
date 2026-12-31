@@ -93,7 +93,12 @@ export function buildRequest(
   const url = new URL(`${context.baseUrls[endpoint.base]}${substitutePath(endpoint, pathArgs)}`);
   for (const [name, value] of Object.entries(queryArgs)) {
     if (value === undefined || value === null) continue;
-    url.searchParams.set(name, String(value));
+    // Hosts often copy display labels such as "Unavailable,Offline". Hub expects lowercase enums.
+    const normalizeStatus = (endpoint.key === 'organization.devices.getDevices' &&
+      (name === 'status' || name === 'effective_status')) ||
+      (name === 'status' && (endpoint.key === 'organization.devices.getHistories' ||
+        endpoint.key === 'organization.incidents.getIncidents'));
+    url.searchParams.set(name, normalizeStatus ? String(value).toLowerCase() : String(value));
   }
 
   const hasBody = sendsBody && args.body !== undefined;

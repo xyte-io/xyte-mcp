@@ -67,12 +67,13 @@ describe('createServer tools and instructions', () => {
   const LOOKUPS = listEndpoints({ includeMutating: false }).length;
   const ALL = allEndpoints().length;
 
-  it('lists only the three lookup tools on a read-only server', async () => {
+  it('lists only the four lookup tools on a read-only server', async () => {
     const tools = await withClient(createServer(testContext({ allowWrites: false })), (client) => client.listTools());
     expect(tools.tools.map((tool) => tool.name)).toEqual([
       'xyte_endpoints_list',
       'xyte_endpoint_describe',
-      'xyte_api_read'
+      'xyte_api_read',
+      'xyte_count_devices'
     ]);
   });
 
@@ -97,12 +98,13 @@ describe('createServer tools and instructions', () => {
     expect(info!.icons).toEqual(icons);
   });
 
-  it('lists the four tools on a write-enabled server', async () => {
+  it('lists the five tools on a write-enabled server', async () => {
     const tools = await withClient(createServer(testContext({ allowWrites: true })), (client) => client.listTools());
     expect(tools.tools.map((tool) => tool.name)).toEqual([
       'xyte_endpoints_list',
       'xyte_endpoint_describe',
       'xyte_api_read',
+      'xyte_count_devices',
       'xyte_api_write'
     ]);
   });
@@ -131,10 +133,13 @@ describe('createServer tools and instructions', () => {
     );
     expect(instructions).toContain(`Xyte platform API access over ${LOOKUPS} public endpoints.`);
     expect(instructions).toContain(
-      'Start with xyte_endpoints_list to find an endpoint, then xyte_endpoint_describe to check its ' +
+      'For other requests, use xyte_endpoints_list to find an endpoint, then xyte_endpoint_describe to check its ' +
         'parameters, then xyte_api_read to look something up.'
     );
     expect(instructions).toContain('set up to look only');
+    expect(instructions).toContain('call xyte_count_devices directly');
+    expect(instructions).toContain('call xyte_api_read directly with key organization.devices.getDevices');
+    expect(instructions).toContain('follow next_page until null');
     expect(instructions).not.toContain('xyte_api_write');
   });
 
@@ -158,6 +163,63 @@ describe('createServer tools and instructions', () => {
   });
 });
 
+describe('xyte_count_devices', () => {
+  const key = 'organization.getOrganizationInfo';
+
+  it.each([0, 232])('returns only the organization total (%i) in one authenticated read', async (total) => {
+    const http = stubHttp(() => ({
+      data: { contacts: { admin_email: 'private@example.com' }, statistics: { devices: total, users: 99 } }
+    }));
+    const records: ToolCallRecord[] = [];
+    const server = createServer(testContext({ allowWrites: false, http }), {
+      onToolCall: (record) => records.push(record)
+    });
+    const result = await withClient(server, async (client) => {
+      const tools = await client.listTools();
+      const tool = tools.tools.find((entry) => entry.name === 'xyte_count_devices');
+      expect(tool?.annotations?.readOnlyHint).toBe(true);
+      expect(tool?.inputSchema.properties).toEqual({});
+      return client.callTool({ name: 'xyte_count_devices', arguments: {} });
+    });
+    expect(result.structuredContent).toEqual({ deviceCount: total });
+    expect(result.content).toEqual([{ type: 'text', text: 'Total devices: ' + total }]);
+    expect(http.calls).toEqual([expect.objectContaining({
+      method: 'GET', endpointKey: key, url: 'https://hub.xyte.io/core/v1/organization/info'
+    })]);
+    expect(records).toMatchObject([{ tool: 'xyte_count_devices', endpoint: key, status: 200, isError: false }]);
+  });
+
+  it.each([undefined, null, -1, 2.5, '232'])('rejects invalid device totals (%s)', async (devices) => {
+    const http = stubHttp(() => ({ data: { statistics: { devices }, contacts: 'private' } }));
+    const result = await withClient(createServer(testContext({ http })), (client) =>
+      client.callTool({ name: 'xyte_count_devices', arguments: {} })
+    );
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toBeUndefined();
+    expect(JSON.stringify(result.content)).toContain('did not return a valid device count');
+    expect(JSON.stringify(result.content)).not.toContain('private');
+  });
+
+  it('keeps the read-only tool set stable and avoids a Hub call with only a partner key', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const ctx = testContext({ allowWrites: false, http, credentials: { partner: 'partner-key-abcdef123456' } });
+    await withClient(createServer(ctx), async (client) => {
+      expect((await client.listTools()).tools).toHaveLength(4);
+      expect(client.getInstructions()).toContain('With organization access');
+      const result = await client.callTool({ name: 'xyte_count_devices', arguments: {} });
+      expect(result.isError).toBe(true);
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('preserves Hub access failures without retrying other endpoints', async () => {
+    const http = stubHttp(() => new XyteHttpError(403, 'Forbidden', {}, key));
+    const records = await callWithHook(testContext({ http }), 'xyte_count_devices', {});
+    expect(records).toMatchObject([{ endpoint: key, status: 403, isError: true, reason: 'http' }]);
+    expect(http.calls).toHaveLength(1);
+  });
+});
+
 describe('createServer onToolCall', () => {
   it('marks a lost write reply on the hosted record while preserving the HTTP success', async () => {
     const http = stubHttp(() => ({ status: 201, bodyLost: 'network' }));
@@ -165,6 +227,46 @@ describe('createServer onToolCall', () => {
       key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: { name: 'reboot' }
     });
     expect(records).toMatchObject([{ status: 201, bodyLost: 'network', isError: false }]);
+  });
+
+  it.each([
+    { tool: 'xyte_api_read', args: { key: 'organization.getOrganizationInfo' } },
+    { tool: 'xyte_count_devices', args: {} },
+    { tool: 'xyte_api_read', args: { key: 'unknown' } }
+  ])('omits pagination telemetry for $tool without a list', async ({ tool, args }) => {
+    const http = stubHttp(() => ({ data: { statistics: { devices: 2 } } }));
+    const records = await callWithHook(testContext({ http }), tool, args);
+    for (const field of ['hubRequests', 'hasTotalCount', 'projected']) expect(records[0]).not.toHaveProperty(field);
+  });
+
+  it('records a malformed device count separately from an HTTP failure', async () => {
+    const http = stubHttp(() => ({ data: { statistics: {} } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_count_devices', {});
+    expect(records).toMatchObject([{ status: 200, isError: true, reason: 'exception', errorCode: 'unexpected_response' }]);
+  });
+
+  it.each([2, null])('only reports totals supplied by Hub (next_page=%s)', async (next_page) => {
+    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', { key: 'organization.devices.getDevices' });
+    expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: false, projected: false }]);
+  });
+
+  it.each([true, false])('inspects partner page_info before processing the result (%s)', async (present) => {
+    const http = stubHttp(() => ({ data: { data: [], page_info: present ? { total_count: 0 } : { has_next: true } } }));
+    const records = await callWithHook(testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } }),
+      'xyte_api_read', { key: 'partner.devices.getDevices' });
+    expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: present, projected: false }]);
+  });
+
+  it('reports the number of Hub reads and whether a count was returned without logging the count', async () => {
+    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page: 2, total_count: 3 } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', {
+      key: 'organization.devices.getDevices', query: { status: 'offline' }, fields: ['id', 'private_field']
+    });
+    expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: true, projected: true, status: 200 }]);
+    expect(JSON.stringify(records)).not.toContain('private_field');
+    expect(records[0]).not.toHaveProperty('total_count');
+    expect(JSON.stringify(records)).not.toContain('offline');
   });
 
   it('reports the tool, the hub endpoint and its status for a successful call', async () => {
@@ -425,6 +527,32 @@ describe('SDK validation diagnostics', () => {
     expect(sdkValidation('xyte_endpoints_list', { method: 'customer data' })).toEqual({
       validationReason: 'invalid_value', validationField: 'method', expectedType: 'string'
     });
+  });
+
+  it.each([
+    { fields: [], validationReason: 'invalid_value' },
+    { fields: Array(51).fill('name'), validationReason: 'invalid_value' },
+    { fields: ['a'.repeat(101)], validationReason: 'invalid_value' },
+    { fields: [1], validationReason: 'wrong_type' }
+  ])('reports fields constraints without values ($validationReason)', ({ fields, validationReason }) => {
+    expect(sdkValidation('xyte_api_read', { key, fields })).toEqual({
+      validationReason, validationField: 'fields', expectedType: 'string_array'
+    });
+  });
+
+  it('identifies the fields array without including requested values', async () => {
+    expect(sdkValidation('xyte_api_read', { key, fields: 'private' })).toEqual({
+      validationReason: 'wrong_type', validationField: 'fields', expectedType: 'string_array'
+    });
+    expect(sdkValidation('xyte_api_read', { key, fields: ['a.b'] })).toEqual({
+      validationReason: 'invalid_value', validationField: 'fields', expectedType: 'string_array'
+    });
+    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page: null } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', { key, fields: ['private'] });
+    expect(records).toMatchObject([{ status: 200, isError: true, validationField: 'fields', validationReason: 'unsupported_fields',
+      hubRequests: 1, hasTotalCount: false, projected: true }]);
+    expect(records[0]?.expectedType).toBeUndefined();
+    expect(JSON.stringify(records)).not.toContain('private');
   });
 
   it('distinguishes a malformed path from a mistyped path parameter', () => {

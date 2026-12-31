@@ -232,6 +232,29 @@ describe('buildRequest', () => {
     ).toThrow(/"file_id" cannot be/);
   });
 
+  it('lowercases only the status enums when listing organization devices', () => {
+    const query = { status: 'Unavailable,Offline', effective_status: 'NEVER_SEEN', name: 'BoardRoom' };
+    const request = buildRequest(getEndpoint('organization.devices.getDevices')!, { query }, testContext());
+    expect(Object.fromEntries(new URL(request.url).searchParams)).toEqual({
+      status: 'unavailable,offline', effective_status: 'never_seen', name: 'BoardRoom'
+    });
+    expect(query.status).toBe('Unavailable,Offline');
+  });
+
+  it.each([
+    ['organization.devices.getHistories', 'Offline'],
+    ['organization.incidents.getIncidents', 'Active']
+  ] as const)('normalizes the status enum for %s', (key, status) => {
+    const request = buildRequest(getEndpoint(key)!, { query: { status } }, testContext());
+    expect(new URL(request.url).searchParams.get('status')).toBe(status.toLowerCase());
+  });
+
+  it('preserves status case on other endpoints', () => {
+    const endpoint = spec({ queryParams: ['status'] });
+    const request = buildRequest(endpoint, { path: { device_id: 'abc' }, query: { status: 'InProgress' } }, testContext());
+    expect(new URL(request.url).searchParams.get('status')).toBe('InProgress');
+  });
+
   it('accepts the room_status filter on organization.spaces.getSpaces', () => {
     const endpoint = getEndpoint('organization.spaces.getSpaces');
     expect(endpoint).toBeDefined();

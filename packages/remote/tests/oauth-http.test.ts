@@ -760,6 +760,7 @@ describe('oauth over http, in order', () => {
 
   it('advertises only organization lookups for a signed-in read-only connection', async () => {
     const expected = allEndpoints().filter((endpoint) => endpoint.authScope === 'organization' && !endpoint.mutating);
+    expect(stderr.join('')).toContain(`/mcp — ${expected.length} endpoints, auth: oauth`);
     const init = await mcp(accessToken, {
       jsonrpc: '2.0', id: 1, method: 'initialize',
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0.0.0' } }
@@ -788,7 +789,9 @@ describe('oauth over http, in order', () => {
         jsonrpc: '2.0', id: 4, method: 'tools/call',
         params: { name, arguments: { key: 'partner.coupons.getCoupons' } }
       });
-      expect(await denied.json()).toMatchObject({ result: { isError: true } });
+      const refusal = await denied.json();
+      expect(refusal).toMatchObject({ result: { isError: true } });
+      if (name === 'xyte_api_read') expect(JSON.stringify(refusal)).toContain('not available through a Xyte sign-in');
     }
     expect(hub.requests).toHaveLength(before);
   });

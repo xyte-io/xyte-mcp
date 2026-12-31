@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { discoveryAccess, getEndpoint, suggestKeys } from '../catalog/catalog.js';
 import type { EndpointSpec } from '../catalog/types.js';
 import type { ToolContext } from '../context.js';
-import { buildRequest } from '../http/build-request.js';
+import { buildRequest, missingCredentialError } from '../http/build-request.js';
 import type { HttpRequest, HttpResponse } from '../http/client.js';
 import {
   APPLICATION_PAUSED_HINT,
@@ -131,6 +131,12 @@ async function callEndpoint(
         ? [`Did you mean: ${suggestions.join(', ')}`]
         : ['Use xyte_endpoints_list to see available endpoints.']
     );
+  }
+
+  // Do not direct callers to a different tool or prompt for a confirmation they cannot use.
+  if (context.allowWrites && !context.credentials[endpoint.authScope]) {
+    context.recordToolFailure?.({ reason: 'config', endpoint: endpoint.key });
+    return toErrorResult(missingCredentialError(endpoint, context), endpoint, context);
   }
 
   // On a read-only server the write policy below refuses it, naming no tool: there is no write tool.

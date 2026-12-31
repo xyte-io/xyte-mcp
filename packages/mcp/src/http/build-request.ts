@@ -14,6 +14,23 @@ export interface CallArgs {
   body?: unknown;
 }
 
+export function missingCredentialError(endpoint: EndpointSpec, context: ToolContext): XyteError {
+  if (typeof context.credentials.organization === 'object') {
+    // A Xyte sign-in yields an organization token only; no key to set fixes that.
+    return new XyteError(
+      'config',
+      `${endpoint.key} needs a ${endpoint.authScope} API key; ${endpoint.authScope} endpoints are not available through a Xyte sign-in.`,
+      ['Use an organization endpoint, or a local server configured with a partner API key.']
+    );
+  }
+  return new XyteError(
+    'config',
+    `${endpoint.key} needs a ${endpoint.authScope} API key, which is not configured.`,
+    // Model-facing, so no setting name (README names the variable for operators).
+    [`This connection has no ${endpoint.authScope} access; whoever set it up can add a ${endpoint.authScope} API key.`]
+  );
+}
+
 /**
  * Turn an endpoint spec plus caller arguments into a concrete request.
  *
@@ -26,22 +43,7 @@ export function buildRequest(
   context: ToolContext
 ): HttpRequest {
   const credential = context.credentials[endpoint.authScope];
-  if (!credential && typeof context.credentials.organization === 'object') {
-    // A Xyte sign-in yields an organization token only; no key to set fixes that.
-    throw new XyteError(
-      'config',
-      `${endpoint.key} needs a ${endpoint.authScope} API key; ${endpoint.authScope} endpoints are not available through a Xyte sign-in.`,
-      ['Use an organization endpoint, or a local server configured with a partner API key.']
-    );
-  }
-  if (!credential) {
-    throw new XyteError(
-      'config',
-      `${endpoint.key} needs a ${endpoint.authScope} API key, which is not configured.`,
-      // Model-facing, so no setting name (README names the variable for operators).
-      [`This connection has no ${endpoint.authScope} access; whoever set it up can add a ${endpoint.authScope} API key.`]
-    );
-  }
+  if (!credential) throw missingCredentialError(endpoint, context);
 
   const pathArgs = args.path ?? {};
   const queryArgs = args.query ?? {};

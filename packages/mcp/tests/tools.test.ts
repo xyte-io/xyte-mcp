@@ -176,6 +176,17 @@ describe('credential-scoped discovery', () => {
     }
   });
 
+  it('does not recommend a write or ask for confirmation without a partner credential', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    for (const tool of [apiReadTool, apiWriteTool]) {
+      const result = await tool.handler({ key: 'partner.coupons.deleteCoupon' }, testContext({ http }));
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('no partner access');
+      expect(result.content[0]?.text).not.toMatch(/xyte_api_write|confirm/);
+    }
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('describes and runs a partner read with a partner key', async () => {
     const http = stubHttp(() => ({ data: [] }));
     const context = testContext({ http, credentials: { partner: 'partner-key' }, allowWrites: false });

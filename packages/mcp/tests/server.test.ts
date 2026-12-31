@@ -159,6 +159,14 @@ describe('createServer tools and instructions', () => {
 });
 
 describe('createServer onToolCall', () => {
+  it('marks a lost write reply on the hosted record while preserving the HTTP success', async () => {
+    const http = stubHttp(() => ({ status: 201, bodyLost: 'network' }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_write', {
+      key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: { name: 'reboot' }
+    });
+    expect(records).toMatchObject([{ status: 201, bodyLost: 'network', isError: false }]);
+  });
+
   it('reports the tool, the hub endpoint and its status for a successful call', async () => {
     const records = await callWithHook(testContext(), 'xyte_api_read', {
       key: 'organization.devices.getDevices'

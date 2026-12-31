@@ -753,6 +753,25 @@ describe('xyte_api_write log line', () => {
     expect(result.content[0]?.text).toContain(RATE_LIMITED_HINT);
   });
 
+  it('keeps a lost write warning in the response when the host handles logging', async () => {
+    const http = stubHttp(() => ({ status: 201, bodyLost: 'timeout' }));
+    const result = await apiWriteTool.handler(
+      { key: WRITE_KEY, path: { device_id: 'd1' }, body: { name: 'reboot' } },
+      testContext({ http, toolCallsLoggedByHost: true })
+    );
+    expect(stderr).toEqual([]);
+    expect(result.structuredContent).toMatchObject({ data: null, warning: expect.stringContaining('accepted') });
+    expect(result.content[0]?.text).toContain('accepted');
+  });
+
+  it('gives hosted users a remedy for read timeouts without asking them to change the server', async () => {
+    const http = stubHttp(() => new XyteError('timeout', 'no answer'));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http, toolCallsLoggedByHost: true }));
+    expect(result.content[0]?.text).toContain('smaller page');
+    expect(result.content[0]?.text).not.toContain('XYTE_MCP_TIMEOUT_MS');
+    expect(result.content[0]?.text).not.toContain('several times');
+  });
+
   it('writes nothing when the host logs every tool call itself', async () => {
     const http = stubHttp(() => ({ status: 201, data: { id: 'cmd1' } }));
     const result = await apiWriteTool.handler(
@@ -864,7 +883,7 @@ describe('xyte_api_write log line', () => {
       expect(result.isError).toBe(true);
       expect(stderr).toEqual([]);
       expect(result.content[0]?.text).not.toMatch(/may have gone through/i);
-      expect(result.content[0]?.text).toContain('already tried several times');
+      expect(result.content[0]?.text).not.toContain('several times');
       expect(result.content[0]?.text).toContain(advice);
       expect(result.content[0]?.text).not.toContain(otherAdvice);
     }

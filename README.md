@@ -79,7 +79,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_ALLOW_WRITES` | **Hosted server:** set to `1` to permit writes; a hosted server is read-only otherwise. Over stdio, see below. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, including the full reply. Defaults to `15000`. Reads get up to three attempts. The hosted server limits the entire tool call to 25 s, including retries. |
+| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, including the full reply. Defaults to `15000`. Over stdio, allow for up to three read attempts plus backoff within the client's tool-call limit. The hosted server cuts off the whole call at 25 s, so a retry can end early. |
 | `XYTE_MCP_HTTP_TOKEN` | **Hosted server only.** Static bearer fronting the process API key (dev/CI). At least 24 characters, not counting an `xmcp_` prefix (a grep-able marker for secret scanners). Exactly one of this and `XYTE_MCP_ISSUER_URL`: setting both refuses to start. |
 | `XYTE_MCP_ISSUER_URL` | **Hosted server only.** This deployment's public https URL; setting it enables OAuth 2.1. |
 | `XYTE_MCP_HUB_OAUTH_CLIENT_ID` | **Hosted server + OAuth, required.** This server's client id at hub's OAuth server — see [OAuth 2.1](#oauth-21) for registering it. |
@@ -137,7 +137,7 @@ plurals match each other, and common verbs have synonyms ("list" finds "get", "r
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
 
-A read (`GET`) that times out, loses its connection or gets a 5xx or 408 is tried up to three
+A read that times out, loses its connection or gets a 5xx or 408 is tried up to three
 times. The HTTP client sends a write once, even if the reply is lost. If a write is answered with success but the
 content of the reply is lost on the way, the call still succeeds, with `data: null` and a
 `warning` that the change was accepted and must not be sent again. Details the reply carried, such
@@ -219,8 +219,8 @@ list organization tags), `partner.coupons.*` (create, list, update, delete coupo
 (list, get one), `partner.orders.*` (list, get one, approve), `partner.payments.*` (list,
 get one), `partner.subscriptions.*` (list, get one, its invoice items) and
 `partner.soldProducts.*` (list, get one). A coupon reaches a customer by code or by an
-organization tag. Coupons and the other store endpoints need the partner's Store plan
-feature.
+organization tag. Store endpoints require the partner's Store plan feature. On Hub versions
+before DEV-8685, the partner must also have store coupons enabled to use coupons.
 
 Organization endpoints also gained `organization.edges.devices.changeModel`, maintenance schedules
 (`organization.maintenanceSchedules.*`), incident notes (`organization.notes.*IncidentNote*`), nightly data
@@ -279,13 +279,13 @@ explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature and, before DEV-8685, store coupons enabled. |
 | `XYTE_LOOP_CUSTOMERS` | yes | Five of that partner's customers, comma separated, visible in its store. |
 | `XYTE_LOOP_HIDDEN_CUSTOMER` | no | A customer that cannot see the store; checks `store_visible: false`. |
 | `XYTE_LOOP_LISTING` | no | Store listing name for the fixed-amount coupon (default: the first). A name that matches no listing stops the run. |
 | `XYTE_LOOP_USED_COUPON_ID` | no | A coupon used in an order; checks that deleting it is refused. |
 | `XYTE_LOOP_OTHER_PARTNER_KEY` | no | Another partner's key, for the isolation checks. |
-| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with API access but without the Store plan feature, for the 403 checks. |
+| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with API access but without the Store plan feature, for the pricing plan 403 checks. A partner with only store coupons disabled does not test this gate. |
 | `XYTE_LOOP_RUN_ID` | no | Suffix for created names (default: a timestamp). |
 | `XYTE_LOOP_FLOWS` | no | Run only some flows, e.g. `1,2,3,4`, to check the portals between steps. Valid: `1,2,3,4,5,6,10,7,8,11,isolation,gates,readonly`. |
 

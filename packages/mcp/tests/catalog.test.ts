@@ -205,12 +205,14 @@ describe('listEndpoints phrase search', () => {
   });
 
   it('ranks a search made only of stop words, instead of leaving it in catalog order', () => {
-    const titles = listEndpoints({ search: 'to the' }).map((endpoint) => endpoint.title);
-    const inTitle = (title: string): boolean => /to/i.test(title) && /the/i.test(title);
-    const ranked = [...titles].sort((a, b) => Number(inTitle(b)) - Number(inTitle(a)));
-    expect(titles.length).toBeGreaterThan(1);
-    expect(titles).toEqual(ranked);
-    expect(keysFor('to the')).not.toEqual(substringKeys('to the'));
+    expect(keysFor('to the').slice(0, 2)).toEqual(['organization.edges.devices.moveDeviceToEdge', 'organization.spaces.getSpace']);
+  });
+
+  it('prefers an exact title word over a shorter singular, then a shorter title over an earlier key', () => {
+    const tickets = ['organization.tickets.getTickets', 'organization.tickets.getTicket'];
+    expect(keysFor('tickets').filter((key) => tickets.includes(key))).toEqual(tickets);
+    const reads = ['organization.users.getUser', 'organization.assets.getAsset'];
+    expect(keysFor('list').filter((key) => reads.includes(key))).toEqual(reads);
   });
 
   it('finds the singular for a plural in "-es"', () => {

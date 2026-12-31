@@ -10,7 +10,7 @@ import { schemaValidation, toolValidation, type ValidationDetails } from './vali
 import { VERSION } from './version.js';
 import type { Icon } from '@modelcontextprotocol/sdk/types.js';
 import type { ToolContext, ToolFailure } from './context.js';
-import type { HttpClient } from './http/client.js';
+import type { HttpClient, HttpResponse } from './http/client.js';
 import type { AnyToolDefinition } from './tools/types.js';
 
 export const SERVER_NAME = 'xyte-mcp';
@@ -39,6 +39,7 @@ export interface ToolCallRecord extends ValidationDetails {
   endpoint?: string;
   /** Final HTTP status of the last hub request; absent if it made none or got no answer. */
   status?: number;
+  bodyLost?: HttpResponse['bodyLost'];
   isError: boolean;
   /**
    * Why a failed call failed, as the tool reported it; 'exception' when the handler threw
@@ -155,13 +156,16 @@ export function createServer(
         // The endpoint comes from the request the tool built, never from the caller's args.
         let endpoint: string | undefined;
         let status: number | undefined;
+        let bodyLost: HttpResponse['bodyLost'];
         const http: HttpClient = {
           request: async (request) => {
             endpoint = request.endpointKey;
             status = undefined;
+            bodyLost = undefined;
             try {
               const response = await context.http.request(request);
               status = response.status;
+              if (response.bodyLost === 'timeout' || response.bodyLost === 'network') bodyLost = response.bodyLost;
               return response;
             } catch (error) {
               if (error instanceof XyteHttpError) status = error.status;
@@ -212,6 +216,7 @@ export function createServer(
             tool: tool.name,
             endpoint: endpoint ?? failure?.endpoint,
             status,
+            ...(bodyLost ? { bodyLost } : {}),
             isError,
             reason,
             errorCode: failure?.errorCode,

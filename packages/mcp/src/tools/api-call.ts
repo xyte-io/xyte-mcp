@@ -193,12 +193,7 @@ async function callEndpoint(
       validation: isXyteError(error) ? error.validation : undefined,
       ...(errorCode ? { errorCode } : {})
     });
-    return toErrorResult(
-      error,
-      endpoint,
-      context.secrets,
-      typeof context.credentials.organization === 'object'
-    );
+    return toErrorResult(error, endpoint, context);
   }
 }
 
@@ -236,9 +231,10 @@ async function sendRequest(
 function toErrorResult(
   error: unknown,
   endpoint: EndpointSpec,
-  secrets: readonly string[],
-  signedIn: boolean
+  context: ToolContext
 ): ReturnType<typeof errorResult> {
+  const { secrets } = context;
+  const signedIn = typeof context.credentials.organization === 'object';
   if (error instanceof XyteHttpError) {
     const body = redactValue(error.body, secrets);
     const hints: string[] = [];
@@ -273,13 +269,13 @@ function toErrorResult(
     // The client's own hint, that the request was never sent, says more than the ones below.
     if (!noAnswer || error.hints.length) return errorResult(error.message, error.hints);
     if (endpoint.mutating) return errorResult(error.message, [MAY_HAVE_LANDED]);
-    return errorResult(error.message, [
-      'This read was already tried several times. ' +
-        (error.kind === 'timeout'
-          ? 'Narrow it (for example a filter or a smaller page), or, if the reply is just slow, ' +
-            'ask the user to raise XYTE_MCP_TIMEOUT_MS.'
-          : 'The connection to Xyte failed; check the connection or the hub URL before trying again.')
-    ]);
+    if (error.kind === 'timeout') {
+      const narrow = 'Narrow the request with a filter or a smaller page.';
+      return errorResult(error.message, [
+        context.toolCallsLoggedByHost ? narrow : narrow + ' For slow replies, try raising XYTE_MCP_TIMEOUT_MS.'
+      ]);
+    }
+    return errorResult(error.message, ['The connection to Xyte failed. Check the connection or the hub URL before trying again.']);
   }
 
   const message = error instanceof Error ? error.message : String(error);

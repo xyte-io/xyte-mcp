@@ -110,7 +110,9 @@ describe('createHttpClient', () => {
       sleepImpl: async () => undefined
     });
 
-    await expect(client.request(request())).rejects.toBeInstanceOf(XyteHttpError);
+    const error = await client.request(request()).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(XyteHttpError);
+    expect((error as XyteHttpError).message).not.toContain('attempts,');
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
@@ -312,6 +314,7 @@ describe('createHttpClient when the reply body is lost', () => {
     expect(error).toBeInstanceOf(XyteError);
     expect((error as XyteError).kind).toBe('network');
     expect((error as XyteError).message).toContain('organization.devices.getDevices');
+    expect((error as XyteError).message).toMatch(/\(3 attempts, \d+ms in total\)$/);
     expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
@@ -629,6 +632,28 @@ describe('createHttpClient with a caller signal', () => {
     );
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(sleepImpl).not.toHaveBeenCalled();
+  });
+
+  it('detaches the attempt listener after a synchronous fetch failure before the caller cancels', async () => {
+    const controller = new AbortController();
+    const client = createHttpClient({
+      fetchImpl: () => { throw new TypeError('invalid header'); },
+      sleepImpl: async () => controller.abort()
+    });
+    await expect(client.request({ ...request(), signal: controller.signal })).rejects.toThrow('was cancelled');
+  });
+
+  it('keeps a write accepted before the caller deadline and reports the lost body as a timeout', async () => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn(async () => {
+      setTimeout(() => controller.abort(), 5);
+      return stalledResponse(201);
+    });
+    const client = clientWith(fetchImpl);
+    await expect(client.request({ ...request('POST'), signal: controller.signal })).resolves.toMatchObject({
+      status: 201, bodyLost: 'timeout', attempts: 1
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it('stops a stalled body even if it ignores the hosted cancellation signal', { timeout: STALL_LIMIT_MS }, async () => {

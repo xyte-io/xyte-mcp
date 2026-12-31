@@ -127,25 +127,27 @@ async function attemptOnce(
   // even if a body read ignores the signal.
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const signal = request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-  });
+  let onAbort: (() => void) | undefined;
 
   let response: Response | undefined;
   let data: unknown;
   try {
-    response = await Promise.race([
-      fetchImpl(request.url, {
-        method: request.method,
-        headers: request.headers,
-        ...(request.body === undefined ? {} : { body: request.body }),
-        signal
-      }),
-      aborted
-    ]);
+    // A fetch wrapper can throw synchronously. Only start listening once there is a promise to race.
+    const pending = fetchImpl(request.url, {
+      method: request.method,
+      headers: request.headers,
+      ...(request.body === undefined ? {} : { body: request.body }),
+      signal
+    });
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    response = await Promise.race([pending, aborted]);
     data = await Promise.race([parseBody(response), aborted]);
   } catch (error) {
-    const kind = controller.signal.aborted ? 'timeout' : 'network';
+    const kind = signal.aborted ? 'timeout' : 'network';
     if (!response || (response.ok && isRetried(request))) {
       throw new XyteError(
         kind,
@@ -163,6 +165,7 @@ async function attemptOnce(
     }
     // An error status is still the answer; it is thrown below without its body.
   } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
     clearTimeout(timer);
   }
 

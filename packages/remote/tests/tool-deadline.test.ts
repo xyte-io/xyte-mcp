@@ -43,6 +43,18 @@ describe('withDeadline', () => {
     expect(upstream.signals[0]?.aborted).toBe(true);
   });
 
+  it.each(['GET', 'POST'])('answers at the hosted deadline when a %s stalls after headers', async (method) => {
+    const fetchImpl = vi.fn(async () => new Response(new ReadableStream(), { status: method === 'GET' ? 200 : 201 }));
+    const client = createHttpClient({ fetchImpl, timeoutMs: 1000 });
+    const error = (await withDeadline(client, performance.now() + 50)
+      .request({ ...read(), method })
+      .catch((e: unknown) => e)) as XyteError;
+    expect(error.kind).toBe('timeout');
+    expect(error.message).toContain('did not finish within the time limit');
+    expect(error.hints[0]).toContain(method === 'GET' ? 'narrow the request' : 'change may have gone through');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('gives a HEAD the read hint', async () => {
     const error = (await withDeadline(hangingUpstream(), performance.now() + 10)
       .request({ ...read(), method: 'HEAD' })

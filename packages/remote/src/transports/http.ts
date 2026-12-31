@@ -580,6 +580,7 @@ async function handleMcp(
         tool: call.tool,
         endpoint: call.endpoint,
         status: call.status,
+        body_lost: call.bodyLost,
         outcome: call.isError ? 'error' : 'ok',
         reason: call.reason,
         error_code: call.errorCode,

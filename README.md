@@ -2,7 +2,7 @@
 
 An [MCP](https://modelcontextprotocol.io) server for the [Xyte](https://www.xyte.io) platform
 API. It gives an AI agent typed, validated access to the public Xyte REST API — endpoint
-discovery plus a generic call tool. The `@xyteai/mcp` package serves it over stdio, for a
+discovery and separate read and write tools. The `@xyteai/mcp` package serves it over stdio, for a
 local MCP host. A separate hosted server, kept in the
 [GitHub repository](https://github.com/xyte-io/xyte-mcp#remote-http-transport) and not
 published to npm, serves the same tools over Streamable HTTP.
@@ -11,10 +11,10 @@ Locally, reads and writes are both available by default; `XYTE_MCP_READ_ONLY=1` 
 read-only server. The hosted HTTP server is read-only unless `XYTE_MCP_ALLOW_WRITES=1`.
 
 Xyte is a device management platform: connected device fleets, the spaces they live in,
-their telemetry and incidents, service tickets, commands, models, warranties and maintenance
-schedules, and for partners the store coupons they give their customers. This server
-puts that API in front of an agent as four tools (three on a read-only server) instead of one
-hand-written tool per endpoint — it can discover the right endpoint, read its exact contract, and call it with
+their telemetry and incidents, service tickets, commands, models, warranties, maintenance
+schedules and nightly data exports, and for partners the store coupons they give their
+customers. The server offers four tools with writes enabled and three on a read-only server.
+An agent can discover the right endpoint, read its exact contract, and call it with
 arguments validated against that contract before a request goes out.
 
 Useful for asking an agent to investigate a fleet ("which devices in the Tel Aviv office
@@ -79,7 +79,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_ALLOW_WRITES` | **Hosted server:** set to `1` to permit writes; a hosted server is read-only otherwise. Over stdio, see below. |
 | `XYTE_HUB_URL` | Override the hub base URL. Defaults to `https://hub.xyte.io`. |
 | `XYTE_ENTRY_URL` | Override the entry base URL. |
-| `XYTE_MCP_TIMEOUT_MS` | Per-request timeout. Defaults to `15000`. On the hosted server a whole tool call, retries included, is also limited to 25 s. |
+| `XYTE_MCP_TIMEOUT_MS` | Timeout in ms for each attempt, including the full reply. Defaults to `15000`. Over stdio, allow for up to three read attempts plus backoff within the client's tool-call limit. The hosted server cuts off the whole call at 25 s, so a retry can end early. |
 | `XYTE_MCP_HTTP_TOKEN` | **Hosted server only.** Static bearer fronting the process API key (dev/CI). At least 24 characters, not counting an `xmcp_` prefix (a grep-able marker for secret scanners). Exactly one of this and `XYTE_MCP_ISSUER_URL`: setting both refuses to start. |
 | `XYTE_MCP_ISSUER_URL` | **Hosted server only.** This deployment's public https URL; setting it enables OAuth 2.1. |
 | `XYTE_MCP_HUB_OAUTH_CLIENT_ID` | **Hosted server + OAuth, required.** This server's client id at hub's OAuth server — see [OAuth 2.1](#oauth-21) for registering it. |
@@ -98,8 +98,7 @@ Everything below is about running the server itself.
 | `XYTE_MCP_CORALOGIX_KEY` | **Hosted server only, optional.** Dedicated Coralogix EU1 Send-Your-Data key. Store in the deployment secret manager. |
 | `PORT` | **Hosted server only.** Port to listen on. Defaults to `3000`; set by the platform on Heroku. |
 
-`XYTE_HUB_URL`, `XYTE_ENTRY_URL` and `XYTE_MCP_TIMEOUT_MS` are escape hatches for
-non-production hubs; the defaults are what you want.
+The two URLs are escape hatches for non-production hubs; the defaults are what you want.
 
 `XYTE_MCP_ALLOW_WRITES` from 0.1.x is still honoured with its original meaning: if it is set
 at all, it decides, so a server pinned shut with `XYTE_MCP_ALLOW_WRITES=0` stays shut across
@@ -114,7 +113,7 @@ From 0.6.0, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 
 | Tool | What it does |
 | --- | --- |
-| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search` (matches key, title, path and description), `readOnly`. Returns compact rows. |
+| `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search`, `readOnly`. Returns compact rows. |
 | `xyte_endpoint_describe` | Full contract for one endpoint: path params, query params, body shape, required credential. |
 | `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path` and `query`. |
 | `xyte_api_write` | Make a change: call an endpoint that changes data, by key, with `path`, `query`, `body` and, for a `DELETE`, `confirm`. Listed only when writes are enabled. |
@@ -128,8 +127,23 @@ The intended sequence is list → describe → read or write. Endpoint keys are 
 as `organization.devices.getDevices`; the server rejects unknown keys with suggestions
 rather than guessing.
 
+`search` takes words, such as "list devices" or "send a command". It returns the endpoints
+whose key, title and path hold every word, plus those that hold the exact phrase there or in
+the description, best match first. Small words ("a", "to", "my") are ignored, most singulars and
+plurals match each other, and common verbs have synonyms ("list" finds "get", "remove" finds
+"delete"). If nothing matches, the separate words are looked for in the descriptions too.
+"list" or "show" alone returns every Get endpoint, so add a noun or a `group`.
+
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
+
+A read that times out, loses its connection or gets a 5xx or 408 is tried up to three
+times. The HTTP client sends a write once, even if the reply is lost. If a write is answered with success but the
+content of the reply is lost on the way, the call still succeeds, with `data: null` and a
+`warning` that the change was accepted and must not be sent again. Details the reply carried, such
+as a new id, are then unknown. A write that gets no answer, a 5xx or a 408 may still have gone
+through, and the error says to read it back first. If Xyte could not be reached at all, the error
+says the request was not sent.
 
 ## Write policy
 
@@ -157,11 +171,12 @@ parameter name produces a precise message instead of an opaque HTTP 4xx.
   `xyte_api_write` and lists and counts only the endpoints that read data; a key that makes a
   change, sent to `xyte_api_read`, is refused before a request is built, and the model tells
   the user the connection is set up to look only.
-- **Write log:** every mutating call the server sends writes one line to stderr —
+- **Write log over stdio:** every mutating call the server sends writes one line to stderr —
   `[xyte-mcp] write <key> <METHOD> status=<code> duration_ms=<n>` — so you can tell later
   what an agent changed. It never holds the API key or a request or response body.
   `status=error` means no HTTP status came back (timeout, network), so the write may still
-  have landed.
+  have landed. A write whose status arrived but whose reply content was lost logs that status
+  and adds `body_lost=<timeout|network>`. The hosted server uses its own tool call log.
 
 Each tool's MCP annotations are fixed: `xyte_api_read` is marked read-only (`readOnlyHint`)
 and `xyte_api_write` destructive (`destructiveHint`), so a host can prompt for changes only.
@@ -204,12 +219,13 @@ list organization tags), `partner.coupons.*` (create, list, update, delete coupo
 (list, get one), `partner.orders.*` (list, get one, approve), `partner.payments.*` (list,
 get one), `partner.subscriptions.*` (list, get one, its invoice items) and
 `partner.soldProducts.*` (list, get one). A coupon reaches a customer by code or by an
-organization tag. Coupons need the Store plan feature and store coupons enabled for the
-partner; the other store endpoints need only the Store plan feature.
+organization tag. Store endpoints require the partner's Store plan feature. On Hub versions
+before DEV-8685, the partner must also have store coupons enabled to use coupons.
 
 Organization endpoints also gained `organization.edges.devices.changeModel`, maintenance schedules
-(`organization.maintenanceSchedules.*`) and incident notes (`organization.notes.*IncidentNote*`), picked up from hub with this
-catalog refresh.
+(`organization.maintenanceSchedules.*`), incident notes (`organization.notes.*IncidentNote*`), nightly data
+exports (`organization.exports.*`: list, get one day's export with download URLs) and the device details history
+(`organization.devices.getDeviceDetailsHistory`), picked up from hub with these catalog refreshes.
 
 Device API endpoints are deliberately excluded: they authenticate as a device with a device
 access token, not as an operator.
@@ -254,7 +270,7 @@ nothing, the problem is the host registration, not the server.
 `npm run loop:partner-coupons -w @xyteai/mcp` runs every partner coupon and organization tag flow through the
 built server and checks each result: percent, fixed-amount and code coupons, tagging customers,
 changing, deactivating and deleting coupons, removing a tag, and the lists. It also checks that
-another partner sees and changes nothing, that coupon calls return 403 without store coupons,
+another partner sees and changes nothing, that coupon calls return 403 without the Store plan feature,
 that read-only mode refuses every write, and that the write log holds no key or body.
 
 It **writes** (every name it creates carries a run id), so it refuses to start without an
@@ -263,13 +279,13 @@ explicit `XYTE_HUB_URL` and refuses `hub.xyte.io`. Use a local or staging hub.
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan and store coupons on. |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature and, before DEV-8685, store coupons enabled. |
 | `XYTE_LOOP_CUSTOMERS` | yes | Five of that partner's customers, comma separated, visible in its store. |
 | `XYTE_LOOP_HIDDEN_CUSTOMER` | no | A customer that cannot see the store; checks `store_visible: false`. |
 | `XYTE_LOOP_LISTING` | no | Store listing name for the fixed-amount coupon (default: the first). A name that matches no listing stops the run. |
 | `XYTE_LOOP_USED_COUPON_ID` | no | A coupon used in an order; checks that deleting it is refused. |
 | `XYTE_LOOP_OTHER_PARTNER_KEY` | no | Another partner's key, for the isolation checks. |
-| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with store coupons off, for the 403 checks. |
+| `XYTE_LOOP_NO_COUPONS_PARTNER_KEY` | no | Key of a partner with API access but without the Store plan feature, for the pricing plan 403 checks. A partner with only store coupons disabled does not test this gate. |
 | `XYTE_LOOP_RUN_ID` | no | Suffix for created names (default: a timestamp). |
 | `XYTE_LOOP_FLOWS` | no | Run only some flows, e.g. `1,2,3,4`, to check the portals between steps. Valid: `1,2,3,4,5,6,10,7,8,11,isolation,gates,readonly`. |
 
@@ -300,7 +316,7 @@ which cannot be undone. It refuses to start without an explicit `XYTE_HUB_URL` a
 | Variable | Needed | What it is |
 | --- | --- | --- |
 | `XYTE_HUB_URL` | yes | The hub to test, e.g. `http://localhost:3000`. |
-| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
+| `XYTE_PARTNER_API_KEY` | yes | Key of a partner with the Store plan feature. For the approve checks it must be a non-brand partner key (a brand partner key is read-only, 403). |
 | `XYTE_LOOP_COUPON_ID` | no | Coupon to follow to its order (default: the first coupon used in an order). |
 | `XYTE_LOOP_APPROVE_ORDER_ID` | no | An order waiting for approval; checks approving it, then approving it again. |
 

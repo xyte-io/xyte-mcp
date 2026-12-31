@@ -18,7 +18,12 @@ const inputSchema = {
   search: z
     .string()
     .optional()
-    .describe('Case-insensitive substring match over key, title, path and description.'),
+    .describe(
+      'Words to look for, e.g. "list devices" or "send a command". Matches every word in key, ' +
+        'title and path (common verbs have synonyms), or the exact phrase there or in the ' +
+        'description. Best match first. "list" or "show" alone returns every Get endpoint, so ' +
+        'add a noun or a group.'
+    ),
   readOnly: z
     .boolean()
     .optional()
@@ -83,12 +88,11 @@ export const endpointsListTool = defineTool({
     if (rows.length === 0) {
       const onlyChangesMatched = !context.allowWrites && listEndpoints(filter).length > 0;
       return textResult(
-        'No endpoints matched.\n\n' +
-          (onlyChangesMatched
-            ? 'Endpoints that make a change are not available on this connection. ' +
-              'Look for an endpoint that only reads data instead.\n\n'
-            : '') +
-          `Available groups: ${listGroups().join(', ')}`,
+        (onlyChangesMatched
+          ? 'No endpoints matched.\n\nEndpoints that make a change are not available on this connection. ' +
+            'Look for an endpoint that only reads data instead.'
+          : `No endpoints matched. ${args.search?.trim() ? 'Search for one word, or filter by group.' : 'Drop a filter.'}`) +
+          `\n\nAvailable groups: ${listGroups().join(', ')}`,
         structured
       );
     }

@@ -349,6 +349,11 @@ check(
     if (result.isError) throw new Error(result.content?.[0]?.text ?? 'tool returned isError');
     const status = result.structuredContent?.status;
     if (status !== 200) throw new Error(`hub returned ${status ?? 'no status'}`);
+    if (scope === 'organization') {
+      const total = await call(ctx.base, ctx.token, 'tools/call', { name: 'xyte_count_devices', arguments: {} });
+      const count = total.structuredContent?.deviceCount;
+      if (total.isError || !Number.isSafeInteger(count) || count < 0) throw new Error('invalid organization count');
+    }
     return `${scope} read, hub 200`;
   },
   { mode: 'static' }

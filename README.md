@@ -115,7 +115,7 @@ From 0.6.0, `@xyteai/mcp` resolves only `.` and the subpaths listed in its
 | --- | --- |
 | `xyte_endpoints_list` | Discover endpoints. Filter by `namespace`, `group`, `method`, `search` (matches key, title, path and description), `readOnly`. Each lookup lists its required path parameters and supported query parameters. `parameterHints` gives their types, formats and choices (separated by a vertical bar). Results with Unix time filters include `currentUnixSeconds` as a reference for relative dates. Selected lookups include example arguments for `xyte_api_read`. |
 | `xyte_endpoint_describe` | Full contract for one endpoint: path params, query params, body shape, required credential. |
-| `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path` and `query`. |
+| `xyte_api_read` | Look something up: call an endpoint that only reads data, by key, with `path`, `query` and optional `fields` for lists with `items`. |
 | `xyte_count_devices` | Get the total number of devices in the connected organization with `{}`. Returns only `deviceCount` from Hub statistics. Each merged group counts once. |
 | `xyte_api_write` | Make a change: call an endpoint that changes data, by key, with `path`, `query`, `body` and, for a `DELETE`, `confirm`. Listed only when writes are enabled. |
 
@@ -135,14 +135,25 @@ plurals match each other, and common verbs have synonyms ("list" finds "get", "r
 "delete"). If nothing matches, the separate words are looked for in the descriptions too.
 "list" or "show" alone returns every Get endpoint, so add a noun or a `group`.
 
-Each paginated read fetches one page. When available, `data.total_count` covers all rows
-matching the same filters and access scope. Hub supplies this total for organization devices
-and spaces. For other endpoints without a total, the server can infer it only when the first
-page is also the last. Follow the pagination metadata for a complete list.
+Read entries in `xyte_endpoints_list` use multiple lines for summaries, parameter formats
+and examples. Use structured content to parse entries. `currentUnixSeconds` is a fresh time
+reference for time filters. The lookup has no side effects and its time reference can change.
+
+Each paginated read fetches one page. Follow `next_page` until null, or increment `page`
+while `has_next_page` or `page_info.has_next` is true. Use `data.total_count` for matching
+rows under the same filters and permissions when available. If `total_count_capped` is true,
+the number is a lower bound. Hub versions with device and space totals include them on each
+page. Device rows may include shadows, while the organization statistic counts each merged
+group once. The organization statistic requires access to organization information.
+MCP also copies partner `page_info.total_count` to `data.total_count` and can derive a
+missing count from `items.length` when page one explicitly ends the list. Otherwise, count
+all pages or state that the count is unknown.
 
 For responses with an `items` array, pass optional top-level `fields` to `xyte_api_read` to keep
 selected properties per row. For example, use `{"key":"organization.devices.getDevices","query":{"status":"offline,unavailable","page":1},"fields":["id","name","status"]}`.
 The server selects these fields locally and preserves the paging metadata. Omit `fields` to get all properties.
+Use `fields` only on reads with `items`. It fails on partner `data` arrays or when no row
+matches any requested field. The write tool ignores `fields`.
 
 Arguments are validated against the endpoint spec before any request is sent, so a wrong
 parameter name produces a precise message instead of an opaque HTTP 4xx.
@@ -188,7 +199,7 @@ says the request was not sent.
   have landed. A write whose status arrived but whose reply content was lost logs that status
   and adds `body_lost=<timeout|network>`. The hosted server uses its own tool call log.
 
-Each tool's MCP annotations are fixed: `xyte_api_read` is marked read-only (`readOnlyHint`)
+Each tool's MCP annotations are fixed: `xyte_api_read` and `xyte_count_devices` are marked read-only (`readOnlyHint`)
 and `xyte_api_write` destructive (`destructiveHint`), so a host can prompt for changes only.
 
 **This is guidance, not enforcement.** The ask-first rules and `confirm` are text the model

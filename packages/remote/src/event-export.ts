@@ -56,6 +56,11 @@ function cleanEvent(event: string, fields: EventFields): EventFields {
     const value = fields[name];
     if (typeof value === 'string' && labels.includes(value)) clean[name] = value;
   }
+  if (event === 'tool_call') {
+    if (Number.isSafeInteger(fields.hub_requests)) clean.hub_requests = fields.hub_requests;
+    if (typeof fields.has_total_count === 'boolean') clean.has_total_count = fields.has_total_count;
+    if (typeof fields.projected === 'boolean') clean.projected = fields.projected;
+  }
   const { connection, client, validation_field, endpoint, handled } = fields;
   if (typeof connection === 'string' && /^\d{1,20}$/.test(connection)) clean.connection = connection;
   // The client field on sign_in failures contains the raw OAuth registration ID.

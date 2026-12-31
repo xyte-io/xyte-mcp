@@ -64,7 +64,7 @@ export const endpointsListTool = defineTool({
   description:
     'Discover Xyte API endpoints. For a live device list go directly to xyte_api_read with key organization.devices.getDevices. ' +
     'The count here is the number of matching endpoints. ' +
-    'For an unfiltered device total use xyte_count_devices directly. For filtered counts and other live data, ' +
+    'For an unfiltered organization device total use xyte_count_devices directly. For filtered counts and other live data, ' +
     'pass a returned key to xyte_api_read. Check parameters with xyte_endpoint_describe if needed. ' +
     'Filter with namespace/group/method/search to keep results small.',
   inputSchema,
@@ -142,7 +142,7 @@ export const endpointsListTool = defineTool({
         'Use the formats for that endpoint. A | separates string choices. Adapt example values to the request. ' +
         (now !== undefined ? `For Unix seconds use integers. Now = ${now}, one day = 86400 seconds. ` : '') +
         'For counts, use the returned data.total_count when present, ' +
-        'even if next_page is set. The number below counts endpoints only.\n\n'
+        'even if next_page is set. A capped total (total_count_capped=true) is a lower bound. The number below counts endpoints only.\n\n'
       : '';
     return textResult(
       `${guidance}${rows.length} endpoint(s):\n${lines.join('\n\n')}`,

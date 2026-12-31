@@ -4,6 +4,7 @@ import { NATIVE_ERROR_CODE, XyteHttpError, errorCodeOf, isXyteError } from './ht
 import { apiReadTool, apiWriteTool } from './tools/api-call.js';
 import { countDevicesTool } from './tools/count-devices.js';
 import { endpointDescribeTool } from './tools/endpoint-describe.js';
+import { hubHasTotal } from './tools/filtered-total.js';
 import { endpointsListTool } from './tools/endpoints-list.js';
 import { EMBEDDED_ICONS } from './embedded-icons.js';
 import { eraseTool } from './tools/types.js';
@@ -37,7 +38,7 @@ export function sdkValidation(toolName: string, args: unknown): ValidationDetail
 /** One finished tool call, for the hosted server's logs. */
 export interface ToolCallRecord extends ValidationDetails {
   tool: string;
-  /** Present for paginated counts. Never log the count or filters themselves. */
+  /** Present for list responses and field selection failures. Never log the count or filters themselves. */
   hubRequests?: number;
   hasTotalCount?: boolean;
   projected?: boolean;
@@ -97,10 +98,10 @@ export function createServer(
     {
       instructions:
         `Xyte platform API access over ${usableEndpointCount(context.allowWrites)} public endpoints.\n\n` +
-        'For the total number of devices in the connected organization, call xyte_count_devices directly ' +
+        'With organization access, for the total number of devices in the connected organization, call xyte_count_devices directly ' +
         'with {}. Use its deviceCount. Do not count rows of a paginated device list.\n\n' +
         'For an organization device list or filtered device count, call xyte_api_read directly with key ' +
-        'organization.devices.getDevices. For a count, use data.total_count. For a complete list, ' +
+        'organization.devices.getDevices. Use data.total_count if present. For a complete list or missing total, ' +
         'use fields for the requested columns and follow next_page until null. Combine all pages and ' +
         'verify the number of rows. For long lists include a CSV if supported. If incomplete, say how many rows you have.\n\n' +
         'For other requests, use xyte_endpoints_list to find an endpoint, then ' +
@@ -182,6 +183,7 @@ export function createServer(
             try {
               const response = await context.http.request(request);
               status = response.status;
+              if (tool.name === 'xyte_api_read') hasTotalCount = hubHasTotal(response.data);
               if (response.bodyLost === 'timeout' || response.bodyLost === 'network') bodyLost = response.bodyLost;
               return response;
             } catch (error) {
@@ -213,11 +215,7 @@ export function createServer(
             recordToolFailure
           });
           isError = result.isError === true;
-          const data = result.structuredContent?.data;
-          if (tool.name === 'xyte_api_read' && data && typeof data === 'object' &&
-              ('total_count' in data || 'next_page' in data || 'has_next_page' in data)) {
-            hasTotalCount = 'total_count' in data && typeof data.total_count === 'number';
-          }
+          if (failure?.validation?.kind === 'unsupported_fields') hasTotalCount ??= false;
           // A tool that reported nothing still gets a reason on its error line.
           if (isError) reason = failure?.reason ?? 'exception';
           else failure = undefined;

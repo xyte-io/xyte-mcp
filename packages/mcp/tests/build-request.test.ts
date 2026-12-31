@@ -241,6 +241,14 @@ describe('buildRequest', () => {
     expect(query.status).toBe('Unavailable,Offline');
   });
 
+  it.each([
+    ['organization.devices.getHistories', 'Offline'],
+    ['organization.incidents.getIncidents', 'Active']
+  ] as const)('normalizes the status enum for %s', (key, status) => {
+    const request = buildRequest(getEndpoint(key)!, { query: { status } }, testContext());
+    expect(new URL(request.url).searchParams.get('status')).toBe(status.toLowerCase());
+  });
+
   it('preserves status case on other endpoints', () => {
     const endpoint = spec({ queryParams: ['status'] });
     const request = buildRequest(endpoint, { path: { device_id: 'abc' }, query: { status: 'InProgress' } }, testContext());

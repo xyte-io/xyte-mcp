@@ -14,7 +14,7 @@ import {
 import { log } from '../log.js';
 import { redactValue } from '../redact.js';
 import { evaluateWritePolicy } from '../write-policy.js';
-import { filteredTotal, pageHint, projectItems } from './filtered-total.js';
+import { countCapped, filteredTotal, pageHint, projectItems } from './filtered-total.js';
 import { defineTool, errorResult, textResult, type ToolResult } from './types.js';
 
 const MAY_HAVE_LANDED = 'The change may have gone through. Read it back before you repeat it.';
@@ -80,13 +80,14 @@ export const apiReadTool = defineTool({
   name: 'xyte_api_read',
   title: 'Look up data through a Xyte API endpoint',
   description:
-    'Read live data. For device lists and filtered counts call this tool directly. Example for online devices: ' +
+    'Read live data. For organization device lists and filtered counts call this tool directly. Example for online devices: ' +
     '{"key":"organization.devices.getDevices","query":{"status":"online"},"fields":["id","name","status"]}. ' +
     'Use the requested status, comma-separated for alternatives. Omit status for all devices. ' +
     'For other endpoints get the key from xyte_endpoints_list. Omit unused path and query. ' +
-    'For counts use data.total_count or xyte_count_devices for an unfiltered device total. ' +
-    'For all results, keep calling with query.page set to next_page until null. Combine every row. ' +
-    'For long lists, provide the full list as a CSV if supported and verify its row count against data.total_count.',
+    'Use xyte_count_devices for an unfiltered organization device total. For matching rows use data.total_count ' +
+    'when present. A capped count (total_count_capped=true) is a lower bound. For all rows or a missing count, ' +
+    'follow next_page until null, or increment query.page while has_next_page or page_info.has_next is true. ' +
+    'Combine every row. For long lists, provide a CSV if supported and verify its size against any exact total.',
   inputSchema: readInputSchema,
   outputSchema,
   annotations: () => ({
@@ -172,12 +173,15 @@ async function callEndpoint(
       context
     );
     const response = await sendRequest(endpoint, request, context);
-    const page = Number(args.query?.page ?? 1);
+    const requestedPage = args.query?.page ?? 1;
+    const page = typeof requestedPage === 'boolean' ? NaN : Number(requestedPage);
     const count = tool === 'read' ? filteredTotal(endpoint, page, response.data) : undefined;
     const durationMs = response.durationMs;
     const summary = count === undefined ? '' : count === null
       ? 'total_count unavailable. This page alone does not establish the total.\n'
-      : `total_count: ${count} (all matching records across all pages).\n`;
+      : countCapped(response.data)
+        ? `total_count: at least ${count} (Hub capped this count).\n`
+        : `total_count: ${count} (all matching records across all pages).\n`;
     // A 204 has no body; null keeps `data` in the structured result, which the output schema requires.
     let body = response.data;
     if (tool === 'read' && args.fields) {

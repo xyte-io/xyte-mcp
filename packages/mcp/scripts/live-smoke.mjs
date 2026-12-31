@@ -188,6 +188,11 @@ async function main() {
     );
 
     if (infoOk) {
+      const total = await client.call(7, 'xyte_count_devices', {});
+      const deviceCount = total.result?.structuredContent?.deviceCount;
+      check('authenticated read: xyte_count_devices',
+        !total.result?.isError && Number.isSafeInteger(deviceCount) && deviceCount >= 0, 'organization count');
+
       const devices = await client.call(5, 'xyte_api_read', {
         key: 'organization.devices.getDevices',
         query: { per_page: 3 }

@@ -88,7 +88,7 @@ const byEndpoint: Readonly<Record<string, Hints>> = {
     room_status: 'no_devices|maintenance_mode|error|warning|unknown|healthy'
   },
   'organization.users.getUser': { id: uuid },
-  'partner.devices.getCommands': { status: commandStates },
+  'partner.devices.getCommands': { status: commandStates + ' (one value only)' },
   'partner.devices.getStateHistory': partnerHistory,
   'partner.devices.getStateHistoryMultiDevices': partnerHistory,
   'partner.orders.getOrders': {

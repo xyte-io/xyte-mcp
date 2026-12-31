@@ -45,9 +45,10 @@ describe('operational event export', () => {
       reason: 'invalid_arguments', duration_ms: 7, rpc_code: -32602, tool: 'xyte_api_read'
     };
     logEvent('mcp_request', { ...request, arguments: 'discard', token: 'discard', body: 'discard' });
-    logEvent('tool_call', { tool: 'xyte_count_devices', endpoint: 'organization.getOrganizationInfo', request_id: trace, error_code: 'discard' });
-    const rejection = { validation_field: 'fields', validation_reason: 'unsupported_fields', expected_type: 'string_array' };
-    logEvent('tool_call', { ...rejection, fields: 'discard' });
+    logEvent('tool_call', { tool: 'xyte_count_devices', endpoint: 'organization.getOrganizationInfo', request_id: trace,
+      error_code: 'discard', hub_requests: 1.5, has_total_count: 'true', projected: 'discard' });
+    const rejection = { validation_field: 'fields', validation_reason: 'unsupported_fields', hub_requests: 1, has_total_count: false, projected: true };
+    logEvent('tool_call', { ...rejection, fields: 'discard', total_count: 7 });
     logEvent('sign_in', { outcome: 'failed', client: 'copilot', live_sign_ins: 1 });
     logEvent('hub_refresh', { hub_status: 401, error_code: 'ECONNREFUSED' });
     logEvent('revoke', { reason: 'client', client: 'discard' });

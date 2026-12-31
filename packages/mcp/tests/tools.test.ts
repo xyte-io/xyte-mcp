@@ -556,6 +556,7 @@ describe('xyte_api_read filtered totals', () => {
 
   it.each([
     { data: { items: [], next_page: null }, expected: 0 },
+    { data: { items: [{ id: 1 }, { id: 2 }], next_page: null }, expected: 2 },
     { data: { items: [{ id: 1 }], next_page: 2, total_count: 2300 }, expected: 2300 },
     { data: { items: [], has_next_page: false }, expected: 0 }
   ])('uses complete pages and native counts without extra calls ($expected)', async ({ data, expected }) => {
@@ -564,6 +565,50 @@ describe('xyte_api_read filtered totals', () => {
     expect(result.structuredContent?.data).toMatchObject({ total_count: expected });
     expect(result.content[0]!.text).toContain('total_count: ' + expected);
     expect(http.calls).toHaveLength(1);
+  });
+
+  it('labels a capped incident total as a lower bound, preserving the flag', async () => {
+    const data = { items: [], next_page: 2, total_count: 10000, total_count_capped: true };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: 'organization.incidents.getIncidents' }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('at least 10000');
+    expect(result.content[0]!.text).not.toContain('all matching records');
+  });
+
+  it.each([-1, 1.2, '10'])('never promotes an invalid total %s to an exact count', async (total_count) => {
+    const data = { items: [{ id: 1 }], next_page: null, total_count };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: READ_KEY }, testContext({ http }));
+    expect(result.content[0]!.text).toContain('total_count unavailable');
+    expect(result.structuredContent?.data).toEqual(data);
+  });
+
+  it('suggests the next page for boolean pagination without inferring a partial total', async () => {
+    const data = { items: [{ status: 'offline' }], has_next_page: true };
+    const http = stubHttp(() => ({ data }));
+    const result = await apiReadTool.handler({ key: 'organization.devices.getHistories' }, testContext({ http }));
+    expect(result.structuredContent?.data).toEqual(data);
+    expect(result.content[0]!.text).toContain('query.page=2');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([{ page: 1, next_page: 5 }, { page: '', next_page: 1 }, { page: true, next_page: 2 }])(
+    'omits unreliable page hints for $page to $next_page', async ({ page, next_page }) => {
+      const data = { items: [{ id: 1 }], next_page };
+      const http = stubHttp(() => ({ data }));
+      const result = await apiReadTool.handler({ key: READ_KEY, query: { page } }, testContext({ http }));
+      expect(result.content[0]!.text).not.toContain('query.page=');
+      expect(result.structuredContent?.data).toEqual(data);
+    }
+  );
+
+  it('refuses to return unprojected partner data when fields are requested', async () => {
+    const http = stubHttp(() => ({ data: { data: [{ name: 'private' }], page_info: { total_count: 1 } } }));
+    const result = await apiReadTool.handler({ key: 'partner.devices.getDevices', fields: ['name'] },
+      testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } }));
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).not.toContain('private');
   });
 
   it('normalizes a partner page_info total without traversing or losing metadata', async () => {

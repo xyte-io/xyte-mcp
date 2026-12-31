@@ -10,7 +10,7 @@ export const countDevicesTool = defineTool({
   name: 'xyte_count_devices',
   title: 'Count devices in my Xyte organization',
   description:
-    'Use this directly for “How many devices do I have?” or the total device count in the connected ' +
+    'With organization access use this directly for “How many devices do I have?” or the total device count in the connected ' +
     'Xyte organization. Takes no arguments. Each merged group counts once. For filtered lists use xyte_api_read.',
   inputSchema: {},
   outputSchema: { deviceCount },
@@ -28,7 +28,7 @@ export const countDevicesTool = defineTool({
     // Organization info also contains contacts and unrelated statistics. Only return the count.
     const info = organizationInfo.safeParse(result.structuredContent?.data);
     if (!info.success) {
-      context.recordToolFailure?.({ reason: 'http', endpoint: key });
+      context.recordToolFailure?.({ reason: 'exception', errorCode: 'unexpected_response', endpoint: key });
       return errorResult('Xyte did not return a valid device count for this organization.');
     }
     const total = info.data.statistics.devices;

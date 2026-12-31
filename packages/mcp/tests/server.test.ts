@@ -200,6 +200,18 @@ describe('xyte_count_devices', () => {
     expect(JSON.stringify(result.content)).not.toContain('private');
   });
 
+  it('keeps the read-only tool set stable and avoids a Hub call with only a partner key', async () => {
+    const http = stubHttp(() => ({ data: {} }));
+    const ctx = testContext({ allowWrites: false, http, credentials: { partner: 'partner-key-abcdef123456' } });
+    await withClient(createServer(ctx), async (client) => {
+      expect((await client.listTools()).tools).toHaveLength(4);
+      expect(client.getInstructions()).toContain('With organization access');
+      const result = await client.callTool({ name: 'xyte_count_devices', arguments: {} });
+      expect(result.isError).toBe(true);
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('preserves Hub access failures without retrying other endpoints', async () => {
     const http = stubHttp(() => new XyteHttpError(403, 'Forbidden', {}, key));
     const records = await callWithHook(testContext({ http }), 'xyte_count_devices', {});
@@ -215,6 +227,35 @@ describe('createServer onToolCall', () => {
       key: 'organization.commands.sendCommand', path: { device_id: 'd1' }, body: { name: 'reboot' }
     });
     expect(records).toMatchObject([{ status: 201, bodyLost: 'network', isError: false }]);
+  });
+
+  it.each([
+    { tool: 'xyte_api_read', args: { key: 'organization.getOrganizationInfo' } },
+    { tool: 'xyte_count_devices', args: {} },
+    { tool: 'xyte_api_read', args: { key: 'unknown' } }
+  ])('omits pagination telemetry for $tool without a list', async ({ tool, args }) => {
+    const http = stubHttp(() => ({ data: { statistics: { devices: 2 } } }));
+    const records = await callWithHook(testContext({ http }), tool, args);
+    for (const field of ['hubRequests', 'hasTotalCount', 'projected']) expect(records[0]).not.toHaveProperty(field);
+  });
+
+  it('records a malformed device count separately from an HTTP failure', async () => {
+    const http = stubHttp(() => ({ data: { statistics: {} } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_count_devices', {});
+    expect(records).toMatchObject([{ status: 200, isError: true, reason: 'exception', errorCode: 'unexpected_response' }]);
+  });
+
+  it('distinguishes a derived count from an actual Hub count', async () => {
+    const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page: null } }));
+    const records = await callWithHook(testContext({ http }), 'xyte_api_read', { key: 'organization.devices.getDevices' });
+    expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: false, projected: false }]);
+  });
+
+  it.each([true, false])('inspects partner page_info before processing the result (%s)', async (present) => {
+    const http = stubHttp(() => ({ data: { data: [], page_info: present ? { total_count: 0 } : { has_next: true } } }));
+    const records = await callWithHook(testContext({ http, credentials: { partner: 'partner-key-abcdef123456' } }),
+      'xyte_api_read', { key: 'partner.devices.getDevices' });
+    expect(records).toMatchObject([{ hubRequests: 1, hasTotalCount: present, projected: false }]);
   });
 
   it('reports the number of Hub reads and whether a count was returned without logging the count', async () => {
@@ -488,6 +529,17 @@ describe('SDK validation diagnostics', () => {
     });
   });
 
+  it.each([
+    { fields: [], validationReason: 'invalid_value' },
+    { fields: Array(51).fill('name'), validationReason: 'invalid_value' },
+    { fields: ['a'.repeat(101)], validationReason: 'invalid_value' },
+    { fields: [1], validationReason: 'wrong_type' }
+  ])('reports fields constraints without values ($validationReason)', ({ fields, validationReason }) => {
+    expect(sdkValidation('xyte_api_read', { key, fields })).toEqual({
+      validationReason, validationField: 'fields', expectedType: 'string_array'
+    });
+  });
+
   it('identifies the fields array without including requested values', async () => {
     expect(sdkValidation('xyte_api_read', { key, fields: 'private' })).toEqual({
       validationReason: 'wrong_type', validationField: 'fields', expectedType: 'string_array'
@@ -497,7 +549,9 @@ describe('SDK validation diagnostics', () => {
     });
     const http = stubHttp(() => ({ data: { items: [{ id: 1 }], next_page: null } }));
     const records = await callWithHook(testContext({ http }), 'xyte_api_read', { key, fields: ['private'] });
-    expect(records).toMatchObject([{ status: 200, isError: true, validationField: 'fields', validationReason: 'unsupported_fields' }]);
+    expect(records).toMatchObject([{ status: 200, isError: true, validationField: 'fields', validationReason: 'unsupported_fields',
+      hubRequests: 1, hasTotalCount: false, projected: true }]);
+    expect(records[0]?.expectedType).toBeUndefined();
     expect(JSON.stringify(records)).not.toContain('private');
   });
 

@@ -24,7 +24,7 @@ export function toolValidation(failure: ToolFailure | undefined): ValidationDeta
     }
     case 'unsupported_filter': return { validationReason, validationField: 'query' };
     case 'unsupported_path': return { validationReason, validationField: 'path' };
-    case 'unsupported_fields': return { validationReason, validationField: 'fields', expectedType: 'string_array' };
+    case 'unsupported_fields': return { validationReason, validationField: 'fields' };
     case 'unsupported_body': return { validationReason, validationField: 'body' };
     case 'wrong_tool': return { validationReason, validationField: 'key' };
     default: return {};

@@ -134,12 +134,12 @@ describe('stdio protocol', () => {
     // D4: no destructive change or removal before the user's own yes in the conversation.
     expect(response.result?.instructions).toContain("explicit yes");
     expect(response.result?.instructions).toContain('already exists');
-    expect(response.result?.instructions).toContain('read back the customers');
+    expect(response.result?.instructions).toContain('any removal or any change to something active or scheduled');
     expect(response.result?.instructions).toContain('API times are UTC');
     expect(response.result?.instructions).toContain('Before you propose any DELETE or removal');
     expect(response.result?.instructions).toContain('no ids');
     expect(response.result?.instructions).toContain('do not pre-encode "+" as "%2B"');
-    expect(response.result?.instructions).toContain('approving an order (it cannot be undone)');
+    expect(response.result?.instructions).not.toMatch(/approving an order|live coupon|tag off an organization/);
     expect(response.result?.instructions).not.toContain('XYTE_');
   });
 
@@ -215,6 +215,10 @@ describe('stdio protocol', () => {
     const init = await server.handshake();
     expect(server.stderr.join('')).toContain(`xyte-mcp ready over stdio — ${expected.length} endpoints,`);
     expect(init.result?.instructions).toContain(`over ${expected.length} public endpoints`);
+    if (writes && scopes.includes('partner')) {
+      expect(init.result?.instructions).toContain('read back the customers');
+      expect(init.result?.instructions).toContain('approving an order (it cannot be undone)');
+    }
     const response = await server.request(3, 'tools/call', {
       name: 'xyte_endpoints_list',
       arguments: {}
